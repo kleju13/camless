@@ -1891,6 +1891,13 @@
       const x = S.lightOf(id), plain = !ring && fanSpec(id).model === 'plain';
       cv.setAttribute('aria-label', `${lightLabel(id)}${ring ? '' : ', ' + fanText(id)}: ${plain ? 'no LEDs' : S.describeLight(x)}`);
     }
+    // What the light really gets: its own brightness times the global one.
+    function brHint() {
+      const all = S.allBrightness();
+      rBr.hint(!S.takesBrightness(S.effectKey(S.lightOf(id).mode))
+        ? 'This effect makes its own colors on the device, so it runs at full brightness. camless cannot dim it yet.'
+        : all < 100 ? globalHint(brightness(), all) : '');
+    }
     function refresh() {
       const x = S.lightOf(id), k = S.effectKey(x.mode), E = S.EFFECTS[k];
       const plain = !ring && fanSpec(id).model === 'plain';
@@ -1903,8 +1910,8 @@
       const dims = S.takesBrightness(k);
       rBr.hidden = plain || x.unmanaged || k === 'off';
       brIn.disabled = !dims;
-      rBr.hint(dims ? '' : 'This effect makes its own colors on the device, so it runs at full brightness. camless cannot dim it yet.');
       br.set(brightness());
+      brHint();
       rDir.hidden = plain || x.unmanaged || !E.dir;
       sp.set(speedIx());
       dir.set(!!x.backward);
@@ -1914,7 +1921,7 @@
     }
     // Only a change of effect rebuilds the controls, so a color picker stays open while it is dragged.
     let lastMode = null;
-    track(S.on('config', (what) => { const x = S.lightOf(id); const m = x.unmanaged ? LEAVE : x.mode; if (what !== 'lighting' || m !== lastMode) { lastMode = m; refresh(); } else label(); }));
+    track(S.on('config', (what) => { const x = S.lightOf(id); const m = x.unmanaged ? LEAVE : x.mode; if (what !== 'lighting' || m !== lastMode) { lastMode = m; refresh(); } else { label(); brHint(); } }));
     track(K.on('prefs', (k) => { if (k === 'fans') refresh(); }));
     lastMode = S.lightOf(id).unmanaged ? LEAVE : S.lightOf(id).mode;
     refresh();
@@ -2003,7 +2010,7 @@
     const fps = slider({ min: 1, max: 30, value: L().fps || 10, label: 'Frames per second', format: (v) => `${v} fps`, onInput: (v) => S.editLcd(dev, (l) => { l.fps = v; }, { live: true }), onChange: () => S.save() });
     const rFps = row('Frame rate', 'More frames look smoother and cost the browser more CPU.', fps);
     const br = slider({ min: 0, max: 100, step: 5, value: L().brightness, label: 'Brightness', format: (v) => v + '%', onInput: (v) => S.editLcd(dev, (l) => { l.brightness = v; }, { live: true }), onChange: () => S.save() });
-    const rBr = row('Brightness', null, br);
+    const rBr = row('Brightness', '', br);
     const rotVal = h('<span class="cam-small num"></span>');
     const rRot = row('Rotate display', 'Match the tubes to how the cooler is installed.', [rotVal, button('Rotate 90°', { icon: 'rotate', small: true, onClick: () => rotateDialog(dev) })]);
     ctl.append(rMode, rUrl, rFps, rBr, rRot);
@@ -2013,6 +2020,9 @@
       mode.set(l.mode);
       if (document.activeElement !== url) url.value = l.url || '';
       br.set(l.brightness);
+      // The service dims only a screen it sets, as the preview does.
+      const all = S.allBrightness(), managed = ((S.config && S.config.lcd) || []).some((x) => x.device === dev);
+      rBr.hint(managed && all < 100 ? globalHint(l.brightness, all) : '');
       fps.set(l.fps || 10);
       rotVal.textContent = l.orientation + '°';
       rUrl.hidden = rFps.hidden = l.mode !== 'web';
@@ -2099,6 +2109,8 @@
       D.paint(cv, ['hub', ((S.device(dev) || {}).fans || []).map((p) => p.connected !== false)], (ctx, w, hh) => drawHub(ctx, w, hh, dev));
     }
   }
+
+  function globalHint(own, all) { return `${Math.round((own * all) / 100)}% with Global brightness at ${all}%.`; }
 
   // CAM's global brightness: every light and screen at once, on top of each one's own.
   function allBrightnessControl() {
