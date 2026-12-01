@@ -15,7 +15,7 @@ Sources:
 - Reports are numbered, and the report ID is the first command byte. Payloads go out as they are, padded to at least 64 bytes. Some are longer: the Control Hub's static colour is 76 bytes.
 - The NZXT CAM app opens both devices exclusively. Another process can open them but gets `Access is denied` on the first read. CAM Service (`service.exe`) does not hold them: camless drives both devices while it runs.
 
-**On Linux** (not yet run on hardware)
+**On Linux** (run on a Kraken Base, RGB & Fan Controllers `2020` and `2010` and a HUE 2 Ambient: #89, #95)
 - The same bytes go out. HID goes through hidapi's hidraw backend (hidapi 0.15, built in). A hidraw node is a whole USB interface, and hidapi lists each top-level collection in its report descriptor, so camless matches a usage page as on Windows, then opens the interface's node. The LCD's bulk interface and the Asetek-made Krakens go through usbfs, where Windows needs WinUSB.
 - The device files belong to root. `linux/71-camless.rules` tags the hidraw and USB nodes of the drivers' models, and no others, with `uaccess`, as liquidctl's `71-liquidctl.rules` does: systemd then gives them to the user at the seat. liquidctl's file notes that a hidraw node can keep its old rights until the device is plugged in again or the PC restarts, so `install.sh` says so.
 - `camless report` reads the configuration descriptor from sysfs (`descriptors`) and the report descriptor from `/sys/class/hidraw/<node>/device/report_descriptor`, which need no access to the device.
@@ -271,7 +271,7 @@ Sources:
 - No source camless follows has a brightness command for lights. liquidctl's `smart_device.py` and `kraken3.py` send only mode, speed, direction and colors; their only brightness is the Kraken's LCD (`30 02`). The Linux `nzxt-smart2` driver does no lighting. CAM has a brightness slider per channel, and its profile stores it as `brightness` from 0 to 1 beside the colors it shows.
 - So camless dims on the host: `Light::to_lighting` scales each color by the channel's `brightness` before any driver sees it, the same way for every device. `light_brightness`, Global brightness on the app's Lighting page, multiplies into each channel's first, like CAM's global brightness, and into an LCD's brightness before `30 02`. `camless import-cam` takes CAM's slider as that setting and keeps CAM's colors as CAM shows them. Earlier versions multiplied the colors on import instead, which sends the same bytes.
 - The rainbows (spectrum wave, rainbow flow, super rainbow, rainbow pulse) take no colors: the device makes them. camless cannot dim them, and the app greys the slider out for them. Open question: whether CAM's slider dims these effects, and with which bytes. If it does, a capture of CAM with `tools/capture/` while the slider moves on a rainbow, on a Smart Device V2 or a Kraken, shows where the brightness goes. Until then camless sends them at full, as before.
-- Not run on hardware yet. Asked for in [#88](https://github.com/kleju13/camless/issues/88), for a Smart Device V2's strip and AER RGB 2 fans.
+- On hardware: the owner in [#88](https://github.com/kleju13/camless/issues/88) (Smart Device V2 `200f`, the case's strip and AER RGB 2 fans) reported on 0.6.1-beta.4, with the channel and global sliders, that it works. The maintainer ran Global brightness on a Kraken Elite 2024 and a Control Hub on beta.4, and on beta.5 the Kraken's LCD dimmed with it.
 
 **What did not work**
 

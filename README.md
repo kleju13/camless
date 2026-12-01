@@ -2,13 +2,13 @@
 
 # camless
 
-A light replacement for NZXT CAM. It handles fan and pump curves, lighting and the Kraken LCD in two small exes, about 4 MB together, where CAM installs about 500 MB of Electron.
+A light replacement for NZXT CAM. It handles fan and pump curves, lighting and the Kraken LCD in two small exes, about 6 MB together, where CAM installs about 500 MB of Electron.
 
 **[Project page](https://kleju.dev/camless.html?lang=en)**: camless and KrakenDial, how they started, and how much CPU they use next to CAM.
 
 ![The Cooling page: liquid, CPU and GPU temperatures, and each fan on its curve](docs/screenshots/cooling.png)
 
-**[Download camless-setup.exe](https://github.com/kleju13/camless/releases/latest/download/camless-setup.exe)** · Windows 10 and 11, x64 · [Linux](#linux), x64, not yet run on hardware
+**[Download camless-setup.exe](https://github.com/kleju13/camless/releases/latest/download/camless-setup.exe)** · Windows 10 and 11, x64 · [Linux](#linux), x64
 
 - **Curves as in FanControl.** A curve is a graph, a fixed duty, a mix of other curves or a trigger. It follows CPU, GPU or liquid temperature, load or power, with hysteresis and separate rise and fall times. Each fan adds its own offset and limits.
 - **Curves stored on the Kraken.** When the Kraken can run a curve by itself, camless stores it there, so the pump keeps its curve if camless stops.
@@ -33,7 +33,7 @@ camless is not affiliated with or endorsed by NZXT. NZXT, CAM and Kraken are tra
 
 ## Devices
 
-| Device | USB id | Tested on Windows | Tested by |
+| Device | USB id | Tested | Tested by |
 |---|---|---|---|
 | Kraken Elite 2024 (Kraken Elite V2) | `1e71:3012` | pump and fan curves, lighting, LCD | [@kleju13](https://github.com/kleju13) |
 | Control Hub, the one in the H9 Flow RGB+ | `1e71:2022` | fan duties, lighting | [@kleju13](https://github.com/kleju13) |
@@ -42,6 +42,8 @@ camless is not affiliated with or endorsed by NZXT. NZXT, CAM and Kraken are tra
 | RGB & Fan Controller (3+6 channels) | `1e71:2020` | fan duties, lighting, on firmware 1.7.0 | a user on Reddit, [@Gold13821](https://github.com/Gold13821) |
 | RGB Controller (2023) | `1e71:2021` | lighting, on firmware 1.5.0 | a user on Reddit |
 | HUE 2 Ambient | `1e71:2002` | lighting, on firmware 2.6.0; not the ambient mode, which camless does not have | [@Gold13821](https://github.com/Gold13821) |
+| RGB & Fan Controller | `1e71:2010` | fan duties, lighting, on firmware 1.13.0, two in one PC, on Linux | [@megafof](https://github.com/megafof) |
+| Smart Device V2, the one in the H510 Elite | `1e71:200f` | lighting with the case's LED strip, on firmware 1.13.0 | [@huHUder-de](https://github.com/huHUder-de) |
 
 These follow liquidctl, the Linux driver and Nexus, and nobody has run camless on them yet:
 
@@ -60,8 +62,8 @@ Experimental: Nexus leaves these out, so the driver follows liquidctl and the Li
 | Kraken X31, X41, X61 (and X40, X60) | `2433:b200` | pump and fan duties, logo; on Windows, needs WinUSB bound to it with [Zadig](https://zadig.akeo.ie) |
 | Smart Device (V1; H200i, H400i, H500i, H700i) | `1e71:1714` | duties and speeds on the three fan ports, the LED channel |
 | Grid+ V3 | `1e71:1711` | duties and speeds on the six fan ports |
-| Smart Device V2 (H510 Elite, H510i, H710i, H210i) | `1e71:2006`, `200d`, `200f` | duties and speeds on the three fan ports, two LED channels |
-| RGB & Fan Controller | `1e71:2009`, `200e`, `2010` | duties and speeds on the three fan ports, two LED channels |
+| Smart Device V2 (H510 Elite, H510i, H710i, H210i) | `1e71:2006`, `200d` | duties and speeds on the three fan ports, two LED channels |
+| RGB & Fan Controller | `1e71:2009`, `200e` | duties and speeds on the three fan ports, two LED channels |
 | RGB & Fan Controller (3+6 channels) | `1e71:2011`, `2019`, `201f` | duties and speeds on the three fan ports; not the lighting, which liquidctl found changed ([protocol notes](docs/protocol.md)) |
 | HUE 2 | `1e71:2001` | four LED channels |
 | RGB Controller (2023) | `1e71:2012` | three LED channels |
@@ -111,7 +113,7 @@ GPU temperature, load and power come from NVIDIA's driver (NVML) on an NVIDIA ca
 ### Linux
 
 > [!NOTE]
-> camless on Linux has not run on NZXT hardware yet. It has the same drivers as on Windows and reaches the devices through hidraw and usbfs, as liquidctl and Nexus do on Linux. Only the build, the install and the app with simulated devices were tested. *It works* or *Something is wrong* in the app tells us how it went.
+> camless on Linux has the same drivers as on Windows and reaches the devices through hidraw and usbfs, as liquidctl and Nexus do on Linux. Two people have run it on NZXT hardware so far: a Kraken Base, a 3+6 channel RGB & Fan Controller and a HUE 2 Ambient on CachyOS ([#89](https://github.com/kleju13/camless/issues/89)), and two RGB & Fan Controllers `2010` on Debian 13 ([#95](https://github.com/kleju13/camless/issues/95)). *It works* or *Something is wrong* in the app tells us how it went on yours.
 
 It runs on x64 with glibc 2.34 or later and WebKitGTK 4.1: Ubuntu 22.04, Debian 12 and later.
 
@@ -143,7 +145,7 @@ To uninstall, run `~/.local/share/camless/uninstall.sh`. It keeps your settings 
 ## Not done yet
 
 - Other NZXT devices: the H1 V2, the HUE 2 Motherboard, and lighting on the 3+6 channel RGB & Fan Controller `2011`, `2019` and `201f`.
-- On Linux: frame rates, and a run on real hardware.
+- On Linux: frame rates.
 - Other brands: Lian Li's wireless controllers, lighting effects on their hubs, and a run on real hardware.
 
 ## Credits
