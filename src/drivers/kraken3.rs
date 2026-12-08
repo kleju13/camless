@@ -7,11 +7,12 @@
 //! Sources: liquidctl `kraken3.py`, the Linux `nzxt-kraken3` driver, and Nexus
 //! (`KrakenModel.cs`, `KrakenProtocol.cs`, `KrakenHub.cs`). docs/protocol.md says
 //! where they disagree and which one this follows.
-//! Verified on hardware only for the Kraken 2023's pump and fan curves, by its owner
-//! (camless #29, firmware not reported), and again with its LCD on firmware 2.0.0 by
-//! another owner (camless #68), and for the Elite 2023's pump and fan curves and LCD
-//! stream, by its owner (camless #42 and #64, firmware 2.1.0). The rest is not
-//! verified.
+//! Verified on hardware for the Kraken Z3's pump and fan curves, RGB header and LCD
+//! display, by its owner (camless #106, firmware 5.11.0), for the Kraken 2023's pump
+//! and fan curves, by its owner (camless #29, firmware not reported), and again with
+//! its LCD on firmware 2.0.0 by another owner (camless #68), and for the Elite 2023's
+//! pump and fan curves and LCD stream, by its owner (camless #42 and #64, firmware
+//! 2.1.0). The X3 is not verified.
 
 use super::kraken_elite_v2::{self as elite, Status};
 use super::{hid, hue2, Driver, FanReading, Found, Lcd, Model, Reading, NZXT_VID};

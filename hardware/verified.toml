@@ -73,3 +73,10 @@ name = "Smart Device V2 (the one in the H510 Elite)"
 firmware = ["1.13.0"]
 checked = ["lighting"]
 source = "https://github.com/kleju13/camless/issues/88, on camless 0.6.1-beta.1 and beta.2"
+
+[[device]]
+usb = "1e71:3008"
+name = "Kraken Z3 (Z53, Z63, Z73)"
+firmware = ["5.11.0"]
+checked = ["pump", "fans", "lighting", "lcd"]
+source = "https://github.com/kleju13/camless/issues/106"

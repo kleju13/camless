@@ -35,13 +35,14 @@ pub enum Kind {
 pub struct State {
     pub busy: bool,
     pub title: Option<String>,
+    pub works_title: Option<String>,
     pub text: Option<String>,
     /// The report fits in the issue's URL; otherwise the page copies it first.
     pub fits: bool,
     pub error: Option<String>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { busy: false, title: None, text: None, fits: false, error: None });
+static STATE: Mutex<State> = Mutex::new(State { busy: false, title: None, works_title: None, text: None, fits: false, error: None });
 
 fn lock() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -65,8 +66,11 @@ pub fn start(config: &Path) -> Result<()> {
     let spawned = std::thread::Builder::new().name("report".into()).spawn(move || {
         let result = run(&exe, &config);
         *lock() = match result {
-            // A Works issue has the shorter URL, so this holds for both.
-            Ok(r) => State { fits: issue_url(Kind::Problem, &r.title, &r.text).1, title: Some(r.title), text: Some(r.text), ..Default::default() },
+            Ok(r) => {
+                let fits = issue_url(Kind::Problem, &r.title, r.works_title.as_deref(), &r.text).1
+                    && issue_url(Kind::Works, &r.title, r.works_title.as_deref(), &r.text).1;
+                State { fits, title: Some(r.title), works_title: r.works_title, text: Some(r.text), ..Default::default() }
+            }
             Err(e) => State { error: Some(format!("{e:#}")), ..Default::default() },
         };
     });
@@ -80,6 +84,8 @@ pub fn start(config: &Path) -> Result<()> {
 #[derive(Deserialize)]
 struct Report {
     title: String,
+    #[serde(default)]
+    works_title: Option<String>,
     text: String,
 }
 
@@ -154,17 +160,22 @@ pub fn open_issue(kind: Kind) -> Result<bool> {
     let (Some(title), Some(text)) = (s.title, s.text) else {
         bail!("there is no report yet");
     };
-    let (url, filled) = issue_url(kind, &title, &text);
+    let (url, filled) = issue_url(kind, &title, s.works_title.as_deref(), &text);
     open_url(&url)?;
     Ok(filled)
 }
 
 /// The new-issue URL with the title and the report filled in, and whether the report
 /// fit; if not, the report field asks for the clipboard.
-fn issue_url(kind: Kind, title: &str, text: &str) -> (String, bool) {
+fn issue_url(kind: Kind, title: &str, works_title: Option<&str>, text: &str) -> (String, bool) {
     let (base, title) = match kind {
         Kind::Problem => (NEW_ISSUE, title.to_string()),
-        Kind::Works => (WORKS_ISSUE, format!("Works: {}", title.strip_prefix("Hardware: ").unwrap_or(title))),
+        Kind::Works => (
+            WORKS_ISSUE,
+            works_title
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Works: {}", title.strip_prefix("Hardware: ").unwrap_or(title))),
+        ),
     };
     let url = |report: &str| format!("{base}&title={}&report={}", encode(&title), encode(report));
     let full = url(text);
@@ -236,13 +247,13 @@ mod tests {
 
     #[test]
     fn a_long_report_goes_through_the_clipboard() {
-        let (url, filled) = issue_url(Kind::Problem, "Hardware: Control Hub", "camless 0.3.0\n**Devices camless drives**");
+        let (url, filled) = issue_url(Kind::Problem, "Hardware: Control Hub", None, "camless 0.3.0\n**Devices camless drives**");
         assert!(filled);
         assert_eq!(
             url,
             "https://github.com/kleju13/camless/issues/new?template=hardware-report.yml&title=Hardware%3A+Control+Hub&report=camless+0.3.0%0A%2A%2ADevices+camless+drives%2A%2A"
         );
-        let (url, filled) = issue_url(Kind::Problem, "Hardware: Control Hub", &"0600ff".repeat(1000));
+        let (url, filled) = issue_url(Kind::Problem, "Hardware: Control Hub", None, &"0600ff".repeat(1000));
         assert!(!filled);
         assert!(url.ends_with(&format!("&report={}", encode(PASTE_HERE))));
         assert!(url.len() <= MAX_URL);
@@ -250,7 +261,10 @@ mod tests {
 
     #[test]
     fn a_works_report_has_its_own_form_and_title() {
-        let (url, filled) = issue_url(Kind::Works, "Hardware: Kraken X3", "camless 0.5.0");
+        let (url, filled) = issue_url(Kind::Works, "Hardware: Function Elite MiniTKL (1e71:212a)", Some("Works: Kraken Z3"), "camless 0.6.1");
+        assert!(filled);
+        assert_eq!(url, "https://github.com/kleju13/camless/issues/new?template=hardware-works.yml&title=Works%3A+Kraken+Z3&report=camless+0.6.1");
+        let (url, filled) = issue_url(Kind::Works, "Hardware: Kraken X3", None, "camless 0.5.0");
         assert!(filled);
         assert_eq!(url, "https://github.com/kleju13/camless/issues/new?template=hardware-works.yml&title=Works%3A+Kraken+X3&report=camless+0.5.0");
         let template = include_str!("../../.github/ISSUE_TEMPLATE/hardware-works.yml");
