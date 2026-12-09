@@ -30,6 +30,7 @@ pub const READ_ONLY: &str = "read only: standard USB descriptor reads, no comman
 #[derive(Serialize)]
 pub struct Report {
     pub title: String,
+    pub works_title: String,
     pub text: String,
 }
 
@@ -105,7 +106,7 @@ pub fn collect(api_addr: Option<&str>, other_brands: bool) -> Report {
     };
     let mut facts = Facts { os: os_version(), cpu: crate::sensors::cpu_name(), service, found, usb, hid, secrets };
     scrub_facts(&mut facts);
-    Report { title: title(&facts), text: render(&facts) }
+    Report { title: title(&facts), works_title: works_title(&facts), text: render(&facts) }
 }
 
 /// The user's and the PC's names, and the user folder, which has the user's name.
@@ -330,19 +331,31 @@ fn undriven(f: &Facts) -> Vec<(u16, u16, String)> {
     out
 }
 
+fn driven_names(f: &Facts) -> Vec<String> {
+    match &f.service {
+        Ok(s) if !s.devices.is_empty() => s.devices.iter().map(|d| d.name.clone()).collect(),
+        _ => f.found.iter().map(|(_, m)| m.name.to_string()).collect(),
+    }
+}
+
 fn title(f: &Facts) -> String {
     let new = undriven(f);
     if !new.is_empty() {
         return format!("Hardware: {}", new.iter().map(|(v, p, name)| format!("{name} ({v:04x}:{p:04x})")).collect::<Vec<_>>().join(", "));
     }
-    let names: Vec<String> = match &f.service {
-        Ok(s) if !s.devices.is_empty() => s.devices.iter().map(|d| d.name.clone()).collect(),
-        _ => f.found.iter().map(|(_, m)| m.name.to_string()).collect(),
-    };
+    let names = driven_names(f);
     if names.is_empty() {
         return "Hardware: no NZXT device found".into();
     }
     format!("Hardware: {}", names.join(", "))
+}
+
+fn works_title(f: &Facts) -> String {
+    let names = driven_names(f);
+    if names.is_empty() {
+        return "Works: no NZXT device found".into();
+    }
+    format!("Works: {}", names.join(", "))
 }
 
 fn render(f: &Facts) -> String {
@@ -933,6 +946,7 @@ about the table"
         assert_eq!(text.matches("descriptor (").count(), 1);
         assert!(text.ends_with("```\n"));
         assert_eq!(title(&f), "Hardware: NZXT H1 V2 (1e71:2015), Asetek cooler (2433:b201)");
+        assert_eq!(works_title(&f), "Works: Kraken Elite (2024)");
     }
 
     #[test]
@@ -948,6 +962,7 @@ about the table"
         assert!(text.contains("**NZXT devices without a driver**\nNone found.\n"));
         assert!(text.contains("No NZXT or Asetek USB device.\n"));
         assert_eq!(title(&f), "Hardware: Kraken Elite (2024)");
+        assert_eq!(works_title(&f), "Works: Kraken Elite (2024)");
     }
 
     #[test]

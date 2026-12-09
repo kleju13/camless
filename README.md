@@ -44,13 +44,13 @@ camless is not affiliated with or endorsed by NZXT. NZXT, CAM and Kraken are tra
 | HUE 2 Ambient | `1e71:2002` | lighting, on firmware 2.6.0; not the ambient mode, which camless does not have | [@Gold13821](https://github.com/Gold13821) |
 | RGB & Fan Controller | `1e71:2010` | fan duties, lighting, on firmware 1.13.0, two in one PC, on Linux | [@megafof](https://github.com/megafof) |
 | Smart Device V2, the one in the H510 Elite | `1e71:200f` | lighting with the case's LED strip, on firmware 1.13.0 | [@huHUder-de](https://github.com/huHUder-de) |
+| Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump and fan curves, RGB header, LCD (own display), on firmware 5.11.0 | [@johngagefaulkner](https://github.com/johngagefaulkner) |
 
 These follow liquidctl, the Linux driver and Nexus, and nobody has run camless on them yet:
 
 | Device | USB id | What camless drives |
 |---|---|---|
 | Kraken Plus 2024 | `1e71:3014` | pump and fan curves, lighting the cooler reports, LCD at the size it reports |
-| Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump and fan curves, RGB header; the LCD shows only its own display |
 | Kraken X3 (X53, X63, X73) | `1e71:2007`, `1e71:2014` | pump curve, pump ring, logo and RGB header |
 
 Experimental: Nexus leaves these out, so the driver follows liquidctl and the Linux drivers alone, and the app marks them *Experimental*:
