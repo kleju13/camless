@@ -7,6 +7,10 @@
 //! - HUE 2 (`2001`) and HUE 2 Ambient (`2002`): four and two LED channels, no fans.
 //! - RGB Controller (`2012`, `2021`), from 2023, which came with the Kraken Elite 2023:
 //!   three LED channels, no fans.
+//! - NZXT Motherboard (`201d`, reported on an N7 Z790 in #105): four NZXT RGB channels,
+//!   no fans (the board's fan headers are on its Super I/O chip). Its HID descriptor
+//!   has the RGB Controller's output reports (`10 12 20 22 24 26 2a f2 fe e2 f4`, no
+//!   `28` and no fan reports), so it gets `2A 04`. Not verified on hardware yet.
 //!
 //! The fans and accessories work as on the Control Hub: the same `67 02` fan report,
 //! `62 01` duties and `21 03` accessory report, which `control_hub.rs` and `hue2.rs`
@@ -61,6 +65,7 @@ pub const HUE_2: Model = model(0x2001, "hue2", "HUE 2");
 pub const HUE_2_AMBIENT: Model = model(0x2002, "hue2-ambient", "HUE 2 Ambient");
 pub const RGB_CONTROLLER: Model = model(0x2012, "rgb-controller", "RGB Controller");
 pub const RGB_CONTROLLER_2021: Model = model(0x2021, "rgb-controller", "RGB Controller");
+pub const NZXT_MOTHERBOARD: Model = model(0x201d, "nzxt-motherboard", "NZXT Motherboard");
 
 /// How a model's lights take colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +96,9 @@ pub fn channels(pid: u16) -> Option<Channels> {
         0x2001 => (0, 4, Layout::Hue2),
         0x2002 => (0, 2, Layout::Hue2),
         0x2012 | 0x2021 => (0, 3, Layout::Rgb2023),
+        // N7 Z790 motherboard's USB RGB controller (#105): four NZXT_RGB channels, no
+        // fan reports, and the RGB Controller's `2a` output report (no `28`).
+        0x201d => (0, 4, Layout::Rgb2023),
         _ => return None,
     };
     Some(Channels { fans, lights, layout })
@@ -608,6 +616,20 @@ mod tests {
         // led6 in red: channel 20 twice, fixed at speed 32 00, red as GRB, 8 LEDs.
         let p = hue2::packet_2023(channel_bit(5), &Lighting::Fixed([0xff, 0x00, 0x00])).unwrap();
         assert_eq!(&p[..10], &[0x2a, 0x04, 0x20, 0x20, 0x00, 0x32, 0x00, 0x00, 0xff, 0x00]);
+        assert_eq!(&p[p.len() - 5..], &[0x00, 0x01, 0x00, 0x08, 0x03]);
+    }
+
+    #[test]
+    fn the_201d_motherboard_has_four_rgb_channels_in_2a_04() {
+        let c = channels(0x201d).unwrap();
+        assert_eq!((c.fans, c.lights, c.layout), (0, 4, Layout::Rgb2023));
+        assert!(init(c).is_empty());
+        let m = MODELS.iter().find(|m| (m.vid, m.pid) == (NZXT_VID, 0x201d)).expect("listed in MODELS");
+        assert!(m.experimental && m.vendor.is_none());
+        assert_eq!(m.slug, "nzxt-motherboard");
+        // led4 (NZXT_RGB4) in blue: channel 08 twice, fixed at speed 32 00, blue as GRB, 8 LEDs.
+        let p = hue2::packet_2023(channel_bit(3), &Lighting::Fixed([0x00, 0x00, 0xff])).unwrap();
+        assert_eq!(&p[..10], &[0x2a, 0x04, 0x08, 0x08, 0x00, 0x32, 0x00, 0x00, 0x00, 0xff]);
         assert_eq!(&p[p.len() - 5..], &[0x00, 0x01, 0x00, 0x08, 0x03]);
     }
 }

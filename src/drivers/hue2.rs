@@ -38,6 +38,8 @@ fn accessory(id: u8) -> (Option<&'static str>, Option<u16>) {
         0x11 => (Some("Kraken X pump logo"), None),
         0x13 => (Some("F120 RGB"), None),
         0x14 => (Some("F140 RGB"), None),
+        // Reported on all six channels of a `2020` in #105, where CAM shows F120 RGB Duo.
+        0x15 => (Some("F120 RGB Duo"), None),
         0x17 => (Some("F140 RGB Core"), None),
         // CAM: 8 LEDs, one fan.
         0x19 => (None, Some(8)),
@@ -443,5 +445,16 @@ mod tests {
         assert_eq!(ch[2].ids, Vec::<u8>::new());
         assert_eq!(ch.iter().map(|c| c.leds()).collect::<Vec<_>>(), vec![24, 24, 24, 24, 8]);
         assert_eq!(ch[4].names(), vec!["accessory 0x19"]);
+    }
+
+    #[test]
+    fn f120_rgb_duo_accessory_id_0x15() {
+        let mut msg = vec![0u8; 64];
+        msg[..2].copy_from_slice(&[0x21, 0x03]);
+        msg[14] = 1;
+        msg[15] = 0x15;
+        let ch = parse_accessories(&msg, 1);
+        assert_eq!(ch[0].names(), vec!["F120 RGB Duo"]);
+        assert_eq!(ch[0].name(), Some("F120 RGB Duo"));
     }
 }
