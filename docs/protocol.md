@@ -150,6 +150,12 @@ Sources:
 - OpenRGB sends this controller `28 03` effects, as to the HUE 2. camless follows liquidctl, which was run on one.
 - Verified on a `2021` on firmware 1.5.0 by its owner, on Reddit, on the same PC as the `2020` above: on camless 0.5.1-beta.1 the owner wrote that it "seems to be working ok", and their "It works beautifully" on 0.5.1-beta.2 answered a question about both controllers. Which effects were tried is not known. The `2012` has not run with camless.
 
+**NZXT Motherboard** (`1e71:201d`; experimental)
+- Reported on an N7 Z790 in [#105](https://github.com/kleju13/camless/issues/105). No open-source driver (liquidctl, OpenRGB, Linux `nzxt-smart2`) lists `201d`.
+- HID descriptor on interface 0 (`ff00:0001`): output reports `10 12 20 22 24 26 2a f2 fe e2 f4` (63 bytes), input reports `11 13 ff 21 23 25 27 29 2b e3 f5`. There is no `28` report and no fan reports (`60 62 66 67`).
+- In NZXT CAM, the board shows four RGB headers (`NZXT_RGB1` to `NZXT_RGB4`) with detected NZXT fan models, and seven fan headers (`AIO Pump` and six fan connectors). The fan headers are on the motherboard's Super I/O chip, not on `1e71:201d`.
+- Driven as a four-channel `2023` RGB Controller (`10 01` firmware, `20 03` accessories, `2A 04` lighting on channel bits `01`, `02`, `04`, `08`). Not verified on hardware yet; a capture or hardware test is needed to confirm `2A 04` and the channel bit mapping.
+
 **Lian Li Uni Hubs** (`0cf2:7750`, `a100` to `a106`; experimental, with `[devices] other_brands` on)
 - Four fan ports. camless opens only the vendor collection on interface 1: usage page `FF72`, usage `A1`. Every command is a feature report, id `E0`, 7 bytes, which Windows pads to the hub's feature report length. Nexus calls its Lian Li support experimental and ran the SL-Infinity (`a102`) and SL (`a100`) hubs only; the other rows come from its table.
 - Per hub: SL (`7750`, `a100`, the Redragon OEM `a106`) mode register `31`, speeds from byte 1; AL (`a101`) register `42`, speeds from byte 1; SL-Infinity (`a102`) register `62`, speeds from byte 1; SL v2 (`a103`, `a105`) and AL v2 (`a104`) register `62`, speeds from byte 2. The SL-Infinity and v2 hubs send duty 0 as 1 and 1..9 as 10, below which their fans stall; the others take 0..100.
@@ -266,7 +272,7 @@ Sources:
 
 **Hue 2 accessories** (the Krakens since the X3 and every Hue 2 controller camless drives)
 - `20 03` → `21 03`: the channel count at `[14]`, then six accessory ids per channel from `[15]`; `00` ends a channel.
-- Names follow liquidctl's `Hue2Accessory`. LED counts known from CAM captures: `0x19` 8, `0x1d` (F360 RGB Core) 24, `0x1e` (Kraken Elite ring) 24, `0x1f` 24. CAM sends 24 for channels it does not tell apart.
+- Names follow liquidctl's `Hue2Accessory`, plus `0x15` (`F120 RGB Duo`, reported on all six channels of a `2020` in [#105](https://github.com/kleju13/camless/issues/105), where CAM shows `F120 RGB Duo`). LED counts known from CAM captures: `0x19` 8, `0x1d` (F360 RGB Core) 24, `0x1e` (Kraken Elite ring) 24, `0x1f` 24. CAM sends 24 for channels it does not tell apart.
 - The LED count goes into byte 7 of `26 06` and the effect footer, as CAM sends it.
 
 **Lighting brightness** (every driver)
