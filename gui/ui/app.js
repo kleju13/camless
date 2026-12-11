@@ -2309,6 +2309,42 @@
     host.appendChild(charts);
   }
 
+  // Keep the controls above the plots so each change is visible straight away.
+  function chartLayout(charts, resetEnlarged) {
+    const options = ['compact', 'default', 'large'].map((value) => ({ value, label: cap(value) }));
+    const saved = K.prefs.histLayout;
+    const panel = h(`<div class="cam-hlayout" id="${K.uid('layout')}" hidden><span>Chart size</span><label>Chart borders</label></div>`);
+    const sizes = choice({ label: 'Chart size', options, value: 'default', onChange: (size) => update(size, charts.classList.contains('bordered')) });
+    const borderSwitch = toggle({ label: 'Chart borders', onChange: (borders) => update(charts.dataset.size, borders) });
+    function update(size, borders, save = true) {
+      charts.dataset.size = size;
+      charts.classList.toggle('bordered', borders);
+      sizes.set(size);
+      borderSwitch.set(borders);
+      if (save) K.setPref('histLayout', { size, borders });
+    }
+    update(options.some((o) => o.value === saved?.size) ? saved.size : 'default', saved?.borders === true, false);
+
+    const reset = button('Reset layout', { small: true, onClick: () => {
+      resetEnlarged();
+      update('default', false);
+    } });
+    const label = panel.querySelector('label');
+    label.before(sizes);
+    label.appendChild(borderSwitch);
+    panel.appendChild(reset);
+    charts.firstElementChild.after(panel);
+
+    const open = button('Layout', { small: true, icon: 'panel', onClick: () => {
+      panel.hidden = !panel.hidden;
+      open.setAttribute('aria-expanded', String(!panel.hidden));
+    } });
+    open.classList.add('cam-layout-btn');
+    open.setAttribute('aria-controls', panel.id);
+    open.setAttribute('aria-expanded', 'false');
+    return open;
+  }
+
   /* History from the service: the last hour a second at a time, and 30 days of
      minutes. A small chart for each kind of reading, all over the range picked above
      them. The pointer over one shows that moment in it, and a line at that moment in
@@ -2440,6 +2476,11 @@
     if (!win) {
       head.appendChild(unzoom);
       head.appendChild(choice({ options: HIST_RANGES, value: span, label: 'Range', onChange: (v) => { span = v; zoom = null; K.setPref('histSpan', v); load(); } }));
+      head.appendChild(chartLayout(el, () => {
+        big.clear();
+        layout();
+        K.setPref(bigPref, []);
+      }));
     }
     if (win) {
       zoomBar.appendChild(button('See it all', { small: true, onClick: () => resetZoom() }));
@@ -2539,7 +2580,6 @@
           return { s, b, now: b.children[2], stat: b.children[3] };
         });
         const panel = Object.assign({}, p, { box, cv, grow, items, geo: null, tip: box.querySelector('.cam-chart-tip'), empty: box.querySelector('.cam-chart-note') });
-        grow.setAttribute('aria-label', `Enlarge ${p.title}`);
         grow.addEventListener('click', () => {
           if (big.has(p.id)) big.delete(p.id); else big.add(p.id);
           K.setPref(bigPref, [...big]);
@@ -2586,6 +2626,7 @@
         p.box.classList.toggle('big', b);
         p.grow.setAttribute('aria-pressed', String(b));
         p.grow.title = b ? 'Make smaller' : 'Enlarge';
+        p.grow.setAttribute('aria-label', b ? `Make ${p.title} smaller` : `Enlarge ${p.title}`);
         p.grow.innerHTML = b ? I.shrink : I.expand;
       }
     }
@@ -3081,7 +3122,8 @@
       if (k === 'unit') for (const p of panels) if (p.kind === 'temp') yZoom.delete(p.id);
       drawAll();
     }));
-    const ro = new ResizeObserver(() => { alignLegends(); drawAll(); });
+    // Let the canvas observers cache the new plot sizes before drawing.
+    const ro = new ResizeObserver(() => { alignLegends(); redraw(); });
     ro.observe(grid);
     track(() => ro.disconnect());
     if (!win) build(histPanels());
