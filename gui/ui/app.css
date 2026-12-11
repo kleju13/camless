@@ -514,7 +514,10 @@ body.light { background: #f7f6fa; }
 .cam-hgrid > .cam-hpanel.wide, .cam-hgrid > .cam-hpanel.big { grid-column: 1 / -1; }
 .cam-hist:not(.win) .cam-hpanel:not(.big) .cam-chart-plot { margin-top: auto; }
 .cam-hist:not(.win) .cam-hpanel:not(.big) .cam-chart-plot, .cam-hero:not(.big) .cam-chart-plot { flex: none; height: clamp(96px, calc((100vh - 372px) * .5), 320px); min-height: 0; }
-.cam-hist:not(.win) .cam-hpanel:not(.big) .cam-chart-plot canvas, .cam-hero:not(.big) .cam-chart-plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cam-hist:not(.win) .cam-hpanel:not(.big) .cam-chart-plot canvas, .cam-hero .cam-chart-plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* An enlarged hero's plot needs a height of its own too: without one the canvas takes its
+   size from its pixels, which are its size times the screen's scale, and grows on every draw. */
+.cam-hero.big .cam-chart-plot { height: clamp(240px, 48vh, 460px); }
 .cam-hist:not(.win) .cam-hlegend.dense { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 10px; }
 .cam-hzoom { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; padding: 8px 8px 8px 14px; border-radius: var(--radius); background: var(--accent-soft); font-size: 12.5px; color: var(--t2); }
 .cam-hzoom b { color: var(--t1); font-weight: 600; }
