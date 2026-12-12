@@ -404,6 +404,11 @@ fn adapter_name(adapter: u32) -> Option<String> {
 }
 
 impl WddmGpu {
+    pub fn pci(&self) -> Option<[u32; 3]> {
+        let mut a = D3DKMT_ADAPTERADDRESS::default();
+        query(self.adapter, KMTQAITYPE_ADAPTERADDRESS, &mut a).then_some([a.BusNumber, a.DeviceNumber, a.FunctionNumber])
+    }
+
     pub fn open() -> Result<WddmGpu> {
         // Once for how many there are, once for them.
         let mut list = D3DKMT_ENUMADAPTERS2::default();
@@ -506,17 +511,17 @@ const WINDOW: Duration = Duration::from_secs(60);
 
 /// `AdapterInfo` in `adl_structures.h`, as built for Windows.
 #[repr(C)]
-struct AdlAdapterInfo {
+pub(crate) struct AdlAdapterInfo {
     size: i32,
-    index: i32,
+    pub(crate) index: i32,
     udid: [u8; 256],
-    bus: i32,
-    device: i32,
-    function: i32,
-    vendor: i32,
-    name: [u8; 256],
+    pub(crate) bus: i32,
+    pub(crate) device: i32,
+    pub(crate) function: i32,
+    pub(crate) vendor: i32,
+    pub(crate) name: [u8; 256],
     display_name: [u8; 256],
-    present: i32,
+    pub(crate) present: i32,
     exist: i32,
     driver_path: [u8; 256],
     driver_path_ext: [u8; 256],
@@ -719,6 +724,53 @@ fn snapshot(query: AdlQuery, context: *mut c_void, index: i32) -> std::result::R
     Ok(log)
 }
 
+/// Independent driver contexts for power logging and optional fan control.
+pub(crate) struct Adl {
+    pub(crate) lib: Library,
+    pub(crate) context: *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+impl Drop for Adl {
+    fn drop(&mut self) {
+        unsafe { (self.destroy)(self.context) };
+    }
+}
+
+impl Adl {
+    pub(crate) fn open() -> Result<(Self, Vec<AdlAdapterInfo>)> {
+        // A full path, so no atiadlxx.dll beside camless loads instead.
+        let path = system_dir().map(|d| d.join("atiadlxx.dll")).filter(|p| p.is_file()).context("atiadlxx.dll not found: no AMD driver")?;
+        unsafe {
+            let lib = Library::new(&path).context("atiadlxx.dll does not load")?;
+            let create: unsafe extern "C" fn(extern "C" fn(i32) -> *mut c_void, i32, *mut *mut c_void) -> i32 =
+                *lib.get(b"ADL2_Main_Control_Create\0")?;
+            let destroy: unsafe extern "C" fn(*mut c_void) -> i32 = *lib.get(b"ADL2_Main_Control_Destroy\0")?;
+            let count: unsafe extern "C" fn(*mut c_void, *mut i32) -> i32 = *lib.get(b"ADL2_Adapter_NumberOfAdapters_Get\0")?;
+            let info: unsafe extern "C" fn(*mut c_void, *mut AdlAdapterInfo, i32) -> i32 =
+                *lib.get(b"ADL2_Adapter_AdapterInfo_Get\0")?;
+            let mut context = std::ptr::null_mut();
+            // 1: only the adapters connected now, as LibreHardwareMonitor asks.
+            let status = create(adl_alloc, 1, &mut context);
+            if status < 0 {
+                bail!("ADL2_Main_Control_Create failed ({status})");
+            }
+            let adl = Self { lib, context, destroy };
+            let mut n = 0;
+            let status = count(context, &mut n);
+            if status < 0 || n <= 0 || n > 4096 {
+                bail!("ADL lists no adapters ({status})");
+            }
+            let mut list: Vec<AdlAdapterInfo> = (0..n).map(|_| std::mem::zeroed()).collect();
+            let status = info(context, list.as_mut_ptr(), n * size_of::<AdlAdapterInfo>() as i32);
+            if status < 0 {
+                bail!("ADL2_Adapter_AdapterInfo_Get failed ({status})");
+            }
+            Ok((adl, list))
+        }
+    }
+}
+
 /// An AMD card's power in watts, through AMD's ADL (`atiadlxx.dll`, which comes with
 /// the driver). ADL lists each card once for each display output, by its PCI bus and
 /// device; the card is the one at D3DKMT's address.
@@ -733,10 +785,8 @@ fn snapshot(query: AdlQuery, context: *mut c_void, index: i32) -> std::result::R
 /// log's to the watt, while it had the driver keep a second log, and its output has
 /// no time stamp to show it frozen, so camless dropped it.
 struct AdlPower {
-    lib: Library,
-    context: *mut c_void,
+    adl: Adl,
     index: i32,
-    destroy: unsafe extern "C" fn(*mut c_void) -> i32,
     sources: Vec<Source>,
 }
 
@@ -745,69 +795,43 @@ unsafe impl Send for AdlPower {}
 
 impl AdlPower {
     fn open(address: D3DKMT_ADAPTERADDRESS) -> Result<AdlPower> {
-        // A full path, so no atiadlxx.dll beside camless loads instead.
-        let path = system_dir().map(|d| d.join("atiadlxx.dll")).filter(|p| p.is_file()).context("atiadlxx.dll not found: no AMD driver")?;
-        unsafe {
-            let lib = Library::new(&path).context("atiadlxx.dll does not load")?;
-            let create: unsafe extern "C" fn(extern "C" fn(i32) -> *mut c_void, i32, *mut *mut c_void) -> i32 =
-                *lib.get(b"ADL2_Main_Control_Create\0")?;
-            let destroy: unsafe extern "C" fn(*mut c_void) -> i32 = *lib.get(b"ADL2_Main_Control_Destroy\0")?;
-            let count: unsafe extern "C" fn(*mut c_void, *mut i32) -> i32 = *lib.get(b"ADL2_Adapter_NumberOfAdapters_Get\0")?;
-            let info: unsafe extern "C" fn(*mut c_void, *mut AdlAdapterInfo, i32) -> i32 =
-                *lib.get(b"ADL2_Adapter_AdapterInfo_Get\0")?;
-            let query: Option<AdlQuery> = lib.get(b"ADL2_New_QueryPMLogData_Get\0").ok().map(|f| *f);
-            let mut context = std::ptr::null_mut();
-            // 1: only the adapters connected now, as LibreHardwareMonitor asks.
-            let status = create(adl_alloc, 1, &mut context);
-            if status < 0 {
-                bail!("ADL2_Main_Control_Create failed ({status})");
-            }
-            // Stops the logs and destroys the context on every way out from here.
-            let mut adl = AdlPower { lib, context, index: -1, destroy, sources: Vec::new() };
-            let mut n = 0;
-            let status = count(context, &mut n);
-            if status < 0 || n <= 0 {
-                bail!("ADL lists no adapters ({status})");
-            }
-            let mut list: Vec<AdlAdapterInfo> = (0..n).map(|_| std::mem::zeroed()).collect();
-            let status = info(context, list.as_mut_ptr(), n * size_of::<AdlAdapterInfo>() as i32);
-            if status < 0 {
-                bail!("ADL2_Adapter_AdapterInfo_Get failed ({status})");
-            }
-            let at: Vec<i32> = list
-                .iter()
-                .filter(|a| a.bus as u32 == address.BusNumber && a.device as u32 == address.DeviceNumber)
-                .map(|a| a.index)
-                .collect();
-            let Some(&first) = at.first() else {
-                bail!("ADL does not list the card (PCI bus {}, device {})", address.BusNumber, address.DeviceNumber);
-            };
-            // The first of the card's entries with power in a snapshot, as 0.5.0-beta.6
-            // picked it, else its first.
-            let has_power = |i: i32| query.is_some_and(|q| snapshot(q, context, i).is_ok_and(|l| pmlog_watts(&l).is_some()));
-            adl.index = at.iter().copied().find(|&i| has_power(i)).unwrap_or(first);
-            let snapshot_reader = match query {
-                None => Err("this AMD driver has no ADL2_New_QueryPMLogData_Get".to_string()),
-                Some(q) => match snapshot(q, context, adl.index) {
-                    Ok(log) if pmlog_watts(&log).is_some() => Ok(Reader::Snapshot(q)),
-                    Ok(_) => Err("ADL has neither board nor chip power for the card".to_string()),
-                    Err(status) => Err(format!("ADL2_New_QueryPMLogData_Get failed ({status})")),
-                },
-            };
-            adl.sources = vec![
-                Source::new("ADL2_Adapter_PMLog_Start", adl.start_log()),
-                Source::new("ADL2_New_QueryPMLogData_Get", snapshot_reader),
-            ];
-            let errors: Vec<&str> = adl.sources.iter().filter_map(|s| s.reader.as_ref().err().map(String::as_str)).collect();
-            if errors.len() == adl.sources.len() {
-                bail!(errors.join("; "));
-            }
-            Ok(adl)
+        let (driver, list) = Adl::open()?;
+        let context = driver.context;
+        let mut adl = AdlPower { adl: driver, index: -1, sources: Vec::new() };
+        let query: Option<AdlQuery> = unsafe { adl.adl.lib.get(b"ADL2_New_QueryPMLogData_Get\0") }.ok().map(|f| *f);
+        let at: Vec<i32> = list
+            .iter()
+            .filter(|a| a.bus as u32 == address.BusNumber && a.device as u32 == address.DeviceNumber)
+            .map(|a| a.index)
+            .collect();
+        let Some(&first) = at.first() else {
+            bail!("ADL does not list the card (PCI bus {}, device {})", address.BusNumber, address.DeviceNumber);
+        };
+        // The first of the card's entries with power in a snapshot, as 0.5.0-beta.6
+        // picked it, else its first.
+        let has_power = |i: i32| query.is_some_and(|q| snapshot(q, context, i).is_ok_and(|l| pmlog_watts(&l).is_some()));
+        adl.index = at.iter().copied().find(|&i| has_power(i)).unwrap_or(first);
+        let snapshot_reader = match query {
+            None => Err("this AMD driver has no ADL2_New_QueryPMLogData_Get".to_string()),
+            Some(q) => match snapshot(q, context, adl.index) {
+                Ok(log) if pmlog_watts(&log).is_some() => Ok(Reader::Snapshot(q)),
+                Ok(_) => Err("ADL has neither board nor chip power for the card".to_string()),
+                Err(status) => Err(format!("ADL2_New_QueryPMLogData_Get failed ({status})")),
+            },
+        };
+        adl.sources = vec![
+            Source::new("ADL2_Adapter_PMLog_Start", adl.start_log()),
+            Source::new("ADL2_New_QueryPMLogData_Get", snapshot_reader),
+        ];
+        let errors: Vec<&str> = adl.sources.iter().filter_map(|s| s.reader.as_ref().err().map(String::as_str)).collect();
+        if errors.len() == adl.sources.len() {
+            bail!(errors.join("; "));
         }
+        Ok(adl)
     }
 
     fn symbol<T: Copy>(&self, name: &str) -> std::result::Result<T, String> {
-        unsafe { self.lib.get::<T>(format!("{name}\0").as_bytes()) }
+        unsafe { self.adl.lib.get::<T>(format!("{name}\0").as_bytes()) }
             .map(|f| *f)
             .map_err(|_| format!("this AMD driver has no {name}"))
     }
@@ -816,13 +840,13 @@ impl AdlPower {
     fn device(&self) -> std::result::Result<u32, String> {
         let create: DeviceCreate = self.symbol("ADL2_Device_PMLog_Device_Create")?;
         let mut device = 0;
-        adl_ok(unsafe { create(self.context, self.index, &mut device) }, "ADL2_Device_PMLog_Device_Create")?;
+        adl_ok(unsafe { create(self.adl.context, self.index, &mut device) }, "ADL2_Device_PMLog_Device_Create")?;
         Ok(device)
     }
 
     fn drop_device(&self, device: u32) {
         if let Ok(destroy) = self.symbol::<DeviceDestroy>("ADL2_Device_PMLog_Device_Destroy") {
-            unsafe { destroy(self.context, device) };
+            unsafe { destroy(self.adl.context, device) };
         }
     }
 
@@ -833,7 +857,7 @@ impl AdlPower {
         let start: LogStart = self.symbol("ADL2_Adapter_PMLog_Start")?;
         let stop: LogStop = self.symbol("ADL2_Adapter_PMLog_Stop")?;
         let mut supported: AdlLogSupport = unsafe { std::mem::zeroed() };
-        adl_ok(unsafe { support(self.context, self.index, &mut supported) }, "ADL2_Adapter_PMLog_Support_Get")?;
+        adl_ok(unsafe { support(self.adl.context, self.index, &mut supported) }, "ADL2_Adapter_PMLog_Support_Get")?;
         let listed: Vec<usize> = supported.sensors.iter().take_while(|&&s| s != 0).map(|&s| s as usize).collect();
         if !listed.contains(&ADL_PMLOG_BOARD_POWER) && !listed.contains(&ADL_PMLOG_ASIC_POWER) {
             return Err("the driver logs neither board nor chip power".into());
@@ -841,10 +865,10 @@ impl AdlPower {
         let device = self.device()?;
         let mut input = AdlLogStart { sensors: supported.sensors, sample_rate_ms: LOG_EVERY_MS, reserved: [0; 15] };
         let mut out: AdlLogStarted = unsafe { std::mem::zeroed() };
-        let started = adl_ok(unsafe { start(self.context, self.index, &mut input, &mut out, device) }, "ADL2_Adapter_PMLog_Start")
+        let started = adl_ok(unsafe { start(self.adl.context, self.index, &mut input, &mut out, device) }, "ADL2_Adapter_PMLog_Start")
             .and_then(|()| {
                 if out.address.is_null() {
-                    unsafe { stop(self.context, self.index, device) };
+                    unsafe { stop(self.adl.context, self.index, device) };
                     return Err("ADL2_Adapter_PMLog_Start gave no log".into());
                 }
                 Ok(())
@@ -857,7 +881,7 @@ impl AdlPower {
     }
 
     fn watts(&mut self) -> Option<f32> {
-        let (context, index) = (self.context, self.index);
+        let (context, index) = (self.adl.context, self.index);
         first_reading(&mut self.sources, Instant::now(), |r| r.read(context, index))
     }
 
@@ -917,11 +941,10 @@ impl Drop for AdlPower {
     fn drop(&mut self) {
         for s in std::mem::take(&mut self.sources) {
             if let Ok(Reader::Log { device, stop, .. }) = s.reader {
-                unsafe { stop(self.context, self.index, device) };
+                unsafe { stop(self.adl.context, self.index, device) };
                 self.drop_device(device);
             }
         }
-        unsafe { (self.destroy)(self.context) };
     }
 }
 

@@ -459,6 +459,17 @@ fn render(f: &Facts) -> String {
                         .collect();
                     let _ = writeln!(s, "  - fans: {}", fans.join(", "));
                 }
+                for c in &d.fans {
+                    let Some(gpu) = &c.gpu_control else { continue };
+                    let requested = st.fans.iter().find(|f| f.channel == format!("{}/{}", d.id, c.id)).and_then(|f| f.duty);
+                    let pct = |v: Option<u8>| v.map_or_else(|| "unknown".to_string(), |v| format!("{v}%"));
+                    let mode = match gpu.manual { Some(true) => "manual", Some(false) => "auto", None => "unknown" };
+                    let action = if gpu.reset_failed { ", automatic reset failed" } else if gpu.paused { ", paused after retry" }
+                        else if gpu.retried { ", retried" } else { "" };
+                    let rpm = c.rpm.map_or_else(|| "unknown".to_string(), |r| r.to_string());
+                    let _ = writeln!(s, "  - {}: requested {}, target {}, reported {}, RPM {rpm}, mode {mode}{action}",
+                        c.id, pct(requested), pct(gpu.target), pct(c.duty));
+                }
                 if !d.lights.is_empty() {
                     let lights: Vec<String> = d
                         .lights
@@ -983,6 +994,20 @@ about the table"
         let text = render(&f);
         assert!(text.contains("\nMissing: IntelMSR.bin (CPU temperature and power)\n"), "{text}");
         assert!(!text.contains("AppData"));
+    }
+
+    #[test]
+    fn gpu_report_distinguishes_command_from_driver_feedback() {
+        let mut f = facts();
+        let st = f.service.as_mut().unwrap();
+        st.devices[0].id = "gpu".into();
+        let c = &mut st.devices[0].fans[0];
+        c.id = "fan1".into();
+        c.duty = Some(0);
+        c.rpm = Some(0);
+        c.gpu_control = Some(camless_core::status::GpuControl { manual: Some(false), paused: true, ..Default::default() });
+        st.fans.push(camless_core::status::FanValue { channel: "gpu/fan1".into(), duty: Some(55), failsafe: false, on_device: false });
+        assert!(render(&f).contains("fan1: requested 55%, target unknown, reported 0%, RPM 0, mode auto, paused after retry"));
     }
 
     #[test]

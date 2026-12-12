@@ -315,6 +315,7 @@
   // liquid, then the CPU. Liquid needs no driver or administrator rights.
   function defaultSensor(id) {
     const ids = sensors().map((s) => s.id);
+    if (fan(id)?.hw?.gpu_control) return 'gpu.temp';
     const own = `${devOf(id)}.liquid`;
     if (ids.includes(own)) return own;
     const f = fan(id);

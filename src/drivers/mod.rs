@@ -288,6 +288,14 @@ pub trait Driver {
         false
     }
 
+    /// Feedback after writes and handbacks, which can change after poll().
+    fn update_status(&self, _device: &mut Device) {}
+
+    /// The device lost a setting before the periodic refresh.
+    fn needs_duty(&self, _channel: &str) -> bool {
+        false
+    }
+
     /// Host-driven duties, by fan id.
     fn set_duties(&mut self, duties: &[(&str, u8)]) -> Result<()>;
 
@@ -394,15 +402,14 @@ pub fn allowed(model: &Model, devices: &Devices) -> bool {
 }
 
 /// The devices inside the PC that the settings turn on.
-pub fn scan_host(devices: &Devices) -> Vec<Found> {
+pub fn scan_host(devices: &Devices, sensors: &crate::sensors::Sensors) -> Vec<Found> {
     board::hand_back_abandoned();
-    gpu::hand_back_abandoned();
     let mut found = Vec::new();
     if devices.motherboard {
         found.extend(board::found());
     }
     if devices.gpu {
-        found.extend(gpu::found());
+        found.extend(gpu::found(sensors));
     }
     found
 }

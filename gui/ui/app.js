@@ -574,6 +574,17 @@
       out.push({ kind: 'error', html: `<b>Liquid is at ${K.temp(max)}.</b> Every fan camless controls runs at 100% until it cools below ${K.temp(55, 0)}.` });
     }
     for (const d of status.devices) if (d.error) out.push({ kind: 'warn', html: `<b>${esc(d.name)} is not available.</b> ${esc(cap(d.error))}` });
+    for (const d of status.devices) {
+      if (!d.connected) continue;
+      for (const fan of d.fans) {
+        const gpu = fan.gpu_control;
+        if (!gpu?.paused && !gpu?.reset_failed) continue;
+        const message = gpu.reset_failed
+          ? 'camless could not restore automatic fan control. Check the GPU temperature and restore the default fan settings in the driver.'
+          : 'The card did not hold the requested speed. camless returned control to the card. Check for other fan apps, then remove and reassign the curve to try again.';
+        out.push({ kind: gpu.reset_failed ? 'error' : 'warn', html: `<b>${esc(d.name)} · ${esc(fan.name)}</b> ${message}` });
+      }
+    }
     // Until a report about them went to GitHub.
     const fresh = (status.unsupported || []).filter((u) => !(K.prefs.reported || []).includes(usbId(u)));
     if (fresh.length) {
@@ -1061,7 +1072,7 @@
     return {
       model: () => {
         const c = cur(), f = fanId ? S.fan(fanId) : null;
-        const minDuty = f ? f.minDuty : 0;
+        const minDuty = f && !f.hw?.gpu_control ? f.minDuty : 0;
         if (c && c.kind === 'fixed') return { kind: 'fixed', duty: c.duty, range: [20, 100], minDuty };
         if (!c || c.kind !== 'graph') return { kind: 'fixed', duty: 0, range: [20, 100], disabled: true };
         // The cooler's own floor applies to what it stores, by its liquid temperature.
@@ -1136,9 +1147,13 @@
     track(() => ed.destroy());
     const note = $('.cam-ch-note'), share = $('.cam-ch-share'), off = $('.cam-ch-off');
     const floorNote = $('.cam-ch-floor'), fixedBox = $('.cam-ch-fixed');
+    function setFixed(v, final) {
+      const f = S.fan(id);
+      const duty = v === 0 && f?.hw?.gpu_control ? 0 : Math.max(v, f?.minDuty || 0);
+      editCurve(nameOf(), { duty }, final);
+    }
     const fixedSlider = slider({ min: 0, max: 100, value: 0, label: 'Fixed speed', format: (v) => `${v}%`,
-      onInput: (v) => { const f = S.fan(id); editCurve(nameOf(), { duty: Math.max(v, (f && f.minDuty) || 0) }, false); },
-      onChange: (v) => { const f = S.fan(id); editCurve(nameOf(), { duty: Math.max(v, (f && f.minDuty) || 0) }, true); } });
+      onInput: (v) => setFixed(v, false), onChange: (v) => setFixed(v, true) });
     fixedBox.appendChild(fixedSlider);
     const rpmB = $('.rpm b'), dutyB = $('.duty b');
     more.addEventListener('click', () => fanSettings(id));
@@ -1149,7 +1164,7 @@
     function subText(f) {
       const parts = [];
       if (lightId) parts.push(fanText(lightId, false));
-      if (f.minDuty) parts.push(`Never below ${f.minDuty}%`);
+      if (f.minDuty) parts.push(f.hw?.gpu_control ? `Manual minimum ${f.minDuty}%, 0% returns control to the card` : `Never below ${f.minDuty}%`);
       if (f.hw && f.hw.connected === false) parts.push('No fan detected');
       if (f.missing && S.status) parts.push('Not found now');
       return parts.join(', ');
@@ -1186,8 +1201,13 @@
       floorNote.hidden = !floors && !least;
       floorNote.classList.toggle('least', !!least);
       if (least) { floorNote.lastElementChild.textContent = `Never below ${least}%`; floorNote.title = 'This device does not run slower than this.'; }
+      if (least && f.hw?.gpu_control) {
+        floorNote.lastElementChild.textContent = `0% auto · min ${least}%`;
+        floorNote.title = 'At 0% the card controls the fans and decides whether to stop them.';
+      }
       if (floors) { floorNote.lastElementChild.textContent = `${least ? `Never below ${least}%, cooler` : 'Cooler'} takes over at ${K.temp(45, 0)}`; floorNote.title = `The cooler runs this curve itself, so it keeps working when camless is closed. It speeds up on its own from ${K.temp(45, 0)}, whatever the curve says.`; }
-      if (p === 'none') off.innerHTML = 'Not managed by camless: the device keeps its last setting. Pick a preset to control it.';
+      if (p === 'none' && f.hw?.gpu_control) off.textContent = 'The card controls this fan. Pick a preset to control it.';
+      else if (p === 'none') off.innerHTML = 'Not managed by camless: the device keeps its last setting. Pick a preset to control it.';
       else if (p === 'advanced') off.innerHTML = `Follows <b>${esc(c.name)}</b>, a ${c.kind} curve: ${esc(describeCurve(c))}. <button type="button" class="cam-link" data-a="edit">Edit curve</button>`;
       if (shown) {
         const sensor = c.kind === 'graph' ? c.sensor : S.defaultSensor(id);
@@ -1209,7 +1229,17 @@
     function live() {
       const f = S.fan(id), v = S.fanValue(id), c = cur();
       rpmB.textContent = K.rpm(f && f.hw ? f.hw.rpm : null);
-      const duty = v && v.duty != null ? v.duty : f && f.hw ? f.hw.duty : null;
+      const gpu = f?.hw?.gpu_control;
+      const duty = gpu ? f.hw.duty : v?.duty ?? f?.hw?.duty;
+      if (gpu) {
+        const request = v?.duty;
+        sub.textContent = gpu.reset_failed ? 'Automatic control could not be restored'
+          : gpu.paused ? 'Control paused · GPU automatic'
+          : request === 0 ? '0% requested · GPU automatic'
+          : request != null ? `Requested ${request}%${gpu.retried ? ' · retried' : ''}` : '';
+        sub.hidden = !sub.textContent;
+        dutyB.parentElement.title = 'Fan speed reported by the GPU driver';
+      }
       dutyB.textContent = duty == null ? '--' : Math.round(duty);
       const reads = c && c.kind === 'graph' ? S.value(c.sensor) : null;
       srcNow.textContent = c && c.kind === 'graph' && reads == null ? 'N/A' : reads == null ? '' : reading(c.sensor, reads, 0);
@@ -1250,7 +1280,7 @@
         body.appendChild(h(`<p class="cam-hint cam-lead">The channels you pick follow <b>${esc(name)}</b> (${esc(describeCurve(S.curve(name)))}). It stays one curve: a later change applies to all of them, until one gets its own curve again.</p>`));
         for (const f of others) {
           const c = S.fanCfg(f.id);
-          const now = c && c.curve === name ? 'already follows it' : f.minDuty ? `never below ${f.minDuty}%` : c && c.curve ? `follows ${c.curve}` : '';
+          const now = c && c.curve === name ? 'already follows it' : f.hw?.gpu_control ? '0% returns control to the card' : f.minDuty ? `never below ${f.minDuty}%` : c && c.curve ? `follows ${c.curve}` : '';
           const lab = h(`<label class="cam-check"><input type="checkbox"><span>${esc(fanLabel(f.id))}</span><small>${esc(now)}</small></label>`);
           const box = lab.querySelector('input');
           if (c && c.curve === name) { box.checked = true; box.disabled = true; }
@@ -1282,7 +1312,7 @@
           row('Curve', 'Channels that pick the same curve share it.', select({ options: curves, value: d.curve, label: 'Curve', onChange: (v) => { d.curve = v; } })),
           row('Offset', 'Added to the curve’s speed.', slider({ min: Math.min(-30, d.offset), max: Math.max(30, d.offset), value: d.offset, label: 'Offset', format: (v) => (v > 0 ? '+' : '') + v + '%', onInput: (v) => { d.offset = v; } })),
           row('Minimum', null, slider({ min: 0, max: 100, value: d.min, label: 'Minimum', format: pct, onInput: (v) => { d.min = v; } })),
-          row('Maximum', f && f.minDuty ? `The device does not go below ${f.minDuty}%.` : null, slider({ min: 0, max: 100, value: d.max, label: 'Maximum', format: pct, onInput: (v) => { d.max = v; } })),
+          row('Maximum', f?.hw?.gpu_control ? `0% returns control to the card. Manual minimum: ${f.minDuty}%.` : f?.minDuty ? `The device does not go below ${f.minDuty}%.` : null, slider({ min: 0, max: 100, value: d.max, label: 'Maximum', format: pct, onInput: (v) => { d.max = v; } })),
           row('Fastest rise', 'In % per second; 0 is no limit.', numField({ get: () => d.step_up, set: (v) => { d.step_up = v; }, min: 0, max: 100, unit: '% / s', label: 'Fastest rise' })),
           row('Fastest fall', 'In % per second; 0 is no limit.', numField({ get: () => d.step_down, set: (v) => { d.step_down = v; }, min: 0, max: 100, unit: '% / s', label: 'Fastest fall' })),
           c0.curve ? row('Curve details', 'Its name, points and how quickly it follows.', button('Edit curve…', { small: true, onClick: () => { K.closeOverlays(); curveDialog(c0.curve); } })) : '',
@@ -3901,10 +3931,10 @@
     // Off by default: the card's own curve drives its fans. NVIDIA on Windows, AMD on Linux.
     const gpu = S.config && row('GPU fans', linux()
       ? 'camless also sets the fans of an AMD graphics card you give a curve, experimental, through the amdgpu driver. The card’s own curve keeps the others, and gets each fan back when camless stops.'
-      : 'camless also sets the fans of an NVIDIA graphics card you give a curve, experimental, through NVIDIA’s NVML. This needs the service to run as administrator. The card’s own curve keeps the others, and gets each fan back when camless stops.', toggle({
+      : 'Experimental support for NVIDIA (NVML, requires administrator rights) and AMD cards with direct percentage control (ADL). Assign a curve to control a fan. At 0% the card decides whether it can stop.', toggle({
       checked: !!(S.config.devices && S.config.devices.gpu), label: 'GPU fans',
       onChange: async (v) => {
-        if (v && !(await confirmBox({ title: 'Drive the graphics card’s fans', text: 'camless then sets each fan you give a curve and hands it back to the card when it stops. Give them a curve on the GPU’s temperature. Nobody has reported camless working on a graphics card’s fans yet.', ok: 'Turn on' }))) { go(); return; }
+        if (v && !(await confirmBox({ title: 'Drive the graphics card’s fans', text: 'camless then sets each fan you give a curve and hands it back to the card when it stops. Give them a curve on the GPU’s temperature. Keep other fan control apps closed and check that the fans respond.', ok: 'Turn on' }))) { go(); return; }
         editCfg((x) => setDevice(x, 'gpu', v));
       },
     }));

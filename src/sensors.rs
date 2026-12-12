@@ -17,6 +17,8 @@ mod os;
 #[path = "sensors/windows.rs"]
 mod os;
 #[cfg(windows)]
+pub(crate) use os::Adl;
+#[cfg(windows)]
 pub use os::{cpu_maker, nvml as nvml_library, pawnio_module_file, reg_dword, reg_string, PAWNIO_LIB};
 pub use os::{cpu_name, NO_CPU_TEMP};
 
@@ -151,6 +153,14 @@ pub struct Sensors {
 }
 
 impl Sensors {
+    #[cfg(windows)]
+    pub fn wddm_pci(&self) -> Option<[u32; 3]> {
+        match &self.gpu {
+            Some(Gpu::Wddm(card)) => card.pci(),
+            _ => None,
+        }
+    }
+
     /// `pawnio_module` is the signed `IntelMSR.bin` or `AMDFamily17.bin`, or why it
     /// could not be read; without it, or without admin rights, CPU temperature and
     /// power are absent on Windows. Linux reads hwmon, which needs neither.

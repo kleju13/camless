@@ -346,7 +346,8 @@ fn status(config: &Path) -> Result<()> {
     let api = HidApi::new()?;
     let devices = Config::load(config).map(|c| c.devices).unwrap_or_default();
     let (mut found, unsupported) = drivers::scan(&api, devices.other_brands);
-    found.extend(drivers::scan_host(&devices));
+    let mut s = sensors::Sensors::open(sensors::pawnio_module(None));
+    found.extend(drivers::scan_host(&devices, &s));
     if found.is_empty() {
         println!("no supported NZXT device found");
     }
@@ -396,7 +397,6 @@ fn status(config: &Path) -> Result<()> {
     for u in &unsupported {
         println!("{:04x}:{:04x} {}: no driver yet (see CONTRIBUTING.md)", u.vid, u.pid, u.product);
     }
-    let mut s = sensors::Sensors::open(sensors::pawnio_module(None));
     s.read();
     std::thread::sleep(Duration::from_millis(500));
     for x in s.read().list(s.gpu_name.is_some()) {
