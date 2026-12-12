@@ -492,17 +492,41 @@ body.light { background: #f7f6fa; }
 .cam-hlayout label { display: flex; align-items: center; gap: 12px; margin-left: 8px; cursor: pointer; }
 .cam-hlayout .cam-btn { margin-left: auto; }
 
+/* Keep editing handles off the plot: dragging on the canvas always zooms. */
+.cam-hinstructions { flex-basis: 100%; color: var(--t3); font-size: 12px; font-weight: 400; }
+.cam-hist:not(.editing) :is(.cam-hgrip, .cam-hedge, .cam-hsize) { display: none; }
+.cam-hgrid .cam-hgrip { margin: -3px 0 -3px -6px; flex: none; width: 22px; height: 26px; cursor: grab; touch-action: none; }
+.cam-hgrip::before { content: ""; width: 12px; height: 18px; background: radial-gradient(circle, currentColor 1.4px, transparent 1.6px) 0 0 / 6px 6px; }
+.cam-hmoving { position: fixed; z-index: 20; pointer-events: none; padding: 5px 10px; font-size: 13px; font-weight: 600; color: var(--on-primary); background: var(--primary); border-radius: var(--radius); }
+.cam-hgrip.active { cursor: grabbing; color: var(--accent); }
+.cam-hsize { position: absolute; bottom: 6px; left: 12px; width: 84px; padding: 3px 4px; background: var(--ctl); border: 1px solid var(--ctl-line); border-radius: var(--radius); color: var(--t2); font: 500 12px var(--font); cursor: pointer; }
+.cam-hsize:focus-visible { outline: 2px solid var(--accent); }
+.cam-hist.editing .cam-hhead { position: relative; z-index: 1; align-items: center; min-height: 24px; }
+.cam-hist.editing .cam-hhead .cam-hbig { opacity: 1; }
+.cam-hist.editing .cam-hgrid :is(.cam-hero, .cam-hpanel) { padding-bottom: 40px; }
+.cam-hist.editing .cam-hgrid .big { padding-inline: 14px; }
+.cam-hedge { all: unset; position: absolute; display: grid; place-items: center; color: var(--t4); touch-action: none; }
+.cam-hedge.height { height: 24px; bottom: 6px; left: max(102px, 50% - 32px); width: 64px; cursor: ns-resize; }
+.cam-hedge.width { width: 14px; right: 0; top: 20%; bottom: 20%; cursor: ew-resize; }
+.cam-hedge::after { content: ""; background: currentColor; border-radius: 2px; }
+.cam-hedge.height::after { width: 38px; height: 3px; }
+.cam-hedge.width::after { height: 38px; width: 3px; }
+.cam-hedge:is(:hover, :focus-visible, .active) { color: var(--accent); background: var(--accent-soft); }
+.cam-hist.editing .cam-hgrid .insert-before { box-shadow: inset 3px 0 var(--accent); background: var(--accent-soft); }
+.cam-hist.editing .cam-hgrid .insert-after { box-shadow: inset -3px 0 var(--accent); background: var(--accent-soft); }
+.cam-hgrid :is(.cam-hero, .cam-hpanel):has(.cam-hgrip.active) { opacity: .55; }
+
 /* Split each row between the available charts. Clip the leading separator on
    each row, keeping the labels level with the page heading. */
-.cam-hgrid, .cam-heroes { display: flex; flex-wrap: wrap; overflow-x: clip; }
+.cam-hgrid, .cam-heroes { display: flex; align-items: flex-start; flex-wrap: wrap; overflow-x: clip; }
 .cam-hgrid { margin-inline: -18px; }
 .cam-heroes { position: relative; flex: 0 0 100%; }
 .cam-heroes::before, .cam-heroes::after { content: ""; position: absolute; inset-inline: 18px; height: 1px; background: var(--sep); }
 .cam-heroes::before { top: 0; }
 .cam-heroes::after { bottom: 0; }
-.cam-hero, .cam-hpanel { container-type: inline-size; display: flex; flex-direction: column; min-width: 0; flex: 1 1 240px; margin-left: -1px; border: 0; border-radius: 0; background: none; border-left: 1px solid var(--sep); padding: 14px 18px 4px; }
+.cam-hero, .cam-hpanel { position: relative; container-type: inline-size; display: flex; flex-direction: column; min-width: 0; flex: var(--share, 100) 1 216px; margin-left: -1px; border: 0; border-radius: 0; background: none; border-left: 1px solid var(--sep); padding: 14px 18px 4px; }
 .cam-hero { padding-block: 12px 6px; --reading: clamp(36px, 40cqi - 48px, var(--reading-max, 84px)); }
-.cam-hgrid .big { order: 1; flex: 0 0 calc(100% - 36px); margin-inline: 18px; padding-inline: 0; border-left: 0; border-top: 1px solid var(--sep); }
+.cam-hgrid .big { flex: 0 0 calc(100% - 36px); margin-inline: 18px; padding-inline: 0; border-left: 0; border-top: 1px solid var(--sep); }
 .cam-hist.bordered :is(.cam-hgrid, .cam-heroes) { margin-inline: 0; gap: 12px; }
 .bordered .cam-heroes::before, .bordered .cam-heroes::after { display: none; }
 .bordered .cam-hgrid :is(.cam-hero, .cam-hpanel) { margin: 0; padding: 14px; border: 1px solid var(--ctl-line); border-radius: var(--radius); }
@@ -511,7 +535,7 @@ body.light { background: #f7f6fa; }
 .cam-hero h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .cam-hero h3 small { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--t3); }
 .cam-hero-read { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 2px 8px; margin-top: 2px; padding-bottom: 6px; }
-.cam-hist[data-size=compact] .cam-hero { --reading-max: 60px; }
+.cam-hero[data-size=compact] { --reading-max: 60px; }
 .cam-hero-num { font: 600 var(--reading)/.98 var(--num); letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cam-hero-num small { font: 500 clamp(15px, var(--reading) * .25, 20px)/1 var(--font); vertical-align: calc(var(--reading) * .5); margin-left: 3px; color: var(--t3); }
 .cam-hero-num.na { font-size: min(40px, var(--reading) * .6); line-height: calc(var(--reading) * .98); color: var(--t4); }
@@ -522,10 +546,10 @@ body.light { background: #f7f6fa; }
    The plot always sizes its canvas, including after Enlarge. Letting canvas
    pixels size the plot would multiply its height by the display scale on redraw. */
 .cam-hgrid { --row-height: calc((100vh - 372px) / 2); --plot: clamp(120px, min(var(--row-height), 72cqi), 320px); --expanded: clamp(240px, 48vh, 460px); }
-.cam-hist[data-size=compact] .cam-hgrid { --plot: clamp(100px, min(var(--row-height) * .68, 50cqi), 210px); --expanded: clamp(200px, 36vh, 340px); }
-.cam-hist[data-size=large] .cam-hgrid { --plot: clamp(180px, min(var(--row-height) * 1.3, 92cqi), 420px); --expanded: clamp(300px, 60vh, 600px); }
-.cam-hgrid .cam-chart-plot { margin-top: auto; flex: none; height: var(--plot); }
-.cam-hgrid .big .cam-chart-plot { height: var(--expanded); }
+.cam-hgrid [data-size=compact] { --plot: clamp(100px, min(var(--row-height) * .68, 50cqi), 210px); --expanded: clamp(200px, 36vh, 340px); }
+.cam-hgrid [data-size=large] { --plot: clamp(180px, min(var(--row-height) * 1.3, 92cqi), 420px); --expanded: clamp(300px, 60vh, 600px); }
+.cam-hgrid .cam-chart-plot { margin-top: auto; flex: none; height: var(--manual-height, var(--plot)); }
+.cam-hgrid .big .cam-chart-plot { height: var(--manual-height, var(--expanded)); }
 .cam-hgrid canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .cam-hpanel .cam-hlegend.dense { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 10px; }
 .cam-hpanel .cam-hlegend.dense .cam-legend span { overflow: hidden; text-overflow: ellipsis; }

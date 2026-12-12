@@ -14,6 +14,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("kit.js", JS, include_bytes!("../ui/kit.js")),
     ("kraken-draw.js", JS, include_bytes!("../ui/kraken-draw.js")),
     ("curve-editor.js", JS, include_bytes!("../ui/curve-editor.js")),
+    ("chart-layout.js", JS, include_bytes!("../ui/chart-layout.js")),
     ("app.js", JS, include_bytes!("../ui/app.js")),
     ("archivo.woff2", "font/woff2", include_bytes!("../ui/archivo.woff2")),
     ("saira-num.woff2", "font/woff2", include_bytes!("../ui/saira-num.woff2")),

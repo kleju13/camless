@@ -75,7 +75,14 @@ The service records every sensor, and the speed and duty of every fan, while it 
 
 *Monitoring → History* shows them for the last 10 minutes, hour, 24 hours, 7 days or 30 days, a chart for each kind: liquid temperature, CPU and GPU temperature, load, power, fan and pump speeds, and the frame rate while Games is on. Liquid has a chart of its own, scaled close around its readings, so a change of a degree shows; the line at 55 °C, where every fan goes to 100 %, shows once the readings come near it. Each series gives its reading now, its average and its highest over the range. Pointing at a chart shows the readings at that moment, and a line marks it in the others. Dragging across a chart zooms in: sideways on a stretch of time, for every chart, which loads again finer where the history has it; up or down on the values of that chart; far both ways on both. A double-click or *Reset zoom* zooms out. The button in a chart's corner makes it as wide as the page and taller, and the app remembers it. Over 24 hours and more, a point stands for several minutes: the line is their average, and a shade above it shows how high they went. `camless run --demo` keeps its simulated readings in memory only.
 
-On *Monitoring*, choose *Layout* to set the chart size to *Compact*, *Default* or *Large* and turn chart borders on or off. The charts fit the available window width. The app remembers these choices on this PC. *Reset layout* restores the default size, removes borders and returns enlarged charts to their rows. It keeps the time range and zoom.
+On *Monitoring*, open *Layout* to rearrange charts, set a base size (*Compact*, *Default* or *Large*) and turn chart borders on or off.
+
+- Drag the dots beside a title onto another chart to move it to that position, even in a different row.
+- Choose a size below any chart. *Auto* follows the base size. Drag the bottom handle to set the plot height by hand, from 100 to 600 pixels.
+- Drag the handle on the right to share space with the next chart in the row. The proportions adapt to the window width.
+- Use the arrow keys on a focused handle to move or resize. Press Escape to cancel a drag. Dragging inside the plot still zooms in.
+
+The app saves changes on this PC. Choose *Layout* again to hide the handles. *Reset layout* restores the original order, sizes and borders, including charts you enlarged. It keeps the time range and zoom.
 
 ## Games
 

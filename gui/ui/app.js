@@ -294,7 +294,7 @@
     ]);
   }
   // Not while something is dragged or a dialog or menu is open.
-  const busy = () => !!document.querySelector('.ce-dragging, .cam-backdrop, .cam-menu');
+  const busy = () => !!document.querySelector('.ce-dragging, .cam-hgrip.active, .cam-hedge.active, .cam-backdrop, .cam-menu');
 
   function boot() {
     const light = K.prefs.theme === 'light';
@@ -2309,42 +2309,6 @@
     host.appendChild(charts);
   }
 
-  // Keep the controls above the plots so each change is visible straight away.
-  function chartLayout(charts, resetEnlarged) {
-    const options = ['compact', 'default', 'large'].map((value) => ({ value, label: cap(value) }));
-    const saved = K.prefs.histLayout;
-    const panel = h(`<div class="cam-hlayout" id="${K.uid('layout')}" hidden><span>Chart size</span><label>Chart borders</label></div>`);
-    const sizes = choice({ label: 'Chart size', options, value: 'default', onChange: (size) => update(size, charts.classList.contains('bordered')) });
-    const borderSwitch = toggle({ label: 'Chart borders', onChange: (borders) => update(charts.dataset.size, borders) });
-    function update(size, borders, save = true) {
-      charts.dataset.size = size;
-      charts.classList.toggle('bordered', borders);
-      sizes.set(size);
-      borderSwitch.set(borders);
-      if (save) K.setPref('histLayout', { size, borders });
-    }
-    update(options.some((o) => o.value === saved?.size) ? saved.size : 'default', saved?.borders === true, false);
-
-    const reset = button('Reset layout', { small: true, onClick: () => {
-      resetEnlarged();
-      update('default', false);
-    } });
-    const label = panel.querySelector('label');
-    label.before(sizes);
-    label.appendChild(borderSwitch);
-    panel.appendChild(reset);
-    charts.firstElementChild.after(panel);
-
-    const open = button('Layout', { small: true, icon: 'panel', onClick: () => {
-      panel.hidden = !panel.hidden;
-      open.setAttribute('aria-expanded', String(!panel.hidden));
-    } });
-    open.classList.add('cam-layout-btn');
-    open.setAttribute('aria-controls', panel.id);
-    open.setAttribute('aria-expanded', 'false');
-    return open;
-  }
-
   /* History from the service: the last hour a second at a time, and 30 days of
      minutes. A small chart for each kind of reading, all over the range picked above
      them. The pointer over one shows that moment in it, and a line at that moment in
@@ -2473,14 +2437,20 @@
     // charts.
     const unzoom = button('Reset zoom', { small: true, onClick: () => resetZoom() });
     unzoom.hidden = true;
+    // A single plot can resize without changing the grid's outer bounds.
+    // Wait for the canvas observers to cache the new sizes before drawing.
+    const ro = new ResizeObserver(() => { alignLegends(); editor?.dividers(); redraw(); });
+    ro.observe(grid);
+    track(() => ro.disconnect());
+    const editor = win ? null : window.chartLayout(el, grid, ro, () => {
+      big.clear();
+      K.setPref(bigPref, []);
+      layout();
+    });
     if (!win) {
       head.appendChild(unzoom);
       head.appendChild(choice({ options: HIST_RANGES, value: span, label: 'Range', onChange: (v) => { span = v; zoom = null; K.setPref('histSpan', v); load(); } }));
-      head.appendChild(chartLayout(el, () => {
-        big.clear();
-        layout();
-        K.setPref(bigPref, []);
-      }));
+      head.appendChild(editor.button);
     }
     if (win) {
       zoomBar.appendChild(button('See it all', { small: true, onClick: () => resetZoom() }));
@@ -2537,7 +2507,6 @@
     // A session's charts are strips under each other on one time axis, each named on
     // its left with its readings; the others are a grid of panels.
     if (win) grid.className = 'cam-panel cam-strips';
-    const heroes = h('<div class="cam-heroes"></div>');
     // The large numbers, in the color of the temperature they say.
     function heroRead() {
       for (const p of panels) {
@@ -2552,7 +2521,6 @@
     function build(list) {
       key = keyOf(list);
       grid.textContent = '';
-      heroes.textContent = '';
       grid.hidden = !list.length;
       hoverP = null; drag = null;
       panels = list.map((p) => {
@@ -2593,8 +2561,6 @@
         cv.addEventListener('pointerleave', () => { if (!drag && hoverP === panel) { hoverT = null; hoverP = null; redraw(); } });
         cv.addEventListener('dblclick', () => resetZoom(panel));
         if (p.hero) {
-          if (!heroes.isConnected) grid.prepend(heroes);
-          heroes.appendChild(box);
           panel.num = box.querySelector('.cam-hero-num');
           panel.stats = (p.stats || []).map((st) => {
             const row = h('<div></div>'), dt = h('<dt></dt>'), dd = h('<dd></dd>');
@@ -2602,9 +2568,11 @@
             box.querySelector('.cam-hero-stats').appendChild(row);
             return { st, row, dd };
           });
-        } else grid.appendChild(box);
+        }
+        if (win) grid.appendChild(box);
         return panel;
       });
+      editor?.build(panels);
       heroRead();
       layout(); alignLegends();
       help.hidden = !!win || !panels.length;
@@ -2629,6 +2597,7 @@
         p.grow.setAttribute('aria-label', b ? `Make ${p.title} smaller` : `Enlarge ${p.title}`);
         p.grow.innerHTML = b ? I.shrink : I.expand;
       }
+      editor?.arrange();
     }
 
     async function load() {
@@ -2850,7 +2819,7 @@
         ctx.setLineDash([]); ctx.globalAlpha = 1; ctx.fillStyle = markInk; ctx.textAlign = 'left';
         // A warm mark says its value on the axis, clear of the line at the plot's right edge.
         if (p.markWarm) { ctx.textAlign = 'right'; ctx.clearRect(0, y - 8, pl - 2, 16); ctx.fillText(ax.label(conv(p.mark)).replace(/[^\d.,k]+$/, ''), pl - 8, y + 3.5); }
-        else ctx.fillText(`${K.temp(p.mark, 0)}: every fan at 100%`, pl + 6, y - 5);
+        else ctx.fillText(`${K.temp(p.mark, 0)}: every fan at 100%`, pl + 6, y < 17 ? y + 14 : y - 5);
         ctx.restore();
       }
       // A gap in the readings, such as the service being off, breaks the line; a second
@@ -3122,10 +3091,6 @@
       if (k === 'unit') for (const p of panels) if (p.kind === 'temp') yZoom.delete(p.id);
       drawAll();
     }));
-    // Let the canvas observers cache the new plot sizes before drawing.
-    const ro = new ResizeObserver(() => { alignLegends(); redraw(); });
-    ro.observe(grid);
-    track(() => ro.disconnect());
     if (!win) build(histPanels());
     load();
     return el;
