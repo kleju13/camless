@@ -30,10 +30,13 @@ user=$(id -un)
 
 # The folders go into the menu entry and the service, where these characters would
 # mean something else.
-for path in "$bin" "$config"; do
+nl='
+'
+cr=$(printf '\r')
+for path in "$bin" "$config" "${XDG_CONFIG_HOME:-}"; do
   case $path in
-    *[\|\&\\\"\$%\`]*)
-      echo "camless cannot be installed with | & \\ \" \$ % or \` in a folder's name: $path" >&2
+    *[\|\&\\\"\$%\`]*|*"$nl"*|*"$cr"*)
+      echo "camless cannot be installed with | & \\ \" \$ % \` or line breaks in a folder's name: $path" >&2
       exit 1 ;;
   esac
 done
@@ -67,7 +70,7 @@ set -- "$here/71-camless.rules" "$rules"
 # fan rule: camless works, but the motherboard's headers stay root's.
 fans=
 case $user in
-  *[!A-Za-z0-9._-]*|-*)
+  ""|*[!A-Za-z0-9._-]*|-*)
     echo "No motherboard fan rule for a user named $user: only letters, digits, . _ and - fit in it, so camless cannot set the motherboard's fan headers." >&2 ;;
   *)
     fans=$(mktemp)

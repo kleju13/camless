@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+const REPO_URL_PREFIX: &str = "https://github.com/kleju13/camless/";
 const LATEST: &str = "https://api.github.com/repos/kleju13/camless/releases/latest";
 /// The newest releases and betas, for the beta channel.
 const RELEASES: &str = "https://api.github.com/repos/kleju13/camless/releases?per_page=30";
@@ -86,12 +87,22 @@ pub fn channel(path: &Path) -> Updates {
     Config::load(path).map(|c| c.updates).unwrap_or_default()
 }
 
+struct Ready {
+    path: PathBuf,
+    #[cfg(windows)]
+    sha256: String,
+}
+
 static STATE: Mutex<State> =
     Mutex::new(State { busy: None, latest: None, available: false, beta: false, error: None, release: None, wanted: Updates::Stable });
 /// How the app quits; the window's event loop sets it, and `--serve` has none.
 static QUIT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// The checked setup, for `run_ready` once the app has quit.
-static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
+static READY: Mutex<Option<Ready>> = Mutex::new(None);
+
+fn trusted_url(url: &str) -> bool {
+    url.starts_with(REPO_URL_PREFIX) && !url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
 
 fn lock() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -178,9 +189,17 @@ fn latest(channel: Updates) -> Result<Option<Release>> {
             found
         }
     };
+    release_from(found)
+}
+
+fn release_from(found: Found) -> Result<Option<Release>> {
     let url = |name: &str| found.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     let (Some(setup), Some(sum)) = (url(SETUP), url(&format!("{SETUP}.sha256"))) else { return Ok(None) };
-    Ok(Some(Release { version: found.version().to_string(), beta: found.prerelease, page: found.html_url.clone(), setup, sum }))
+    let page = found.html_url.clone();
+    if !trusted_url(&setup) || !trusted_url(&sum) || !trusted_url(&page) {
+        bail!("release {} points outside {REPO_URL_PREFIX}", found.version());
+    }
+    Ok(Some(Release { version: found.version().to_string(), beta: found.prerelease, page, setup, sum }))
 }
 
 /// The newest version among the releases and betas that have a setup and its
@@ -202,8 +221,8 @@ pub fn install() -> Result<()> {
     writable_here()?;
     begin("downloading")?;
     std::thread::Builder::new().name("update".into()).spawn(move || match download(&release) {
-        Ok(path) => {
-            *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        Ok(ready) => {
+            *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(ready);
             lock().busy = Some("installing");
             quit();
         }
@@ -212,7 +231,10 @@ pub fn install() -> Result<()> {
     Ok(())
 }
 
-fn download(r: &Release) -> Result<PathBuf> {
+fn download(r: &Release) -> Result<Ready> {
+    if !trusted_url(&r.setup) || !trusted_url(&r.sum) {
+        bail!("refusing to download update outside {REPO_URL_PREFIX}");
+    }
     let setup = http::get(&r.setup).with_context(|| format!("downloading {SETUP}"))?;
     let sum = http::get(&r.sum).with_context(|| format!("downloading {SETUP}.sha256"))?;
     let want = String::from_utf8_lossy(&sum).split_whitespace().next().unwrap_or_default().to_string();
@@ -221,19 +243,47 @@ fn download(r: &Release) -> Result<PathBuf> {
         bail!("the downloaded {SETUP} does not match its checksum ({have}, expected {want})");
     }
     #[cfg(windows)]
-    return save(&setup);
+    return Ok(Ready { path: save(&setup)?, sha256: have });
     #[cfg(not(windows))]
-    return unpack(&setup);
+    return Ok(Ready { path: unpack(&setup)? });
 }
 
-/// Saves the checked setup in the user's own temp folder. Returns it.
+/// Saves the checked setup in a unique folder under the user's temp folder. Returns it.
 #[cfg(windows)]
 fn save(setup: &[u8]) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("camless-update");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    save_in(&std::env::temp_dir(), setup)
+}
+
+#[cfg(any(windows, test))]
+fn save_in(root: &Path, setup: &[u8]) -> Result<PathBuf> {
+    std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let mut dir = root.join(format!("camless-update-{pid}-{nanos}"));
+    let mut attempt = 0u32;
+    loop {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+                dir = root.join(format!("camless-update-{pid}-{nanos}-{attempt}"));
+            }
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
     let path = dir.join(SETUP);
     std::fs::write(&path, setup).with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
+}
+
+#[cfg(any(windows, test))]
+fn verify_file(path: &Path, expected_hex: &str) -> Result<()> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let have = hex(&sha256(&bytes)?);
+    if !have.eq_ignore_ascii_case(expected_hex) {
+        bail!("the downloaded {SETUP} changed before running ({have}, expected {expected_hex})");
+    }
+    Ok(())
 }
 
 /// The folder the app runs from, which the update replaces the programs in; it must
@@ -270,7 +320,7 @@ fn unpack_in(dir: &std::path::Path, tarball: &[u8]) -> Result<PathBuf> {
     let file = dir.join(SETUP);
     std::fs::write(&file, tarball).with_context(|| format!("writing {}", file.display()))?;
     let out = std::process::Command::new("tar")
-        .args(["-xzf"])
+        .args(["--force-local", "-xzf"])
         .arg(&file)
         .args(["--no-same-owner", "-C"])
         .arg(&dir)
@@ -289,10 +339,12 @@ fn unpack_in(dir: &std::path::Path, tarball: &[u8]) -> Result<PathBuf> {
 /// Starts the setup that `install` got ready, after the app's event loop has ended.
 #[cfg(windows)]
 pub fn run_ready() {
-    let Some(path) = READY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    if let Err(e) = std::process::Command::new(&path).args(SETUP_ARGS).spawn() {
+    let Some(ready) = READY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let started = verify_file(&ready.path, &ready.sha256)
+        .and_then(|()| std::process::Command::new(&ready.path).args(SETUP_ARGS).spawn().map_err(anyhow::Error::from));
+    if let Err(e) = started {
         // The window is gone, so this is the only way to say so.
-        message(&format!("camless could not start the update.\n\n{}: {e}\n\nRun it by hand, or open camless again.", path.display()));
+        message(&format!("camless could not start the update.\n\n{}: {e:#}\n\nRun it by hand, or open camless again.", ready.path.display()));
     }
 }
 
@@ -302,7 +354,8 @@ pub fn run_ready() {
 #[cfg(not(windows))]
 pub fn run_ready() {
     use std::os::unix::process::CommandExt;
-    let Some(script) = READY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let Some(ready) = READY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let script = ready.path;
     let started = (|| -> Result<()> {
         let bin = writable_here()?;
         let logs = camless_core::config::xdg_dir("XDG_STATE_HOME", ".local/state").join("camless");
@@ -327,7 +380,7 @@ pub fn run_ready() {
 
 /// The release's page on GitHub, for its notes.
 pub fn page() -> Option<String> {
-    lock().release.as_ref().map(|r| r.page.clone()).filter(|p| p.starts_with("https://github.com/"))
+    lock().release.as_ref().map(|r| r.page.clone()).filter(|p| trusted_url(p))
 }
 
 #[cfg(windows)]
@@ -468,6 +521,89 @@ mod tests {
         assert_eq!(hex(&sha256(b"abc").unwrap()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
+    #[test]
+    fn release_urls_must_stay_in_this_repo() {
+        assert!(trusted_url("https://github.com/kleju13/camless/releases/tag/v0.6.2"));
+        assert!(trusted_url("https://github.com/kleju13/camless/releases/download/v0.6.2/camless-setup.exe"));
+        assert!(!trusted_url("http://github.com/kleju13/camless/releases/tag/v0.6.2"));
+        assert!(!trusted_url("https://github.com/kleju13/camless-fork/releases/download/v1/x"));
+        assert!(!trusted_url("https://github.com/other/camless/releases/download/v1/x"));
+        assert!(!trusted_url("https://evil.example/camless-setup.exe"));
+
+        let ok = Found {
+            tag_name: "v0.7.0".into(),
+            html_url: "https://github.com/kleju13/camless/releases/tag/v0.7.0".into(),
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                Asset { name: SETUP.into(), browser_download_url: format!("{REPO_URL_PREFIX}releases/download/v0.7.0/{SETUP}") },
+                Asset {
+                    name: format!("{SETUP}.sha256"),
+                    browser_download_url: format!("{REPO_URL_PREFIX}releases/download/v0.7.0/{SETUP}.sha256"),
+                },
+            ],
+        };
+        assert!(release_from(ok).unwrap().is_some());
+
+        let bad_setup = Found {
+            tag_name: "v0.7.0".into(),
+            html_url: "https://github.com/kleju13/camless/releases/tag/v0.7.0".into(),
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                Asset { name: SETUP.into(), browser_download_url: "https://evil.example/setup.exe".into() },
+                Asset {
+                    name: format!("{SETUP}.sha256"),
+                    browser_download_url: format!("{REPO_URL_PREFIX}releases/download/v0.7.0/{SETUP}.sha256"),
+                },
+            ],
+        };
+        assert!(release_from(bad_setup).is_err());
+
+        let bad_sum = Found {
+            tag_name: "v0.7.0".into(),
+            html_url: "https://github.com/kleju13/camless/releases/tag/v0.7.0".into(),
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                Asset { name: SETUP.into(), browser_download_url: format!("{REPO_URL_PREFIX}releases/download/v0.7.0/{SETUP}") },
+                Asset { name: format!("{SETUP}.sha256"), browser_download_url: "https://evil.example/sum".into() },
+            ],
+        };
+        assert!(release_from(bad_sum).is_err());
+
+        let bad_page = Found {
+            tag_name: "v0.7.0".into(),
+            html_url: "https://evil.example/notes".into(),
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                Asset { name: SETUP.into(), browser_download_url: format!("{REPO_URL_PREFIX}releases/download/v0.7.0/{SETUP}") },
+                Asset {
+                    name: format!("{SETUP}.sha256"),
+                    browser_download_url: format!("{REPO_URL_PREFIX}releases/download/v0.7.0/{SETUP}.sha256"),
+                },
+            ],
+        };
+        assert!(release_from(bad_page).is_err());
+    }
+
+    #[test]
+    fn save_in_creates_unique_dirs_and_verify_file_catches_tampering() {
+        let root = std::env::temp_dir().join(format!("camless-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let payload = b"setup binary bytes";
+        let expected = hex(&sha256(payload).unwrap());
+        let a = save_in(&root, payload).unwrap();
+        let b = save_in(&root, payload).unwrap();
+        assert_ne!(a.parent(), b.parent());
+        assert!(a.parent().unwrap().file_name().unwrap().to_str().unwrap().starts_with("camless-update-"));
+        verify_file(&a, &expected).unwrap();
+        std::fs::write(&a, b"tampered").unwrap();
+        assert!(verify_file(&a, &expected).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A tarball made by tar, unpacked over the last one, yields its install.sh.
     #[cfg(not(windows))]
     #[test]
@@ -494,6 +630,10 @@ mod tests {
         assert_eq!(script, dir.join("camless").join("install.sh"));
         assert_eq!(std::fs::read_to_string(&script).unwrap(), "new");
         assert!(!dir.join("camless").join("stale").exists());
+        // A colon in the cache path is treated as a local path, not a remote host.
+        let colon_dir = root.join("host:dir").join("update");
+        let colon_script = unpack_in(&colon_dir, &new).unwrap();
+        assert_eq!(colon_script, colon_dir.join("camless").join("install.sh"));
         let empty = pack("empty", &[("camless/VERSION", "0")]);
         assert!(unpack_in(&dir, &empty).is_err());
         std::fs::remove_dir_all(&root).unwrap();

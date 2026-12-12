@@ -8,9 +8,19 @@ $ProgressPreference = 'SilentlyContinue'
 $github = 'kleju13/camless'
 
 $release = Invoke-RestMethod "https://api.github.com/repos/$github/releases/latest" -Headers @{ 'User-Agent' = 'camless-install' } -UseBasicParsing
+if ($release.tag_name -isnot [string] -or $release.tag_name -notmatch '^v?[0-9A-Za-z._-]+\z' -or $release.tag_name -match '\.\.') {
+  throw "unexpected release tag: $($release.tag_name)"
+}
 $asset = $release.assets | Where-Object { $_.name -eq 'camless-setup.exe' } | Select-Object -First 1
 $sum = $release.assets | Where-Object { $_.name -eq 'camless-setup.exe.sha256' } | Select-Object -First 1
 if (-not $asset -or -not $sum) { throw "release $($release.tag_name) has no camless-setup.exe" }
+$allowedPrefix = "https://github.com/$github/"
+if ($asset.browser_download_url -isnot [string] -or
+    $sum.browser_download_url -isnot [string] -or
+    -not $asset.browser_download_url.StartsWith($allowedPrefix, [System.StringComparison]::Ordinal) -or
+    -not $sum.browser_download_url.StartsWith($allowedPrefix, [System.StringComparison]::Ordinal)) {
+  throw "release $($release.tag_name) has a download URL outside $allowedPrefix"
+}
 
 Write-Host "Downloading camless $($release.tag_name)..."
 $dir = Join-Path $env:TEMP "camless-$($release.tag_name)"
