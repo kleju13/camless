@@ -97,7 +97,7 @@
   /* --------------------------------------------------------------- controls */
 
   function select(o) {
-    const el = h(`<div class="cam-select"><button type="button" class="cam-select-btn" aria-haspopup="listbox" aria-expanded="false">${o.prefix ? `<span class="pre">${o.prefix}</span>` : ''}<span class="v"></span>${I.chevron}</button></div>`);
+    const el = h(`<div class="cam-select"><button type="button" class="cam-select-btn" aria-haspopup="listbox" aria-expanded="false">${o.prefix ? `<span class="pre">${esc(o.prefix)}</span>` : ''}<span class="v"></span>${I.chevron}</button></div>`);
     const btn = el.firstElementChild, vEl = btn.querySelector('.v');
     let value = o.value, options = o.options, menu = null, active = 0;
     const lid = uid('ls');
@@ -257,7 +257,13 @@
     const r = h(`<div class="cam-row"><div class="txt"><b></b>${hint != null ? `<span>${hint}</span>` : ''}</div><div class="ctl"></div></div>`);
     r.querySelector('b').textContent = title;
     if (ctl) r.lastElementChild.append(...[].concat(ctl));
-    r.hint = (html) => { const s = r.querySelector('.txt span'); if (s) s.innerHTML = html; };
+    let lastHint = hint;
+    r.hint = (html) => {
+      if (html === lastHint) return;
+      lastHint = html;
+      const s = r.querySelector('.txt span');
+      if (s) s.innerHTML = html;
+    };
     return r;
   }
 

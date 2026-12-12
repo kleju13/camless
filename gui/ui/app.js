@@ -1128,7 +1128,7 @@
       labels[1].textContent = K.rpm(top / 2);
       sparkBox.querySelector('polyline').setAttribute('points', vals.length < 2 ? '' : vals.map((v, i) => `${((100 * i) / (vals.length - 1)).toFixed(1)},${(40 - (40 * v) / top).toFixed(1)}`).join(' '));
     }
-    const sparkTimer = setInterval(() => { if (el.classList.contains('is-fixed')) spark(); }, 30e3);
+    const sparkTimer = setInterval(() => { if (!document.hidden && el.classList.contains('is-fixed')) spark(); }, 30e3);
     track(() => clearInterval(sparkTimer));
     // The page's head has the temperatures and a banner says what went wrong: the card repeats neither.
     const cardOpts = Object.assign(curveOpts(nameOf, id), { liveLabel: () => '', warmFrom: null });
@@ -1156,6 +1156,13 @@
     }
 
     function refresh(what) {
+      if (what === 'drag') {
+        const c = cur();
+        if (!c || c.name !== dragging) return;
+        if (c.kind === 'fixed') fixedSlider.set(c.duty);
+        else if (!box.classList.contains('ce-dragging')) ed.updateDrag();
+        return;
+      }
       const f = S.fan(id) || f0, c = cur(), p = S.preset(id);
       name.textContent = S.fanName(id);
       el.setAttribute('aria-label', fanLabel(id));
@@ -1437,7 +1444,8 @@
     };
     const draw = K.region(list);
     let key = null;
-    const upd = () => {
+    const upd = (what) => {
+      if (what === 'drag') return;
       const k = JSON.stringify([S.curves().map((c) => [c.name, describeCurve(c)]), S.curves().map((c) => usersText(c.name))]);
       if (k === key) return;
       key = k;
@@ -1545,7 +1553,13 @@
           rows.appendChild(er);
           const editor = new window.CurveEditor(ed, curveOpts(() => name, null));
           track(() => editor.destroy());
-          track(S.on('config', (what) => { if (what !== 'drag' || !ed.classList.contains('ce-dragging')) editor.render(); }));
+          track(S.on('config', (what) => {
+            if (what === 'drag') {
+              if (dragging === name && !ed.classList.contains('ce-dragging')) editor.updateDrag();
+              return;
+            }
+            editor.render();
+          }));
           rows.appendChild(h('<p class="cam-hint cam-pad-x">Drag to move, double-click to add, Delete to remove. Changes apply right away.</p>'));
           const unit = () => (S.unitOf(c().sensor) === 'celsius' ? '°C' : S.UNIT[S.unitOf(c().sensor)]);
           const hy = numField({ get: () => c().hysteresis || 0, set: (v) => change((x) => setResp(x, 'hysteresis', v, 0)), min: 0, max: 50, unit: unit(), label: 'Hysteresis' });
@@ -1696,7 +1710,7 @@
       render(body) {
         const rows = h('<div class="cam-rows cam-box"></div>');
         rows.appendChild(row('Name', 'Shown in camless only.', input({ value: S.lightName(id), placeholder: defaultLightLabel(id), label: 'Channel name', width: '200px', onChange: (v) => S.setLightName(id, v.trim()) })));
-        if (!isRing(id)) rows.appendChild(row('Plugged in', fanText(id) + fanSource(id), button('Change', { small: true, onClick: () => { K.closeOverlays(); fanDialog(id); } })));
+        if (!isRing(id)) rows.appendChild(row('Plugged in', esc(fanText(id) + fanSource(id)), button('Change', { small: true, onClick: () => { K.closeOverlays(); fanDialog(id); } })));
         body.appendChild(rows);
       },
       actions: [{ label: 'Done', primary: true }],
@@ -1820,7 +1834,7 @@
     return sw;
   }
 
-  function drawLight(cv, id, time, angles) {
+  function drawLight(cv, id, time, angles, fanId) {
     if (!D.visible(cv)) return;
     if (isRing(id)) {
       const o = headOpts(S.devOf(id), time, { leds: S.renderLight(S.lightOf(id), time, 24), shadowColor: 'rgba(0,0,0,.45)' });
@@ -1833,8 +1847,8 @@
       D.paint(cv, ['strip', strips], (ctx, w, hh) => drawStrips(ctx, w, hh, strips));
       return;
     }
-    const fan = S.fans().find((x) => lightForFan(x.id) === id);
-    const rpm = fan ? rpmOf(fan.id) : 0;
+    const resolvedFanId = fanId !== undefined ? fanId : ((S.fans().find((x) => lightForFan(x.id) === id) || {}).id || null);
+    const rpm = resolvedFanId ? rpmOf(resolvedFanId) : 0;
     const n = f.count;
     const all = fanLeds(id, f, time);
     const leds = Array.from({ length: n }, (_, i) => all(i));
@@ -1920,18 +1934,35 @@
       sw.paint();
     }
     // Only a change of effect rebuilds the controls, so a color picker stays open while it is dragged.
+    const findFanId = () => (ring ? null : ((S.fans().find((f) => lightForFan(f.id) === id) || {}).id || null));
+    let fanId = findFanId();
+    let drewOnce = false;
     let lastMode = null;
-    track(S.on('config', (what) => { const x = S.lightOf(id); const m = x.unmanaged ? LEAVE : x.mode; if (what !== 'lighting' || m !== lastMode) { lastMode = m; refresh(); } else { label(); brHint(); } }));
-    track(K.on('prefs', (k) => { if (k === 'fans') refresh(); }));
+    track(S.on('state', () => { fanId = findFanId(); }));
+    track(S.on('config', (what) => {
+      fanId = findFanId();
+      drewOnce = false;
+      const x = S.lightOf(id), m = x.unmanaged ? LEAVE : x.mode;
+      if (what !== 'lighting' || m !== lastMode) { lastMode = m; refresh(); } else { label(); brHint(); }
+    }));
+    track(K.on('prefs', (k) => { if (k === 'fans') { drewOnce = false; refresh(); } }));
     lastMode = S.lightOf(id).unmanaged ? LEAVE : S.lightOf(id).mode;
     refresh();
     let time = 0;
     const angles = [0, 0.7, 1.4];
     track(S.on('frame', (dt) => {
-      time += dt;
-      const fan = ring ? null : S.fans().find((f) => lightForFan(f.id) === id);
-      if (fan) for (let i = 0; i < angles.length; i++) angles[i] += D.spin(rpmOf(fan.id)) * dt * TAU;
-      drawLight(cv, id, time, angles);
+      const active = document.hasFocus() && K.prefs.motion !== 'off';
+      if (active) {
+        time += dt;
+        if (fanId) {
+          const step = D.spin(rpmOf(fanId)) * dt * TAU;
+          for (let i = 0; i < angles.length; i++) angles[i] += step;
+        }
+      } else if (drewOnce && dt > 0) {
+        return;
+      }
+      drewOnce = true;
+      drawLight(cv, id, time, angles, fanId);
     }));
     host.appendChild(el);
   }
@@ -2280,7 +2311,9 @@
   // Beside the page's title: whether anything needs attention.
   function healthStrip() {
     const el = h('<div class="cam-health" role="status"><span class="dot"></span><b></b><button type="button" class="cam-link" hidden>Review cooling</button></div>');
-    el.querySelector('button').addEventListener('click', () => { location.hash = 'cooling'; });
+    const b = el.querySelector('b'), btn = el.querySelector('button');
+    let lastHtml = null;
+    btn.addEventListener('click', () => { location.hash = 'cooling'; });
     const upd = () => {
       const list = currentAlerts();
       const bad = list.some((a) => a.kind === 'error'), n = list.length;
@@ -2288,9 +2321,10 @@
       const temps = S.sensors().filter((s) => s.unit === 'celsius').map((s) => ({ s, lv: tempLevel(s.id, S.value(s.id)) })).filter((x) => x.lv).sort((a, b) => b.lv - a.lv);
       const warm = S.status && !n ? temps[0] : null;
       el.dataset.tone = !S.status ? 'off' : bad ? 'bad' : n || warm ? 'warn' : 'ok';
-      el.querySelector('b').innerHTML = !S.status ? 'Service not running' : n ? `${n} ${n === 1 ? 'thing needs' : 'things need'} attention`
+      const html = !S.status ? 'Service not running' : n ? `${n} ${n === 1 ? 'thing needs' : 'things need'} attention`
         : warm ? `${esc(S.sourceLabel(warm.s.id))} is ${warm.lv === 2 ? 'hot' : 'running warm'}: <em>${esc(K.temp(S.value(warm.s.id), 0))}</em>` : 'Running normally';
-      el.querySelector('button').hidden = !warm;
+      if (html !== lastHtml) { lastHtml = html; b.innerHTML = html; }
+      btn.hidden = !warm;
     };
     track(S.on('state', upd));
     track(S.on('config', upd));
@@ -2414,6 +2448,59 @@
      A drag across a chart zooms in: sideways on a stretch of time, for all the charts,
      up or down on the values of that one, far both ways on both. A chart's button
      makes it bigger. */
+  // O(N) sliding mean for y and rolling min for ym over [i - reach, i + reach].
+  function smoothTrend(r, reach) {
+    const n = r.length;
+    if (!reach || n < 2) return r;
+    const out = new Array(n);
+    const dq = new Int32Array(n);
+    let qh = 0, qt = 0, sumY = 0, wLo = 0, wHi = -1;
+    for (let i = 0; i < n; i++) {
+      const tLo = i > reach ? i - reach : 0;
+      const tHi = i + reach < n ? i + reach : n - 1;
+      while (wHi < tHi) {
+        const v = r[++wHi];
+        sumY += v[1];
+        while (qt > qh && r[dq[qt - 1]][2] >= v[2]) qt--;
+        dq[qt++] = wHi;
+      }
+      while (wLo < tLo) sumY -= r[wLo++][1];
+      while (qh < qt && dq[qh] < tLo) qh++;
+      out[i] = [r[i][0], sumY / (tHi - tLo + 1), r[dq[qh]][2]];
+    }
+    return out;
+  }
+
+  // O(N) sliding mean for the peak edge over [i - reach, i + reach].
+  function smoothEdge(trend, reach) {
+    const n = trend.length;
+    if (!reach || n < 2) return trend;
+    const out = new Array(n);
+    let sumM = 0, wLo = 0, wHi = -1;
+    for (let i = 0; i < n; i++) {
+      const tLo = i > reach ? i - reach : 0;
+      const tHi = i + reach < n ? i + reach : n - 1;
+      while (wHi < tHi) sumM += trend[++wHi][2];
+      while (wLo < tLo) sumM -= trend[wLo++][2];
+      out[i] = [trend[i][0], trend[i][1], sumM / (tHi - tLo + 1)];
+    }
+    return out;
+  }
+
+  // Binary search on time-sorted points; ties go to the earlier point.
+  function nearestPoint(list, targetT, maxDist) {
+    const n = list.length;
+    if (!n) return null;
+    let lo = 0, hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].t < targetT) lo = mid + 1; else hi = mid;
+    }
+    let best = list[lo];
+    if (lo > 0 && Math.abs(list[lo - 1].t - targetT) <= Math.abs(best.t - targetT)) best = list[lo - 1];
+    return maxDist == null || Math.abs(best.t - targetT) <= maxDist ? best : null;
+  }
+
   function historyCharts(win) {
     const el = h(`<section class="cam-section cam-hist${win ? ' win' : ''}"><header><h2 class="cam-h2"></h2><span class="grow"></span></header><p class="cam-hint cam-hist-note" hidden></p><div class="cam-hzoom" hidden><span></span><span class="grow"></span></div><div class="cam-hgrid"></div><p class="cam-hint cam-hist-help" hidden>Drag to zoom</p></section>`);
     el.querySelector('h2').textContent = win ? (win.around ? 'Before, during and after the game' : 'During the game') : 'History';
@@ -2421,6 +2508,45 @@
     const head = el.firstElementChild, grid = el.querySelector('.cam-hgrid'), note = el.querySelector('.cam-hist-note'), zoomBar = el.querySelector('.cam-hzoom'), help = el.querySelector('.cam-hist-help');
     let span = HIST_RANGES.some((r) => r.value === K.prefs.histSpan) ? K.prefs.histSpan : 600;
     let panels = [], key = '', data = null, cdata = null, live = [], asked = 0, frame = 0;
+    // Cached unpacked series so pointermove and 1s ticks do not rebuild them.
+    let unpackedData = [], unpackedCdata = [], linedUpCdata = [], firstReadingT = null;
+    let dataVer = 0, liveVer = 0, cachedPts = [], cachedPtsVer = '';
+    let viewNow = Date.now(), lastWinTo = win ? win.to : null;
+    let viewSlice = { key: '', pts: [], cpts: [] };
+    let lastZoomHtml = null;
+    // Cached theme CSS colors, read once per theme switch.
+    let chartColors = null, chartTheme = null;
+    function themeColors() {
+      const th = K.prefs.theme || 'dark';
+      if (chartColors && chartTheme === th) return chartColors;
+      chartTheme = th;
+      const css = getComputedStyle(root);
+      const get = (v) => css.getPropertyValue(v).trim();
+      chartColors = {
+        grid: get('--ce-grid'),
+        t2: get('--t2'),
+        t3: get('--t3'),
+        rule: get('--tick-major'),
+        alert: get('--alert'),
+        band: get('--ce-band'),
+        bandEdge: get('--ce-band-edge'),
+        accent: get('--accent'),
+        accentSoft: get('--accent-soft'),
+      };
+      return chartColors;
+    }
+    // Skip drawing charts scrolled out of view; redraw as soon as they appear.
+    const vis = new IntersectionObserver((entries) => {
+      let appeared = false;
+      for (const e of entries) {
+        const p = panels.find((x) => x.cv === e.target);
+        if (!p) continue;
+        p.inView = e.isIntersecting;
+        if (e.isIntersecting && p.stale) appeared = true;
+      }
+      if (appeared) redraw();
+    });
+    track(() => vis.disconnect());
     // The moment under the pointer, the chart it is over and how high on it.
     let hoverT = null, hoverP = null, hoverY = 0;
     // The stretch of time zoomed in on, [from, to] in ms, for all the charts, and a drag
@@ -2439,7 +2565,7 @@
     unzoom.hidden = true;
     if (!win) {
       head.appendChild(unzoom);
-      head.appendChild(choice({ options: HIST_RANGES, value: span, label: 'Range', onChange: (v) => { span = v; zoom = null; K.setPref('histSpan', v); load(); } }));
+      head.appendChild(choice({ options: HIST_RANGES, value: span, label: 'Range', onChange: (v) => { span = v; zoom = null; viewNow = Date.now(); K.setPref('histSpan', v); load(); } }));
     }
     if (win) {
       zoomBar.appendChild(button('See it all', { small: true, onClick: () => resetZoom() }));
@@ -2447,17 +2573,17 @@
     }
     // The game, the readings loaded around it, the part of them shown, and the part
     // the charts show now, in ms. Nothing is asked for after now.
-    const game = () => [win.from, win.to ?? Date.now()];
-    const loaded = () => { const [a, b] = game(); return [a - SESSION_AROUND, Math.min(Date.now(), b + SESSION_AROUND)]; };
+    const game = () => [win.from, win.to ?? viewNow];
+    const loaded = () => { const [a, b] = game(); return [a - SESSION_AROUND, Math.min(viewNow, b + SESSION_AROUND)]; };
     // Around the game, from the first reading: the service may have started with it.
-    const firstT = () => { const q = data && unpack(data).find((x) => Object.keys(x.v).length); return q ? q.t : null; };
+    const firstT = () => firstReadingT;
     const whole = () => {
       if (!win) return null;
       if (!win.around) return game();
       const [a, b] = loaded();
       return [Math.min(win.from, Math.max(a, firstT() ?? a)), b];
     };
-    const range = () => { const now = Date.now(); return zoom || (win ? whole() : [now - span * 1000, now]); };
+    const range = () => zoom || (win ? whole() : [viewNow - span * 1000, viewNow]);
     // A session's time, from its start: "1:05" is an hour and five minutes in.
     const elapsed = (t) => sinceStart(t, win.from);
     // A session zooms in on a stretch of a minute or more, within what it shows.
@@ -2471,6 +2597,7 @@
     function resetZoom(p) {
       const time = !!zoom;
       zoom = null;
+      viewNow = Date.now();
       if (p) yZoom.delete(p.id); else yZoom.clear();
       if (time && !win) load(); else drawAll();
     }
@@ -2481,8 +2608,9 @@
       unzoom.hidden = !zoom && !ys.length;
       if (!win) return;
       zoomBar.hidden = !zoom && !ys.length;
-      zoomBar.firstElementChild.innerHTML = zoom ? `Zoomed in on <b class="num">${elapsed(zoom[0])} – ${elapsed(zoom[1])}</b>; the numbers on the left are the averages of that part.`
+      const html = zoom ? `Zoomed in on <b class="num">${elapsed(zoom[0])} to ${elapsed(zoom[1])}</b>; the numbers on the left are the averages of that part.`
         : `Zoomed in on the values of ${esc(ys.map((p) => p.title).join(', '))}.`;
+      if (html !== lastZoomHtml) { lastZoomHtml = html; zoomBar.firstElementChild.innerHTML = html; }
     }
     const during = () => (zoom ? (win ? `from ${elapsed(zoom[0])} to ${elapsed(zoom[1])}` : `from ${histTime(zoom[0], (zoom[1] - zoom[0]) / 1000)} to ${histTime(zoom[1], (zoom[1] - zoom[0]) / 1000)}`)
       : win ? 'during the game' : `over the last ${HIST_RANGES.find((r) => r.value === span).label}`);
@@ -2502,13 +2630,15 @@
       for (const p of panels) {
         if (!p.hero) continue;
         const s = p.series[0], v = s.now(), text = v == null ? 'N/A' : K.tnum(v, S.isLiquid(s.id) ? 1 : 0);
-        p.num.innerHTML = v == null ? text : `${esc(text)}<small>${esc(K.deg())}</small>`;
+        const html = v == null ? text : `${esc(text)}<small>${esc(K.deg())}</small>`;
+        if (p.numHtml !== html) { p.numHtml = html; p.num.innerHTML = html; }
         p.num.classList.toggle('na', v == null);
         p.num.style.color = hotInk(s.id, v);
         for (const x of p.stats) { const t = x.st.value(); x.row.hidden = t == null; x.row.style.display = t == null ? 'none' : 'contents'; if (x.dd.textContent !== t) x.dd.textContent = t; }
       }
     }
     function build(list) {
+      vis.disconnect();
       key = keyOf(list);
       grid.textContent = '';
       heroes.textContent = '';
@@ -2538,7 +2668,11 @@
           box.querySelector('.cam-hlegend').classList.toggle('two', !!win && p.series.length > 3);
           return { s, b, now: b.children[2], stat: b.children[3] };
         });
-        const panel = Object.assign({}, p, { box, cv, grow, items, geo: null, tip: box.querySelector('.cam-chart-tip'), empty: box.querySelector('.cam-chart-note') });
+        const panel = Object.assign({}, p, {
+          box, cv, grow, items, geo: null, tip: box.querySelector('.cam-chart-tip'), empty: box.querySelector('.cam-chart-note'),
+          base: null, baseKey: null, seriesStats: null, hadOverlay: false,
+          inView: true, stale: false, tipKey: null, tipW: 0, tipH: 0, tipLeft: '', tipTop: '', ariaLabel: '', numHtml: null,
+        });
         grow.setAttribute('aria-label', `Enlarge ${p.title}`);
         grow.addEventListener('click', () => {
           if (big.has(p.id)) big.delete(p.id); else big.add(p.id);
@@ -2563,6 +2697,7 @@
             return { st, row, dd };
           });
         } else grid.appendChild(box);
+        vis.observe(cv);
         return panel;
       });
       heroRead();
@@ -2592,6 +2727,7 @@
 
     async function load() {
       const ask = ++asked;
+      viewNow = Date.now();
       const ids = [...new Set((win ? win.panels : panels).flatMap((p) => p.series.map((s) => s.id)))].map(encodeURIComponent).join(',');
       const between = ([t0, t1]) => `from=${Math.floor(t0 / 1000)}&to=${Math.ceil(t1 / 1000)}`;
       // Monitoring zoomed in on a stretch of time loads it again, finer where the
@@ -2604,9 +2740,18 @@
         if (win && win.cmp) { try { c = await S.api('GET', `history?${between([win.cmp.from - SESSION_AROUND, win.cmp.to + SESSION_AROUND])}&ids=${ids}`); } catch (e) { c = null; } }
       }
       if (ask !== asked) return;
+      viewNow = Date.now();
       data = r;
       cdata = c;
       live = [];
+      unpackedData = unpack(data);
+      const firstQ = unpackedData.find((x) => Object.keys(x.v).length);
+      firstReadingT = firstQ ? firstQ.t : null;
+      unpackedCdata = unpack(cdata);
+      lastWinTo = win ? win.to : null;
+      linedUpCdata = win && win.cmp ? lineUp(unpackedCdata) : [];
+      dataVer++;
+      cachedPtsVer = '';
       if (win && keyOf(wanted()) !== key) build(wanted());
       const step = data ? data.step : 0;
       const every = step >= 7200 ? `${step / 3600} hours` : step >= 3600 ? 'an hour' : step > 60 ? `${step / 60} minutes` : 'a minute';
@@ -2617,7 +2762,7 @@
         : step >= 60 ? `Every point stands for ${every}: the line is the average, and the shade above it how high the readings went.` : '';
       note.hidden = !note.textContent;
       if (win && win.cmp && cdata && panels.length) note.textContent += ` ${cmpNote()}`;
-      if (win && win.onData) win.onData(points(), win.cmp ? unpack(cdata) : [], data ? data.step * 1000 : 60e3);
+      if (win && win.onData) win.onData(points(), win.cmp ? unpackedCdata : [], data ? data.step * 1000 : 60e3);
       drawAll();
     }
 
@@ -2637,7 +2782,7 @@
     }
     // What the dashed lines are, and how the two games' lengths differ.
     function cmpNote() {
-      const c = win.cmp, mins = Math.round(Math.abs((c.to - c.from) - ((win.to ?? Date.now()) - win.from)) / 60e3);
+      const c = win.cmp, mins = Math.round(Math.abs((c.to - c.from) - ((win.to ?? viewNow) - win.from)) / 60e3);
       if (win.to == null) return `The dashed lines are ${c.label}, from its start.`;
       const diff = mins < 1 ? '' : (c.to - c.from) < win.to - win.from ? `; it ended ${plural(mins, 'minute')} sooner` : `; it went on ${plural(mins, 'minute')} longer, which is left out`;
       return `The dashed lines are ${c.label}, lined up with this game at its start and at its end${diff}.`;
@@ -2658,332 +2803,413 @@
 
     // The service's points, then the readings since they were loaded.
     function points() {
-      const out = unpack(data);
-      const after = out.length ? out[out.length - 1].t + data.step * 1000 : 0;
-      return out.concat(live.filter((p) => p.t >= after));
+      const ver = `${dataVer}:${liveVer}`;
+      if (cachedPtsVer === ver) return cachedPts;
+      cachedPtsVer = ver;
+      if (!live.length) return (cachedPts = unpackedData);
+      const after = unpackedData.length && data ? unpackedData[unpackedData.length - 1].t + data.step * 1000 : 0;
+      cachedPts = unpackedData.concat(live.filter((p) => p.t >= after));
+      return cachedPts;
     }
 
     function drawAll() {
+      if (document.hidden) return;
+      if (win && win.to !== lastWinTo) {
+        lastWinTo = win.to;
+        linedUpCdata = win.cmp ? lineUp(unpackedCdata) : [];
+        dataVer++;
+      }
       const [t0, t1] = range();
-      const pad = data ? data.step * 1000 : 0;
-      const inside = (p) => p.t >= t0 - pad && p.t <= t1 + pad;
-      const pts = points().filter(inside);
-      // The compared session, lined up with this one.
-      const cpts = win && win.cmp ? lineUp(unpack(cdata)).filter(inside) : [];
+      const sliceKey = `${dataVer}:${liveVer}:${t0}:${t1}`;
+      if (viewSlice.key !== sliceKey) {
+        const pad = data ? data.step * 1000 : 0;
+        const inside = (p) => p.t >= t0 - pad && p.t <= t1 + pad;
+        viewSlice = {
+          key: sliceKey,
+          pts: points().filter(inside),
+          cpts: win && win.cmp ? linedUpCdata.filter(inside) : [],
+        };
+      }
+      const { pts, cpts } = viewSlice;
+      const duringText = during();
+      const col = themeColors();
       // A drag sideways shows on every chart, as the time zooms in on all of them.
       const sel = drag && selection();
-      for (const p of panels) drawPanel(p, pts, t0, t1, cpts, sel);
+      for (const p of panels) drawPanel(p, pts, t0, t1, cpts, sel, duringText, col);
       zoomState();
     }
 
-    function drawPanel(p, pts, t0, t1, cpts = [], sel = null) {
+    function drawPanel(p, pts, t0, t1, cpts, sel, duringText, col) {
       const { cv } = p;
       if (!cv.isConnected) return;
+      if (!p.inView) { p.stale = true; if (!p.tip.hidden) { p.tip.hidden = true; p.tipKey = null; } return; }
+      p.stale = false;
+      const { ctx, w, h: hh } = D.fit(cv);
+      if (w <= 0 || hh <= 0) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
       const conv = histConv(p.kind);
       const shown = p.series.filter((s) => !hidden.has(s.id));
       const color = (s) => seriesColor(seriesSlot(s.id, fanIndex(p.series, s)));
-      // Per series over the game, or the part zoomed in on: lowest and mean of the
-      // averages, highest of the peaks. The axis takes in the whole range, of the shown
-      // series only; `has` is any series, for the note.
-      const [s0, s1] = win && !zoom ? game() : [t0, t1];
-      let lo0 = null, hi0 = null, any = false, has = false;
+      const yz = yZoom.get(p.id);
+      const yzKey = yz ? `${yz[0]},${yz[1]}` : '';
+      const hiddenKey = p.series.map((s) => (hidden.has(s.id) ? '0' : '1')).join('');
+      const first = p === panels[0], last = p === panels[panels.length - 1];
+      const bigOn = p.box.classList.contains('big') ? 1 : 0;
+      const tick = (S.config && S.config.interval_ms) || 1000;
+      const baseKey = `${cv.width}x${cv.height}|${dpr}|${dataVer}:${liveVer}|${t0}:${t1}|${yzKey}|${hiddenKey}|${K.prefs.theme || 'dark'}|${K.prefs.unit || 'c'}|${first ? 1 : 0}${last ? 1 : 0}${bigOn}|${data ? data.step : 0}|${tick}`;
+      const baseDirty = p.baseKey !== baseKey || !p.base || !p.geo;
+
+      if (baseDirty) {
+        // Per series over the game, or the part zoomed in on: lowest and mean of the
+        // averages, highest of the peaks. The axis takes in the whole range, of the shown
+        // series only; `has` is any series, for the note.
+        const [s0, s1] = win && !zoom ? game() : [t0, t1];
+        let lo0 = null, hi0 = null, has = false;
+        const seriesStats = new Array(p.items.length);
+        for (let idx = 0; idx < p.items.length; idx++) {
+          const it = p.items[idx];
+          let mn = Infinity, mx = -Infinity, sum = 0, n = 0, amn = Infinity, amx = -Infinity;
+          for (const pt of pts) {
+            const v = pt.v[it.s.id];
+            if (!v || pt.t < t0 || pt.t > t1) continue;
+            amn = Math.min(amn, v[0]); amx = Math.max(amx, v[1] ?? v[0]);
+            if (pt.t < s0 || pt.t > s1) continue;
+            mn = Math.min(mn, v[0]); mx = Math.max(mx, v[1] ?? v[0]); sum += v[0]; n++;
+          }
+          seriesStats[idx] = { mn, mx, sum, n };
+          if (amn <= amx) has = true;
+          if (amn <= amx && !hidden.has(it.s.id)) { lo0 = Math.min(lo0 ?? Infinity, conv(amn)); hi0 = Math.max(hi0 ?? -Infinity, conv(amx)); }
+          if (!hidden.has(it.s.id)) for (const q of cpts) { const v = q.v[it.s.id]; if (v) { lo0 = Math.min(lo0 ?? Infinity, conv(v[0])); hi0 = Math.max(hi0 ?? -Infinity, conv(v[0])); } }
+        }
+        p.seriesStats = seriesStats;
+        p.empty.hidden = has || !data;
+
+        if (!p.base) p.base = document.createElement('canvas');
+        if (p.base.width !== cv.width || p.base.height !== cv.height) {
+          p.base.width = cv.width;
+          p.base.height = cv.height;
+        }
+        const bctx = p.base.getContext('2d');
+        bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        bctx.clearRect(0, 0, w, hh);
+
+        const gridC = col.grid, text = col.t3, rule = col.rule;
+        // A short strip takes fewer, rounder steps.
+        const most = win && hh < 130 ? 3 : win ? 5 : 4;
+        let ax = histAxis(p.kind, lo0, hi0, p.hero ? 3 : most, yz, p.hero && !S.isLiquid(p.series[0].id) ? 20 : 0);
+        // A session's frame rate from near its lowest, so that a drop shows. Before and
+        // after the game there are no frame rates, so these are the game's.
+        if (win && !yz && p.kind === 'fps' && lo0 != null) {
+          const a = lo0 * 0.85, b = Math.max(hi0 * 1.08, a + 30), step = niceStep(b - a, Math.max(most, 4));
+          ax = { ...ax, lo: Math.floor(a / step) * step, hi: Math.ceil(b / step) * step, step };
+        }
+        // A strip has its values on the right, the names of before, the game and after
+        // over the first, and the time under the last.
+        const pl = win ? 0 : p.hero ? 34 : 46, pr = win ? 44 : p.hero ? 2 : 8, pt = win ? (first ? 30 : 14) : 8, pb = win ? (last ? 28 : 10) : 25, bottom = hh - pb;
+        const X = (t) => pl + ((t - t0) / (t1 - t0)) * (w - pl - pr);
+        // Zoomed in on values, the lines go on past the plot and are cut at its edges.
+        const Y = (v) => pt + (1 - (conv(v) - ax.lo) / (ax.hi - ax.lo)) * (bottom - pt);
+        p.geo = { pl, pr, pt, bottom, w, t0, t1, lo: ax.lo, hi: ax.hi, ax };
+
+        bctx.font = `500 12px ${FONT}`;
+        bctx.textAlign = win ? 'left' : 'right';
+        // On a short strip, every other value is named. `+ 0` makes the -0 that
+        // Math.ceil gives just under zero a 0.
+        const every = (bottom - pt) / ((ax.hi - ax.lo) / ax.step) < 18 || (!win && (ax.hi - ax.lo) / ax.step > 4) ? 2 : 1;
+        const lowest = Math.ceil(ax.lo / ax.step - 1e-9), highest = Math.floor(ax.hi / ax.step + 1e-9);
+        const mid = Math.round((lowest + highest) / 2);
+        // A warm mark names its own value on the axis; a value right next to it gives way.
+        const markY = p.markWarm && p.mark != null && conv(p.mark) >= ax.lo && conv(p.mark) <= ax.hi ? Y(p.mark) : null;
+        for (let i = lowest; i * ax.step <= ax.hi + 1e-9; i++) {
+          const v = i * ax.step + 0;
+          const y = Math.round(pt + (1 - (v - ax.lo) / (ax.hi - ax.lo)) * (bottom - pt)) + 0.5;
+          bctx.lineWidth = 1;
+          // The plot keeps one line across its middle; the rest of the values are the ruler's.
+          if (i === mid) { bctx.strokeStyle = gridC; bctx.beginPath(); bctx.moveTo(pl, y); bctx.lineTo(w - pr, y); bctx.stroke(); }
+          const edge = win ? w - pr : pl, out = win ? 1 : -1;
+          bctx.strokeStyle = rule;
+          bctx.beginPath(); bctx.moveTo(edge, y); bctx.lineTo(edge + out * 5, y); bctx.stroke();
+          if ((i - lowest) % every || (markY != null && Math.abs(y - markY) < 16)) continue;
+          // The chart's title carries the unit.
+          bctx.fillStyle = text; bctx.fillText(ax.label(v).replace(/[^\d.,k]+$/, ''), win ? w - pr + 8 : pl - 8, y + 3.5);
+        }
+        bctx.strokeStyle = rule; bctx.lineWidth = 1;
+        bctx.beginPath(); bctx.moveTo(pl, bottom + 0.5); bctx.lineTo(w - pr, bottom + 0.5); bctx.stroke();
+        const ticks = win ? elapsedTicks(t0, t1, win.from) : zoom ? clockTicks(t0, t1) : histTicks(span, t1);
+        // Strips share the time's lines, so a moment reads down all of them.
+        if (win) {
+          bctx.strokeStyle = gridC;
+          for (const [t] of ticks) { const x = Math.round(X(t)) + 0.5; bctx.beginPath(); bctx.moveTo(x, pt); bctx.lineTo(x, bottom); bctx.stroke(); }
+        }
+        // Time labels from the right, leaving out those that would touch the one before.
+        bctx.textAlign = 'center';
+        let room = Infinity;
+        // Time labels from the right, the first of them, which names the unit, always.
+        const stops = (!win || last ? ticks : []).map(([t, s]) => [X(t), s]).sort((a, b) => a[0] - b[0]);
+        let floor = -Infinity;
+        if (stops.length) {
+          const [x0, s] = stops.shift(), half = bctx.measureText(s).width / 2, x = clamp(x0, pl + half, w - pr - half);
+          bctx.fillStyle = text;
+          bctx.fillText(s, x, hh - 5);
+          floor = x + half;
+        }
+        for (const [x0, s] of stops.reverse()) {
+          const half = bctx.measureText(s).width / 2, x = clamp(x0, pl + half, w - pr - half);
+          if (x + half > room - 8 || x - half < floor + 8) continue;
+          bctx.fillStyle = text;
+          bctx.fillText(s, x, hh - 5);
+          room = x - half;
+        }
+        // The time ruler: the labelled moments and a finer step between them.
+        if ((!win || last) && ticks.length > 1) {
+          const ts = ticks.map(([t]) => t).sort((a, b) => a - b), major = ts[1] - ts[0];
+          const sub = (major / (t1 - t0)) * (w - pl - pr) >= 120 ? 4 : 2, step = major / sub;
+          bctx.strokeStyle = rule; bctx.lineWidth = 1;
+          for (let k = Math.ceil((t0 - ts[0]) / step); ts[0] + k * step <= t1 + 1; k++) {
+            const x = Math.round(X(ts[0] + k * step)) + 0.5;
+            bctx.globalAlpha = k % sub ? 0.55 : 1;
+            bctx.beginPath(); bctx.moveTo(x, bottom + 1); bctx.lineTo(x, bottom + (k % sub ? 4 : 7)); bctx.stroke();
+          }
+          bctx.globalAlpha = 1;
+        }
+        // Where camless sends every fan to 100%, when the readings come near it.
+        if (p.mark != null && conv(p.mark) >= ax.lo && conv(p.mark) <= ax.hi) {
+          const y = Math.round(Y(p.mark)) + 0.5;
+          bctx.save();
+          const markInk = p.markWarm ? col.t3 : col.alert;
+          bctx.strokeStyle = markInk; bctx.globalAlpha = 0.7; bctx.setLineDash([4, 4]);
+          bctx.beginPath(); bctx.moveTo(pl, y); bctx.lineTo(w - pr, y); bctx.stroke();
+          bctx.setLineDash([]); bctx.globalAlpha = 1; bctx.fillStyle = markInk; bctx.textAlign = 'left';
+          // A warm mark says its value on the axis, clear of the line at the plot's right edge.
+          if (p.markWarm) { bctx.textAlign = 'right'; bctx.clearRect(0, y - 8, pl - 2, 16); bctx.fillText(ax.label(conv(p.mark)).replace(/[^\d.,k]+$/, ''), pl - 8, y + 3.5); }
+          else bctx.fillText(`${K.temp(p.mark, 0)}: every fan at 100%`, pl + 6, y - 5);
+          bctx.restore();
+        }
+        // A gap in the readings, such as the service being off, breaks the line; a second
+        // without a sample, which a reading taken a little late leaves, does not.
+        const gap = Math.max(3e3, tick * 2.5, (data ? data.step : 1) * 2000);
+        const runs = (s, list = pts) => {
+          const out = [];
+          let cur = null, lastT = -Infinity;
+          for (const pt of list) {
+            const v = pt.v[s.id];
+            if (!v) continue;
+            if (pt.t - lastT > gap) cur = null;
+            lastT = pt.t;
+            if (!cur) out.push((cur = []));
+            cur.push([X(pt.t), Y(v[0]), Y(v[1] ?? v[0])]);
+          }
+          return out;
+        };
+        // Zoomed in, the lines stop at the plot's edges: its sides in time, its top and
+        // bottom in values.
+        bctx.save();
+        bctx.beginPath(); bctx.rect(pl, 0, w - pl - pr, hh); bctx.clip();
+        // The game's time, a column down every strip, when they go on before or after it,
+        // and fainter, the other games played around it.
+        if (win && (t0 < win.from || t1 > game()[1])) {
+          const [a, b] = game(), xa = Math.max(pl, X(a)), xb = Math.min(w - pr, X(b));
+          const others = (win.near || []).map((n) => ({ ...n, xa: Math.max(pl, X(n.from)), xb: Math.min(w - pr, X(n.to ?? viewNow)) })).filter((n) => n.xb > n.xa);
+          bctx.fillStyle = col.band;
+          bctx.fillRect(xa, 0, xb - xa, hh);
+          bctx.globalAlpha = 0.5;
+          for (const n of others) bctx.fillRect(n.xa, 0, n.xb - n.xa, hh);
+          bctx.globalAlpha = 1;
+          bctx.strokeStyle = col.bandEdge; bctx.lineWidth = 1;
+          for (const x of win.to == null ? [X(a)] : [X(a), X(b)]) { bctx.beginPath(); bctx.moveTo(Math.round(x) + 0.5, 0); bctx.lineTo(Math.round(x) + 0.5, hh); bctx.stroke(); }
+          bctx.save(); bctx.globalAlpha = 0.5;
+          for (const n of others) for (const t of n.to == null ? [n.from] : [n.from, n.to]) { const x = Math.round(X(t)) + 0.5; bctx.beginPath(); bctx.moveTo(x, 0); bctx.lineTo(x, hh); bctx.stroke(); }
+          bctx.restore();
+          // Where a shorter compared game ended, dashed down every strip.
+          const cEnd = win.cmp && cdata && win.to != null && win.from + (win.cmp.to - win.cmp.from);
+          const xc = cEnd && cEnd < b - 60e3 ? X(cEnd) : null;
+          if (xc != null) {
+            bctx.save(); bctx.strokeStyle = col.bandEdge; bctx.setLineDash([2, 3]);
+            bctx.beginPath(); bctx.moveTo(Math.round(xc) + 0.5, first ? 26 : 0); bctx.lineTo(Math.round(xc) + 0.5, hh); bctx.stroke();
+            bctx.restore();
+          }
+          // Over the first strip: before, the game, after and the games around them, each
+          // named where it fits, and the end of the compared game where it does not touch
+          // them. Before and after stop at those games.
+          if (first) {
+            bctx.font = `600 11px ${FONT}`; bctx.textAlign = 'center';
+            const lo = Math.max(pl, ...others.filter((n) => n.xb <= xa).map((n) => n.xb)), hi = Math.min(w - pr, ...others.filter((n) => n.xa >= xb).map((n) => n.xa));
+            const parts = [[lo, X(a), 'Before', text], [xa, xb, win.to == null ? 'Playing now' : 'Game', col.t2], [X(b), hi, 'After', text], ...others.map((n) => [n.xa, n.xb, n.label, text, true])];
+            const taken = [];
+            for (const [l, r, s0, c, cut] of parts) {
+              // Another game's name is cut short where it does not fit.
+              const room = Math.min(w - pr, r) - Math.max(pl, l) - 16;
+              let s = s0;
+              if (cut) while (s.length > 3 && bctx.measureText(s).width > room) s = `${s0.slice(0, s.length - 2).trimEnd()}…`;
+              const tw = bctx.measureText(s).width;
+              if (tw > room) continue;
+              const x = (Math.max(pl, l) + Math.min(w - pr, r)) / 2;
+              bctx.fillStyle = c; bctx.fillText(s, x, 18);
+              taken.push([x - tw / 2, x + tw / 2]);
+            }
+            if (xc != null) {
+              bctx.font = `500 12px ${FONT}`; bctx.textAlign = 'right';
+              const s = `${win.cmp.label} ends`, tw = bctx.measureText(s).width, l = xc - 5 - tw, r = xc - 5;
+              if (l > xa + 4 && !taken.some(([p0, q0]) => l < q0 + 8 && r > p0 - 8)) { bctx.fillStyle = text; bctx.fillText(s, r, 18); }
+            }
+            bctx.font = `500 12px ${FONT}`;
+          }
+        }
+        bctx.save();
+        bctx.beginPath(); bctx.rect(pl, pt - 2, w - pl - pr, bottom - pt + 2); bctx.clip();
+        // The compared session, dashed and dimmer, under this one.
+        for (const s of cpts.length ? shown : []) {
+          bctx.strokeStyle = color(s); bctx.lineWidth = 1.4; bctx.globalAlpha = 0.55; bctx.setLineDash([4, 3]);
+          for (const r of runs(s, cpts)) { bctx.beginPath(); r.forEach(([x, y], i) => (i ? bctx.lineTo(x, y) : bctx.moveTo(x, y))); bctx.stroke(); }
+          bctx.setLineDash([]); bctx.globalAlpha = 1;
+        }
+        for (const s of shown) {
+          const c = color(s);
+          const rs = runs(s);
+          for (const r of rs) {
+            // More readings than a line can show: their mean over about 3 px, so the trend
+            // reads, and the highest of them for the shade. A run is as dense as its own
+            // width says, however much of the chart the gaps around it take. The pointer
+            // still gets the readings.
+            const reach = Math.round((r.length * 3) / Math.max(1, r[r.length - 1][0] - r[0][0])) >> 1;
+            const trend = smoothTrend(r, reach);
+            if (p.hero) {
+              bctx.beginPath();
+              trend.forEach(([x, y], i) => (i ? bctx.lineTo(x, y) : bctx.moveTo(x, y)));
+              bctx.lineTo(r[r.length - 1][0], bottom); bctx.lineTo(r[0][0], bottom); bctx.closePath();
+              const [cr, cg, cb] = hexRgb(c), fade = bctx.createLinearGradient(0, pt, 0, bottom);
+              fade.addColorStop(0, `rgba(${cr},${cg},${cb},.22)`); fade.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
+              bctx.fillStyle = fade; bctx.fill();
+            }
+            // How high the readings went within each point, over several minutes a point:
+            // a faint band, and on a chart of one line a hairline along its top. Several
+            // lines get the band alone, so their bands do not add up to a block. A day
+            // among thirty is too narrow for a hairline to read as an edge, so its band
+            // is a little stronger instead; a few minutes among days get no band at all.
+            const across = r[r.length - 1][0] - r[0][0];
+            if (data && data.step >= 60 && !win && across >= 4) {
+              // The shade's top is the highest reading near each point, evened out so it reads as one edge.
+              const edge = smoothEdge(trend, reach);
+              const solo = shown.length === 1, wide = across >= 14;
+              bctx.beginPath();
+              edge.forEach(([x, , ym], i) => (i ? bctx.lineTo(x, ym) : bctx.moveTo(x, ym)));
+              for (let i = edge.length - 1; i >= 0; i--) bctx.lineTo(edge[i][0], edge[i][1]);
+              bctx.closePath();
+              bctx.globalAlpha = !solo ? 0.05 : wide ? 0.1 : 0.13; bctx.fillStyle = c; bctx.fill();
+              if (solo && wide) {
+                bctx.globalAlpha = 0.38; bctx.strokeStyle = c; bctx.lineWidth = 1; bctx.lineJoin = 'round';
+                bctx.beginPath(); edge.forEach(([x, , ym], i) => (i ? bctx.lineTo(x, ym) : bctx.moveTo(x, ym))); bctx.stroke();
+              }
+              bctx.globalAlpha = 1;
+            }
+            bctx.strokeStyle = c; bctx.lineJoin = 'round';
+            bctx.lineWidth = reach ? 1.7 : 1.8;
+            bctx.beginPath(); trend.forEach(([x, y], i) => (i ? bctx.lineTo(x, y) : bctx.moveTo(x, y))); bctx.stroke();
+            if (r.length === 1) { bctx.fillStyle = c; bctx.beginPath(); bctx.arc(r[0][0], r[0][1], 2, 0, TAU); bctx.fill(); }
+            // Where the line is now.
+            if (p.hero && !zoom && r === rs[rs.length - 1]) { const [x, y] = trend[trend.length - 1]; bctx.fillStyle = c; bctx.beginPath(); bctx.arc(x - 1, y, 3, 0, TAU); bctx.fill(); }
+          }
+        }
+        bctx.restore();
+        bctx.restore();
+        p.baseKey = baseKey;
+        p.hadOverlay = true;
+        const aria = `${p.title} ${duringText}`;
+        if (p.ariaLabel !== aria) { p.ariaLabel = aria; cv.setAttribute('aria-label', aria); }
+      }
+
       // In a session, the legend says each reading where the pointer is, and the
       // compared session's after it; the pointer shows no tip.
       // The point nearest the pointer, if one is within a step and a half of it: none
       // where the compared game had ended.
-      const reach = (data ? data.step : 1) * 1500;
-      const nearest = (list) => { let best = null; for (const q of list) if (!best || Math.abs(q.t - hoverT) < Math.abs(best.t - hoverT)) best = q; return best && Math.abs(best.t - hoverT) <= reach ? best : null; };
-      const at = win && hoverT != null ? nearest(pts) : null, cat = win && hoverT != null && cpts.length ? nearest(cpts) : null;
-      for (const it of p.items) {
-        let mn = Infinity, mx = -Infinity, sum = 0, n = 0, amn = Infinity, amx = -Infinity;
-        for (const pt of pts) {
-          const v = pt.v[it.s.id];
-          if (!v || pt.t < t0 || pt.t > t1) continue;
-          amn = Math.min(amn, v[0]); amx = Math.max(amx, v[1] ?? v[0]);
-          if (pt.t < s0 || pt.t > s1) continue;
-          mn = Math.min(mn, v[0]); mx = Math.max(mx, v[1] ?? v[0]); sum += v[0]; n++;
-        }
+      const reachMs = (data ? data.step : 1) * 1500;
+      const at = win && hoverT != null ? nearestPoint(pts, hoverT, reachMs) : null;
+      const cat = win && hoverT != null && cpts.length ? nearestPoint(cpts, hoverT, reachMs) : null;
+      for (let idx = 0; idx < p.items.length; idx++) {
+        const it = p.items[idx], st = p.seriesStats[idx];
+        const { mn, mx, sum, n } = st;
         const val = (q) => (q && q.v[it.s.id] ? histValue(p.kind, it.s.id, q.v[it.s.id][0]) : '');
         // A strip says the reading where the pointer is, or else the average.
-        // The fans' chart has RPM in its title.
         // Six speeds would repeat RPM six times, so their title says it once.
-        const shown = win ? (at ? val(at) : n ? histValue(p.kind, it.s.id, sum / n) : '') : it.s.now ? histValue(p.kind, it.s.id, it.s.now()) : '';
-        it.now.textContent = p.kind === 'rpm' ? shown.replace(/ RPM$/, '') : shown;
+        const shownText = win ? (at ? val(at) : n ? histValue(p.kind, it.s.id, sum / n) : '') : it.s.now ? histValue(p.kind, it.s.id, it.s.now()) : '';
+        const nowText = p.kind === 'rpm' ? shownText.replace(/ RPM$/, '') : shownText;
+        if (it.now.textContent !== nowText) it.now.textContent = nowText;
         const vs = val(cat);
-        it.stat.textContent = win ? (at && vs ? `vs ${vs}` : '') : at ? (vs ? `vs ${vs}` : '') : n && p.box.classList.contains('big') ? `avg ${histValue(p.kind, it.s.id, sum / n)}, max ${histValue(p.kind, it.s.id, mx)}` : '';
-        it.b.title = n ? `${it.s.label} ${during()}: lowest ${histValue(p.kind, it.s.id, mn)}, average ${histValue(p.kind, it.s.id, sum / n)}, highest ${histValue(p.kind, it.s.id, mx)}` : it.s.label;
-        if (amn <= amx) has = true;
-        if (amn <= amx && !hidden.has(it.s.id)) { any = true; lo0 = Math.min(lo0 ?? Infinity, conv(amn)); hi0 = Math.max(hi0 ?? -Infinity, conv(amx)); }
-        if (!hidden.has(it.s.id)) for (const q of cpts) { const v = q.v[it.s.id]; if (v) { lo0 = Math.min(lo0 ?? Infinity, conv(v[0])); hi0 = Math.max(hi0 ?? -Infinity, conv(v[0])); } }
+        const statText = win ? (at && vs ? `vs ${vs}` : '') : at ? (vs ? `vs ${vs}` : '') : n && bigOn ? `avg ${histValue(p.kind, it.s.id, sum / n)}, max ${histValue(p.kind, it.s.id, mx)}` : '';
+        if (it.stat.textContent !== statText) it.stat.textContent = statText;
+        const titleText = n ? `${it.s.label} ${duringText}: lowest ${histValue(p.kind, it.s.id, mn)}, average ${histValue(p.kind, it.s.id, sum / n)}, highest ${histValue(p.kind, it.s.id, mx)}` : it.s.label;
+        if (it.b.title !== titleText) it.b.title = titleText;
       }
-      p.empty.hidden = has || !data;
-      const { ctx, w, h: hh } = D.fit(cv);
-      ctx.clearRect(0, 0, w, hh);
-      const css = getComputedStyle(cv);
-      const gridC = css.getPropertyValue('--ce-grid').trim(), text = css.getPropertyValue('--t3').trim(), ink = css.getPropertyValue('--t3').trim();
-      // A short strip takes fewer, rounder steps.
-      const most = win && hh < 130 ? 3 : win ? 5 : 4;
-      const yz = yZoom.get(p.id);
-      let ax = histAxis(p.kind, lo0, hi0, p.hero ? 3 : most, yz, p.hero && !S.isLiquid(p.series[0].id) ? 20 : 0);
-      // A session's frame rate from near its lowest, so that a drop shows. Before and
-      // after the game there are no frame rates, so these are the game's.
-      if (win && !yz && p.kind === 'fps' && lo0 != null) {
-        const a = lo0 * 0.85, b = Math.max(hi0 * 1.08, a + 30), step = niceStep(b - a, Math.max(most, 4));
-        ax = { ...ax, lo: Math.floor(a / step) * step, hi: Math.ceil(b / step) * step, step };
-      }
-      // A strip has its values on the right, the names of before, the game and after
-      // over the first, and the time under the last.
-      const first = p === panels[0], last = p === panels[panels.length - 1];
-      const pl = win ? 0 : p.hero ? 34 : 46, pr = win ? 44 : p.hero ? 2 : 8, pt = win ? (first ? 30 : 14) : 8, pb = win ? (last ? 28 : 10) : 25, bottom = hh - pb;
+
+      const { pl, pr, pt, bottom, ax } = p.geo;
       const X = (t) => pl + ((t - t0) / (t1 - t0)) * (w - pl - pr);
-      // Zoomed in on values, the lines go on past the plot and are cut at its edges.
       const Y = (v) => pt + (1 - (conv(v) - ax.lo) / (ax.hi - ax.lo)) * (bottom - pt);
-      p.geo = { pl, pr, pt, bottom, w, t0, t1, lo: ax.lo, hi: ax.hi };
-      ctx.font = `500 12px ${FONT}`;
-      ctx.textAlign = win ? 'left' : 'right';
-      // On a short strip, every other value is named. `+ 0` makes the -0 that
-      // Math.ceil gives just under zero a 0.
-      const every = (bottom - pt) / ((ax.hi - ax.lo) / ax.step) < 18 || (!win && (ax.hi - ax.lo) / ax.step > 4) ? 2 : 1;
-      const lowest = Math.ceil(ax.lo / ax.step - 1e-9), highest = Math.floor(ax.hi / ax.step + 1e-9);
-      const mid = Math.round((lowest + highest) / 2);
-      const rule = css.getPropertyValue('--tick-major').trim();
-      // A warm mark names its own value on the axis; a value right next to it gives way.
-      const markY = p.markWarm && p.mark != null && conv(p.mark) >= ax.lo && conv(p.mark) <= ax.hi ? Y(p.mark) : null;
-      for (let i = lowest; i * ax.step <= ax.hi + 1e-9; i++) {
-        const v = i * ax.step + 0;
-        const y = Math.round(pt + (1 - (v - ax.lo) / (ax.hi - ax.lo)) * (bottom - pt)) + 0.5;
-        ctx.lineWidth = 1;
-        // The plot keeps one line across its middle; the rest of the values are the ruler's.
-        if (i === mid) { ctx.strokeStyle = gridC; ctx.beginPath(); ctx.moveTo(pl, y); ctx.lineTo(w - pr, y); ctx.stroke(); }
-        const edge = win ? w - pr : pl, out = win ? 1 : -1;
-        ctx.strokeStyle = rule;
-        ctx.beginPath(); ctx.moveTo(edge, y); ctx.lineTo(edge + out * 5, y); ctx.stroke();
-        if ((i - lowest) % every || (markY != null && Math.abs(y - markY) < 16)) continue;
-        // The chart's title carries the unit.
-        ctx.fillStyle = text; ctx.fillText(ax.label(v).replace(/[^\d.,k]+$/, ''), win ? w - pr + 8 : pl - 8, y + 3.5);
-      }
-      ctx.strokeStyle = rule; ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(pl, bottom + 0.5); ctx.lineTo(w - pr, bottom + 0.5); ctx.stroke();
-      const ticks = win ? elapsedTicks(t0, t1, win.from) : zoom ? clockTicks(t0, t1) : histTicks(span, t1);
-      // Strips share the time's lines, so a moment reads down all of them.
-      if (win) {
-        ctx.strokeStyle = gridC;
-        for (const [t] of ticks) { const x = Math.round(X(t)) + 0.5; ctx.beginPath(); ctx.moveTo(x, pt); ctx.lineTo(x, bottom); ctx.stroke(); }
-      }
-      // Time labels from the right, leaving out those that would touch the one before.
-      ctx.textAlign = 'center';
-      let room = Infinity;
-      // Time labels from the right, the first of them, which names the unit, always.
-      const stops = (!win || last ? ticks : []).map(([t, s]) => [X(t), s]).sort((a, b) => a[0] - b[0]);
-      let floor = -Infinity;
-      if (stops.length) {
-        const [x0, s] = stops.shift(), half = ctx.measureText(s).width / 2, x = clamp(x0, pl + half, w - pr - half);
-        ctx.fillText(s, x, hh - 5);
-        floor = x + half;
-      }
-      for (const [x0, s] of stops.reverse()) {
-        const half = ctx.measureText(s).width / 2, x = clamp(x0, pl + half, w - pr - half);
-        if (x + half > room - 8 || x - half < floor + 8) continue;
-        ctx.fillText(s, x, hh - 5);
-        room = x - half;
-      }
-      // The time ruler: the labelled moments and a finer step between them.
-      if ((!win || last) && ticks.length > 1) {
-        const ts = ticks.map(([t]) => t).sort((a, b) => a - b), major = ts[1] - ts[0];
-        const sub = (major / (t1 - t0)) * (w - pl - pr) >= 120 ? 4 : 2, step = major / sub;
-        ctx.strokeStyle = rule; ctx.lineWidth = 1;
-        for (let k = Math.ceil((t0 - ts[0]) / step); ts[0] + k * step <= t1 + 1; k++) {
-          const x = Math.round(X(ts[0] + k * step)) + 0.5;
-          ctx.globalAlpha = k % sub ? 0.55 : 1;
-          ctx.beginPath(); ctx.moveTo(x, bottom + 1); ctx.lineTo(x, bottom + (k % sub ? 4 : 7)); ctx.stroke();
-        }
-        ctx.globalAlpha = 1;
-      }
-      // Where camless sends every fan to 100%, when the readings come near it.
-      if (p.mark != null && conv(p.mark) >= ax.lo && conv(p.mark) <= ax.hi) {
-        const y = Math.round(Y(p.mark)) + 0.5;
+      const hasSel = !!(sel && (sel.p === p || sel.mode !== 'y'));
+      const best = hoverT != null && pts.length ? nearestPoint(pts, hoverT, null) : null;
+      const on = best ? shown.filter((s) => best.v[s.id]) : [];
+      const hx = best ? X(best.t) : -1;
+      const hasHover = !!(best && on.length && hx >= pl && hx <= w - pr);
+      const mine = win || hoverP === p;
+      const hasOverlay = hasSel || hasHover;
+
+      if (baseDirty || hasOverlay || p.hadOverlay) {
         ctx.save();
-        const markInk = css.getPropertyValue(p.markWarm ? '--t3' : '--alert').trim();
-        ctx.strokeStyle = markInk; ctx.globalAlpha = 0.7; ctx.setLineDash([4, 4]);
-        ctx.beginPath(); ctx.moveTo(pl, y); ctx.lineTo(w - pr, y); ctx.stroke();
-        ctx.setLineDash([]); ctx.globalAlpha = 1; ctx.fillStyle = markInk; ctx.textAlign = 'left';
-        // A warm mark says its value on the axis, clear of the line at the plot's right edge.
-        if (p.markWarm) { ctx.textAlign = 'right'; ctx.clearRect(0, y - 8, pl - 2, 16); ctx.fillText(ax.label(conv(p.mark)).replace(/[^\d.,k]+$/, ''), pl - 8, y + 3.5); }
-        else ctx.fillText(`${K.temp(p.mark, 0)}: every fan at 100%`, pl + 6, y - 5);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, cv.width, cv.height);
+        ctx.drawImage(p.base, 0, 0);
         ctx.restore();
-      }
-      // A gap in the readings, such as the service being off, breaks the line; a second
-      // without a sample, which a reading taken a little late leaves, does not.
-      const tick = (S.config && S.config.interval_ms) || 1000;
-      const gap = Math.max(3e3, tick * 2.5, (data ? data.step : 1) * 2000);
-      const runs = (s, list = pts) => {
-        const out = [];
-        let cur = null, last = -Infinity;
-        for (const pt of list) {
-          const v = pt.v[s.id];
-          if (!v) continue;
-          if (pt.t - last > gap) cur = null;
-          last = pt.t;
-          if (!cur) out.push((cur = []));
-          cur.push([X(pt.t), Y(v[0]), Y(v[1] ?? v[0])]);
-        }
-        return out;
-      };
-      // Zoomed in, the lines stop at the plot's edges: its sides in time, its top and
-      // bottom in values.
-      ctx.save();
-      ctx.beginPath(); ctx.rect(pl, 0, w - pl - pr, hh); ctx.clip();
-      // The game's time, a column down every strip, when they go on before or after it,
-      // and fainter, the other games played around it.
-      if (win && (t0 < win.from || t1 > game()[1])) {
-        const [a, b] = game(), xa = Math.max(pl, X(a)), xb = Math.min(w - pr, X(b));
-        const others = (win.near || []).map((n) => ({ ...n, xa: Math.max(pl, X(n.from)), xb: Math.min(w - pr, X(n.to ?? Date.now())) })).filter((n) => n.xb > n.xa);
-        ctx.fillStyle = css.getPropertyValue('--ce-band').trim();
-        ctx.fillRect(xa, 0, xb - xa, hh);
-        ctx.globalAlpha = 0.5;
-        for (const n of others) ctx.fillRect(n.xa, 0, n.xb - n.xa, hh);
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = css.getPropertyValue('--ce-band-edge').trim(); ctx.lineWidth = 1;
-        for (const x of win.to == null ? [X(a)] : [X(a), X(b)]) { ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, hh); ctx.stroke(); }
-        ctx.save(); ctx.globalAlpha = 0.5;
-        for (const n of others) for (const t of n.to == null ? [n.from] : [n.from, n.to]) { const x = Math.round(X(t)) + 0.5; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, hh); ctx.stroke(); }
-        ctx.restore();
-        // Where a shorter compared game ended, dashed down every strip.
-        const cEnd = win.cmp && cdata && win.to != null && win.from + (win.cmp.to - win.cmp.from);
-        const xc = cEnd && cEnd < b - 60e3 ? X(cEnd) : null;
-        if (xc != null) {
-          ctx.save(); ctx.strokeStyle = css.getPropertyValue('--ce-band-edge').trim(); ctx.setLineDash([2, 3]);
-          ctx.beginPath(); ctx.moveTo(Math.round(xc) + 0.5, first ? 26 : 0); ctx.lineTo(Math.round(xc) + 0.5, hh); ctx.stroke();
+        // The part being dragged across, to zoom in on: its box on the chart dragged
+        // across, and the stretch of time on the others.
+        if (hasSel) {
+          ctx.save();
+          ctx.beginPath(); ctx.rect(pl, 0, w - pl - pr, hh); ctx.clip();
+          const [a, b] = sel.p === p ? [sel.x0, sel.x1] : [X(sel.t0), X(sel.t1)];
+          const [ya, yb] = sel.p === p ? [sel.y0, sel.y1] : [pt, bottom];
+          ctx.fillStyle = col.accentSoft; ctx.fillRect(a, ya, b - a, yb - ya);
+          ctx.strokeStyle = col.accent; ctx.lineWidth = 1; ctx.strokeRect(Math.round(a) + 0.5, Math.round(ya) + 0.5, Math.round(b - a), Math.round(yb - ya) - 1);
           ctx.restore();
         }
-        // Over the first strip: before, the game, after and the games around them, each
-        // named where it fits, and the end of the compared game where it does not touch
-        // them. Before and after stop at those games.
-        if (first) {
-          ctx.font = `600 11px ${FONT}`; ctx.textAlign = 'center';
-          const lo = Math.max(pl, ...others.filter((n) => n.xb <= xa).map((n) => n.xb)), hi = Math.min(w - pr, ...others.filter((n) => n.xa >= xb).map((n) => n.xa));
-          const parts = [[lo, X(a), 'Before', text], [xa, xb, win.to == null ? 'Playing now' : 'Game', css.getPropertyValue('--t2').trim()], [X(b), hi, 'After', text], ...others.map((n) => [n.xa, n.xb, n.label, text, true])];
-          const taken = [];
-          for (const [l, r, s0, c, cut] of parts) {
-            // Another game's name is cut short where it does not fit.
-            const room = Math.min(w - pr, r) - Math.max(pl, l) - 16;
-            let s = s0;
-            if (cut) while (s.length > 3 && ctx.measureText(s).width > room) s = `${s0.slice(0, s.length - 2).trimEnd()}…`;
-            const tw = ctx.measureText(s).width;
-            if (tw > room) continue;
-            const x = (Math.max(pl, l) + Math.min(w - pr, r)) / 2;
-            ctx.fillStyle = c; ctx.fillText(s, x, 18);
-            taken.push([x - tw / 2, x + tw / 2]);
-          }
-          if (xc != null) {
-            ctx.font = `500 12px ${FONT}`; ctx.textAlign = 'right';
-            const s = `${win.cmp.label} ends`, tw = ctx.measureText(s).width, l = xc - 5 - tw, r = xc - 5;
-            if (l > xa + 4 && !taken.some(([p, q]) => l < q + 8 && r > p - 8)) { ctx.fillStyle = text; ctx.fillText(s, r, 18); }
-          }
-          ctx.font = `500 12px ${FONT}`;
-        }
-      }
-      ctx.save();
-      ctx.beginPath(); ctx.rect(pl, pt - 2, w - pl - pr, bottom - pt + 2); ctx.clip();
-      // The compared session, dashed and dimmer, under this one.
-      for (const s of cpts.length ? shown : []) {
-        ctx.strokeStyle = color(s); ctx.lineWidth = 1.4; ctx.globalAlpha = 0.55; ctx.setLineDash([4, 3]);
-        for (const r of runs(s, cpts)) { ctx.beginPath(); r.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke(); }
-        ctx.setLineDash([]); ctx.globalAlpha = 1;
-      }
-      for (const s of shown) {
-        const c = color(s);
-        const rs = runs(s);
-        for (const r of rs) {
-          // More readings than a line can show: their mean over about 3 px, so the trend
-          // reads, and the highest of them for the shade. A run is as dense as its own
-          // width says, however much of the chart the gaps around it take. The pointer
-          // still gets the readings.
-          const reach = Math.round((r.length * 3) / Math.max(1, r[r.length - 1][0] - r[0][0])) >> 1;
-          const trend = !reach ? r : r.map(([x], i) => {
-            const near = r.slice(Math.max(0, i - reach), i + reach + 1);
-            return [x, near.reduce((a, q) => a + q[1], 0) / near.length, Math.min(...near.map((q) => q[2]))];
-          });
-          // The shade's top is the highest reading near each point, evened out so it reads as one edge.
-          const edge = !reach ? trend : trend.map(([x, y], i) => { const near = trend.slice(Math.max(0, i - reach), i + reach + 1); return [x, y, near.reduce((a, q) => a + q[2], 0) / near.length]; });
-          if (p.hero) {
-            ctx.beginPath();
-            trend.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-            ctx.lineTo(r[r.length - 1][0], bottom); ctx.lineTo(r[0][0], bottom); ctx.closePath();
-            const [cr, cg, cb] = hexRgb(c), fade = ctx.createLinearGradient(0, pt, 0, bottom);
-            fade.addColorStop(0, `rgba(${cr},${cg},${cb},.22)`); fade.addColorStop(1, `rgba(${cr},${cg},${cb},0)`);
-            ctx.fillStyle = fade; ctx.fill();
-          }
-          // How high the readings went within each point, over several minutes a point:
-          // a faint band, and on a chart of one line a hairline along its top. Several
-          // lines get the band alone, so their bands do not add up to a block. A day
-          // among thirty is too narrow for a hairline to read as an edge, so its band
-          // is a little stronger instead; a few minutes among days get no band at all.
-          const across = r[r.length - 1][0] - r[0][0];
-          if (data && data.step >= 60 && !win && across >= 4) {
-            const solo = shown.length === 1, wide = across >= 14;
-            ctx.beginPath();
-            edge.forEach(([x, , ym], i) => (i ? ctx.lineTo(x, ym) : ctx.moveTo(x, ym)));
-            for (let i = edge.length - 1; i >= 0; i--) ctx.lineTo(edge[i][0], edge[i][1]);
-            ctx.closePath();
-            ctx.globalAlpha = !solo ? 0.05 : wide ? 0.1 : 0.13; ctx.fillStyle = c; ctx.fill();
-            if (solo && wide) {
-              ctx.globalAlpha = 0.38; ctx.strokeStyle = c; ctx.lineWidth = 1; ctx.lineJoin = 'round';
-              ctx.beginPath(); edge.forEach(([x, , ym], i) => (i ? ctx.lineTo(x, ym) : ctx.moveTo(x, ym))); ctx.stroke();
+        if (hasHover) {
+          // A session's strips show the moment down all of them; on the monitoring page the
+          // chart under the pointer shows it, and the others only mark it.
+          ctx.strokeStyle = col.t3; ctx.lineWidth = 1; ctx.globalAlpha = mine ? 1 : 0.45;
+          ctx.beginPath(); ctx.moveTo(Math.round(hx) + 0.5, win ? 0 : pt); ctx.lineTo(Math.round(hx) + 0.5, win ? hh : bottom); ctx.stroke();
+          ctx.globalAlpha = 1;
+          if (mine) {
+            for (const s of on) {
+              const y = Y(best.v[s.id][0]);
+              if (y >= pt - 2 && y <= bottom) { ctx.fillStyle = color(s); ctx.beginPath(); ctx.arc(hx, y, 3, 0, TAU); ctx.fill(); }
             }
-            ctx.globalAlpha = 1;
           }
-          ctx.strokeStyle = c; ctx.lineJoin = 'round';
-          ctx.lineWidth = reach ? 1.7 : 1.8;
-          ctx.beginPath(); trend.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke();
-          if (r.length === 1) { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(r[0][0], r[0][1], 2, 0, TAU); ctx.fill(); }
-          // Where the line is now.
-          if (p.hero && !zoom && r === rs[rs.length - 1]) { const [x, y] = trend[trend.length - 1]; ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x - 1, y, 3, 0, TAU); ctx.fill(); }
         }
+        p.hadOverlay = hasOverlay;
       }
-      ctx.restore();
-      // The part being dragged across, to zoom in on: its box on the chart dragged
-      // across, and the stretch of time on the others.
-      if (sel && (sel.p === p || sel.mode !== 'y')) {
-        const [a, b] = sel.p === p ? [sel.x0, sel.x1] : [X(sel.t0), X(sel.t1)];
-        const [ya, yb] = sel.p === p ? [sel.y0, sel.y1] : [pt, bottom];
-        ctx.fillStyle = css.getPropertyValue('--accent-soft').trim(); ctx.fillRect(a, ya, b - a, yb - ya);
-        ctx.strokeStyle = css.getPropertyValue('--accent').trim(); ctx.lineWidth = 1; ctx.strokeRect(Math.round(a) + 0.5, Math.round(ya) + 0.5, Math.round(b - a), Math.round(yb - ya) - 1);
+
+      if (!win && hasHover && mine) {
+        const tipKey = `${best.t}|${hiddenKey}|${K.prefs.unit || 'c'}|${t1 - t0}|${dataVer}:${liveVer}`;
+        if (p.tipKey !== tipKey || p.tip.hidden) {
+          // A point that stands for several samples also says how high it went.
+          const many = data && data.step > 1 && best.t < (data.from + data.count * data.step) * 1000;
+          p.tip.innerHTML = `<time>${esc(histTime(best.t, (t1 - t0) / 1000))}</time>` + on.map((s) => {
+            const [avg, max] = best.v[s.id];
+            const peak = many && max != null && histValue(p.kind, s.id, max) !== histValue(p.kind, s.id, avg) ? `<small>max ${esc(histValue(p.kind, s.id, max))}</small>` : '';
+            return `<div><i style="--c:${color(s)}"></i><span>${esc(s.label)}</span><b>${esc(histValue(p.kind, s.id, avg))}</b>${peak}</div>`;
+          }).join('');
+          p.tip.hidden = false;
+          p.tipW = p.tip.offsetWidth;
+          p.tipH = p.tip.offsetHeight;
+          p.tipKey = tipKey;
+        }
+        // Beside the line, on the side with room, and level with the pointer, inside the
+        // plot as long as it fits.
+        const leftPx = `${hx + 14 + p.tipW <= w ? hx + 14 : Math.max(0, hx - 14 - p.tipW)}px`;
+        const topPx = `${clamp(hoverY - p.tipH / 2, 0, Math.max(0, bottom - p.tipH))}px`;
+        if (p.tipLeft !== leftPx) { p.tipLeft = leftPx; p.tip.style.left = leftPx; }
+        if (p.tipTop !== topPx) { p.tipTop = topPx; p.tip.style.top = topPx; }
+      } else if (!p.tip.hidden) {
+        p.tip.hidden = true;
+        p.tipKey = null;
       }
-      ctx.restore();
-      cv.setAttribute('aria-label', `${p.title} ${during()}`);
-      p.tip.hidden = true;
-      if (hoverT == null || !pts.length) return;
-      let best = null;
-      for (const q of pts) if (!best || Math.abs(q.t - hoverT) < Math.abs(best.t - hoverT)) best = q;
-      const on = shown.filter((s) => best.v[s.id]);
-      const x = X(best.t);
-      if (!on.length || x < pl || x > w - pr) return;
-      // A session's strips show the moment down all of them; on the monitoring page the
-      // chart under the pointer shows it, and the others only mark it.
-      const mine = win || hoverP === p;
-      ctx.strokeStyle = ink; ctx.lineWidth = 1; ctx.globalAlpha = mine ? 1 : 0.45;
-      ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, win ? 0 : pt); ctx.lineTo(Math.round(x) + 0.5, win ? hh : bottom); ctx.stroke();
-      ctx.globalAlpha = 1;
-      if (!mine) return;
-      for (const s of on) {
-        const y = Y(best.v[s.id][0]);
-        if (y >= pt - 2 && y <= bottom) { ctx.fillStyle = color(s); ctx.beginPath(); ctx.arc(x, y, 3, 0, TAU); ctx.fill(); }
-      }
-      if (win) return;
-      // A point that stands for several samples also says how high it went.
-      const many = data && data.step > 1 && best.t < (data.from + data.count * data.step) * 1000;
-      p.tip.innerHTML = `<time>${esc(histTime(best.t, (t1 - t0) / 1000))}</time>` + on.map((s) => {
-        const [avg, max] = best.v[s.id];
-        const peak = many && max != null && histValue(p.kind, s.id, max) !== histValue(p.kind, s.id, avg) ? `<small>max ${esc(histValue(p.kind, s.id, max))}</small>` : '';
-        return `<div><i style="--c:${color(s)}"></i><span>${esc(s.label)}</span><b>${esc(histValue(p.kind, s.id, avg))}</b>${peak}</div>`;
-      }).join('');
-      p.tip.hidden = false;
-      // Beside the line, on the side with room, and level with the pointer, inside the
-      // plot as long as it fits.
-      const tw = p.tip.offsetWidth, th = p.tip.offsetHeight;
-      p.tip.style.left = `${x + 14 + tw <= w ? x + 14 : Math.max(0, x - 14 - tw)}px`;
-      p.tip.style.top = `${clamp(hoverY - th / 2, 0, Math.max(0, bottom - th))}px`;
     }
 
     /* Zoom. A drag mostly sideways picks a stretch of time, one mostly up or down a
@@ -3050,20 +3276,56 @@
     document.addEventListener('keydown', onKey);
     track(() => document.removeEventListener('keydown', onKey));
 
+    // When restored from minimized, reload if away long enough to have a gap; else redraw.
+    let hiddenAt = 0, wasStatus = !!S.status;
+    const onVis = () => {
+      if (document.hidden) { hiddenAt = Date.now(); return; }
+      const away = hiddenAt ? Date.now() - hiddenAt : 0;
+      hiddenAt = 0;
+      if (away > 2000 && S.status && !(zoom && !win && zoom[1] < Date.now() - 120e3)) {
+        if (!win || win.to == null || Date.now() < win.to + SESSION_AROUND + 60e3) { load(); return; }
+      }
+      redraw();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    track(() => document.removeEventListener('visibilitychange', onVis));
+
     // The last hour moves with every reading; every range loads again each minute, and
     // the session being played every few seconds.
     track(S.on('state', () => {
+      if (document.hidden) {
+        if (!win && S.status && span <= 3600 && panels.length) {
+          const v = {};
+          for (const p of panels) for (const s of p.series) { const x = s.now(); if (x != null) v[s.id] = [x, x]; }
+          const now = Date.now();
+          live.push({ t: now, v });
+          while (live.length && live[0].t < now - span * 1000) live.shift();
+          liveVer++;
+        }
+        return;
+      }
       heroRead();
-      if (!S.status) return drawAll();
+      const up = !!S.status;
+      if (!up) {
+        if (wasStatus) { wasStatus = false; drawAll(); }
+        return;
+      }
+      wasStatus = true;
       if (!data && note.textContent.startsWith('The service')) { load(); return; }
-      if (win) return drawAll();
+      if (win) {
+        if (win.to !== lastWinTo) { viewNow = Date.now(); drawAll(); }
+        return;
+      }
       const k = keyOf(histPanels());
       if (k !== key) { build(histPanels()); load(); return; }
       if (span <= 3600) {
         const v = {};
         for (const p of panels) for (const s of p.series) { const x = s.now(); if (x != null) v[s.id] = [x, x]; }
-        live.push({ t: Date.now(), v });
-        while (live.length && live[0].t < Date.now() - span * 1000) live.shift();
+        const now = Date.now();
+        live.push({ t: now, v });
+        while (live.length && live[0].t < now - span * 1000) live.shift();
+        liveVer++;
+        viewNow = now;
       }
       drawAll();
     }));
@@ -3075,13 +3337,13 @@
     }, win ? 10e3 : 60e3);
     track(() => clearInterval(timer));
     track(K.on('prefs', (k) => {
-      if (k === 'theme') build(win ? wanted() : histPanels());
+      if (k === 'theme') { chartColors = null; build(win ? wanted() : histPanels()); }
       heroRead();
       // Values zoomed in on are in the unit drawn.
       if (k === 'unit') for (const p of panels) if (p.kind === 'temp') yZoom.delete(p.id);
       drawAll();
     }));
-    const ro = new ResizeObserver(() => { alignLegends(); drawAll(); });
+    const ro = new ResizeObserver(() => { if (document.hidden) return; alignLegends(); drawAll(); });
     ro.observe(grid);
     track(() => ro.disconnect());
     if (!win) build(histPanels());

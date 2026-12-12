@@ -15,6 +15,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long the very first `/api/state` waits for the initial loopback status poll
+/// before answering, so opening the window from the tray never flashes "not running".
+const FIRST_POLL_WAIT: Duration = Duration::from_millis(150);
+
+/// How long slow OS checks (autostart, scheduled task, daemon binary, curl on PATH)
+/// stay cached between `/api/state` polls.
+const SYSTEM_CACHE_TTL: Duration = Duration::from_secs(5);
 
 pub struct Reply {
     pub status: u16,
@@ -66,26 +75,111 @@ pub struct Backend {
     on_closed: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+struct DiskCache {
+    path: PathBuf,
+    config_stamp: Vec<Option<SystemTime>>,
+    profiles_mtime: Option<SystemTime>,
+    config: Config,
+    profiles: Vec<Value>,
+}
+
+struct SystemCache {
+    at: Instant,
+    autostart: Option<bool>,
+    admin_task: Option<bool>,
+    has_daemon: bool,
+    requirements: Vec<camless_core::status::Requirement>,
+}
+
 struct Inner {
     path: PathBuf,
     follow_service: bool,
-    link: Option<Arc<Mutex<client::Link>>>,
+    link: Option<Arc<client::Link>>,
+    paused: bool,
     /// Start with Windows, in a sandbox.
     autostart: bool,
     /// What the sandbox shows for the task that starts the service without UAC.
     admin_task: bool,
+    disk_cache: Option<DiskCache>,
+    disk_gen: u64,
+    system_cache: Option<SystemCache>,
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        if let Some(link) = self.lock().link.take() {
+            link.stop();
+        }
+    }
 }
 
 impl Backend {
     pub fn new(o: Options, on_closed: Option<Box<dyn Fn() + Send + Sync>>) -> Backend {
         let follow_service = o.config.is_none();
         let path = o.config.unwrap_or_else(config::default_path);
+        // Start polling right away in the desktop app so the initial loopback fetch
+        // overlaps WebView initialization instead of waiting for the first JS poll.
+        let link = if o.sandbox {
+            None
+        } else {
+            let addr = read_config(&path).ok().map_or_else(|| camless_core::DEFAULT_API.to_string(), |c| c.api.listen);
+            Some(client::spawn(addr))
+        };
         Backend {
-            inner: Mutex::new(Inner { path, follow_service, link: None, autostart: false, admin_task: false }),
+            inner: Mutex::new(Inner {
+                path,
+                follow_service,
+                link,
+                paused: false,
+                autostart: false,
+                admin_task: false,
+                disk_cache: None,
+                disk_gen: 0,
+                system_cache: None,
+            }),
             ui_dir: o.ui_dir,
             sandbox: o.sandbox,
             on_closed,
         }
+    }
+
+    /// Pauses background status polling while the window is minimized and wakes it
+    /// immediately when the window comes back.
+    pub fn set_paused(&self, paused: bool) {
+        let link = {
+            let mut inner = self.lock();
+            inner.paused = paused;
+            inner.link.clone()
+        };
+        if let Some(link) = link {
+            link.set_paused(paused);
+        }
+    }
+
+    /// Forces the next `/api/state` to re-read OS settings (autostart, scheduled task,
+    /// daemon binary, requirements), e.g. when the window regains focus.
+    pub fn invalidate_system_cache(&self) {
+        self.lock().system_cache = None;
+    }
+
+    /// Static built-in files and Steam covers are cacheable by the webview; dynamic API
+    /// answers and `--ui-dir` files under development are never cached.
+    pub fn cache_control(&self, target: &str, status: u16) -> &'static str {
+        if status != 200 {
+            return "no-store";
+        }
+        let path = target.split('#').next().unwrap_or_default().split('?').next().unwrap_or_default();
+        if path == "/api/game-art" || (!path.starts_with("/api/") && self.ui_dir.is_none()) {
+            "private, max-age=3600"
+        } else {
+            "no-store"
+        }
+    }
+
+    fn invalidate_disk_cache(&self) {
+        let mut inner = self.lock();
+        inner.disk_cache = None;
+        inner.disk_gen = inner.disk_gen.wrapping_add(1);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -132,11 +226,11 @@ impl Backend {
             ("POST", "service/restart") => self.service(Action::Restart),
             ("PUT", "autostart") => self.set_autostart(body),
             ("POST", "admin-task") => self.set_admin_task(body),
-            ("POST", "update/check") => update::check(update::channel(&self.path())).map(|_| json!({})).map_err(Refused::from),
+            ("POST", "update/check") => self.check_update(),
             ("POST", "update/install") => self.install_update(),
             ("POST", "update/notes") => self.release_notes(),
             ("POST", "open-folder") => self.open_folder(body),
-            ("POST", "report") => report::start(&self.path()).map(|_| json!(report::state())).map_err(Refused::from),
+            ("POST", "report") => self.start_report(),
             ("GET", "report") => Ok(json!(report::state())),
             ("POST", "report/issue") => self.report_issue(body),
             ("POST", "open-link") => self.open_link(body),
@@ -155,43 +249,77 @@ impl Backend {
     }
 
     fn state(&self) -> Value {
-        let mut inner = self.lock();
-        let (status, link_error) = match &inner.link {
-            Some(link) => {
-                let l = link.lock().unwrap_or_else(|e| e.into_inner());
-                (l.status.clone(), l.error.clone())
-            }
+        let link = self.lock().link.clone();
+        let wait = if self.sandbox { Duration::ZERO } else { FIRST_POLL_WAIT };
+        let (status, link_error) = match &link {
+            Some(link) => link.snapshot(wait),
             None => (None, None),
         };
-        // Edit the file the service actually runs from.
-        if let Some(s) = status.as_ref().filter(|_| inner.follow_service) {
-            let p = PathBuf::from(&s.config_path);
-            if p.is_absolute() {
-                inner.path = p;
+        let (path, cached_disk, disk_gen) = {
+            let mut inner = self.lock();
+            // Edit the file the service actually runs from, only when it is a safe local path.
+            if let Some(s) = status.as_ref().filter(|_| inner.follow_service) {
+                if let Some(p) = safe_service_config_path(&s.config_path) {
+                    inner.path = p;
+                }
             }
-        }
-        let path = inner.path.clone();
-        let (config, load_error) = match read_config(&path) {
-            Ok(c) => (Some(c), None),
-            Err(e) => (None, Some(format!("{e:#}"))),
+            let path = inner.path.clone();
+            let hit = inner.disk_cache.as_ref().filter(|c| {
+                c.path == path
+                    && config::stamp(&path, c.config.profile.as_deref()) == c.config_stamp
+                    && profiles_mtime(&path) == c.profiles_mtime
+            });
+            let cached = hit.map(|c| (c.config.clone(), c.profiles.clone()));
+            (path, cached, inner.disk_gen)
+        };
+        let (config, load_error, profiles) = match cached_disk {
+            Some((cfg, profiles)) => (Some(cfg), None, profiles),
+            None => {
+                let pm = profiles_mtime(&path);
+                let (config, load_error) = match read_config(&path) {
+                    Ok(c) => (Some(c), None),
+                    Err(e) => (None, Some(format!("{e:#}"))),
+                };
+                let profiles = read_profiles(&path);
+                if let Some(cfg) = &config {
+                    let cs = config::stamp(&path, cfg.profile.as_deref());
+                    let mut inner = self.lock();
+                    if inner.disk_gen == disk_gen && inner.path == path {
+                        inner.disk_cache = Some(DiskCache {
+                            path: path.clone(),
+                            config_stamp: cs,
+                            profiles_mtime: pm,
+                            config: cfg.clone(),
+                            profiles: profiles.clone(),
+                        });
+                    }
+                }
+                (config, load_error, profiles)
+            }
         };
         let addr = config.as_ref().map_or_else(|| camless_core::DEFAULT_API.to_string(), |c| c.api.listen.clone());
-        match &inner.link {
-            Some(link) => link.lock().unwrap_or_else(|e| e.into_inner()).addr = addr,
-            None => inner.link = Some(client::spawn(addr)),
+        let existing_link = {
+            let mut inner = self.lock();
+            match &inner.link {
+                Some(l) => Some(l.clone()),
+                None => {
+                    let spawned = client::spawn(addr.clone());
+                    if inner.paused {
+                        spawned.set_paused(true);
+                    }
+                    inner.link = Some(spawned);
+                    None
+                }
+            }
+        };
+        if let Some(l) = existing_link {
+            l.set_addr(addr);
         }
-        let sv = if self.sandbox { service::State::default() } else { service::state() };
-        let autostart = if self.sandbox { inner.autostart } else { tray::autostart::enabled() };
-        let (admin_task, task) = if self.sandbox { (inner.admin_task, task::State::default()) } else { (task::ready(), task::state()) };
-        drop(inner);
 
-        let profiles: Vec<Value> = config::list_profiles(&path)
-            .into_iter()
-            .map(|name| match config::load_profile(&path, &name) {
-                Ok(s) => json!({ "name": name, "summary": summary(&s) }),
-                Err(e) => json!({ "name": name, "error": format!("{e:#}") }),
-            })
-            .collect();
+        let sv = if self.sandbox { service::State::default() } else { service::state() };
+        let task = if self.sandbox { task::State::default() } else { task::state() };
+        let (autostart, admin_task, can_start, requirements) = self.system_state(task.busy);
+
         json!({
             "app_version": env!("CARGO_PKG_VERSION"),
             // The page words what differs: administrator rights, the tray, Start with Windows.
@@ -202,7 +330,7 @@ impl Backend {
             "profiles": profiles,
             "status": status,
             "link_error": link_error,
-            "can_start": !self.sandbox && client::daemon_exe().is_some(),
+            "can_start": can_start,
             "starting": matches!(sv.busy, Some("starting" | "restarting")),
             "service_busy": sv.busy,
             "service_note": sv.note,
@@ -213,8 +341,78 @@ impl Backend {
             "update": update::state(),
             "sandbox": self.sandbox,
             // The service lists what it needs; these are the app's own.
-            "requirements": app_requirements(),
+            "requirements": requirements,
         })
+    }
+
+    /// Cached OS/system probes (refreshed every few seconds, or right after a write or focus).
+    fn system_state(&self, task_busy: bool) -> (bool, bool, bool, Vec<camless_core::status::Requirement>) {
+        if self.sandbox {
+            let (autostart, admin_task, cached_req) = {
+                let inner = self.lock();
+                let req = inner
+                    .system_cache
+                    .as_ref()
+                    .filter(|c| c.at.elapsed() < SYSTEM_CACHE_TTL)
+                    .map(|c| c.requirements.clone());
+                (inner.autostart, inner.admin_task, req)
+            };
+            let requirements = match cached_req {
+                Some(r) => r,
+                None => {
+                    let r = app_requirements();
+                    let mut inner = self.lock();
+                    inner.system_cache = Some(SystemCache {
+                        at: Instant::now(),
+                        autostart: None,
+                        admin_task: None,
+                        has_daemon: false,
+                        requirements: r.clone(),
+                    });
+                    r
+                }
+            };
+            return (autostart, admin_task, false, requirements);
+        }
+
+        let cached = {
+            let mut inner = self.lock();
+            if task_busy {
+                if let Some(c) = &mut inner.system_cache {
+                    c.admin_task = None;
+                }
+            }
+            inner
+                .system_cache
+                .as_ref()
+                .filter(|c| c.at.elapsed() < SYSTEM_CACHE_TTL)
+                .map(|c| (c.autostart, c.admin_task, c.has_daemon, c.requirements.clone()))
+        };
+        if let Some((Some(auto), Some(admin), has_daemon, reqs)) = cached {
+            return (auto, admin, has_daemon, reqs);
+        }
+        let (auto, admin, has_daemon, reqs) = match cached {
+            Some((auto, admin, has_daemon, reqs)) => {
+                let auto = auto.unwrap_or_else(tray::autostart::enabled);
+                let admin = admin.unwrap_or_else(task::ready);
+                (auto, admin, has_daemon, reqs)
+            }
+            None => (tray::autostart::enabled(), task::ready(), client::daemon_exe().is_some(), app_requirements()),
+        };
+        let mut inner = self.lock();
+        let at = inner
+            .system_cache
+            .as_ref()
+            .filter(|c| c.at.elapsed() < SYSTEM_CACHE_TTL)
+            .map_or_else(Instant::now, |c| c.at);
+        inner.system_cache = Some(SystemCache {
+            at,
+            autostart: Some(auto),
+            admin_task: if task_busy { None } else { Some(admin) },
+            has_daemon,
+            requirements: reqs.clone(),
+        });
+        (auto, admin, has_daemon, reqs)
     }
 
     /// Sensor and fan history from the service, for the charts.
@@ -225,7 +423,7 @@ impl Backend {
 
     /// The service's answer to a GET of `path`, as it is.
     fn from_service(&self, path: &str, what: &str) -> Answer {
-        let addr = self.lock().link.as_ref().map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).addr.clone());
+        let addr = self.lock().link.as_ref().map(|l| l.addr());
         let addr = addr.unwrap_or_else(|| camless_core::DEFAULT_API.to_string());
         let body = client::get(&addr, path).map_err(|e| Refused(502, format!("{e:#}")))?;
         serde_json::from_str(&body).map_err(|e| Refused(502, format!("the service's {what}: {e}")))
@@ -245,6 +443,7 @@ impl Backend {
         let (path, _) = self.current()?;
         let cfg: Config = serde_json::from_slice(body).map_err(|e| Refused(400, format!("{e}")))?;
         cfg.save(&path)?;
+        self.invalidate_disk_cache();
         Ok(json!({ "config": Config::load(&path)? }))
     }
 
@@ -257,6 +456,7 @@ impl Backend {
         cfg.set_setup(config::load_profile(&path, &name)?);
         cfg.profile = Some(name);
         cfg.save(&path)?;
+        self.invalidate_disk_cache();
         Ok(json!({}))
     }
 
@@ -269,7 +469,9 @@ impl Backend {
         }
         config::create_profile(&path, &name, &cfg.setup())?;
         cfg.profile = Some(name);
-        cfg.save(&path)?;
+        let res = cfg.save(&path);
+        self.invalidate_disk_cache();
+        res?;
         Ok(json!({}))
     }
 
@@ -284,6 +486,7 @@ impl Backend {
         let (path, cfg) = self.current()?;
         let setup = if copy { cfg.setup() } else { Setup::default() };
         config::create_profile(&path, &name, &setup)?;
+        self.invalidate_disk_cache();
         Ok(json!({ "name": name }))
     }
 
@@ -305,21 +508,26 @@ impl Backend {
             bail_refused(format!("there is already a profile called {to:?}"))?;
         }
         let running = cfg.profile.as_deref().is_some_and(|p| config::same_profile_name(p, &from));
-        if running && !case_only {
-            // The new file comes first, so the service never runs a profile that is missing.
-            config::save_profile(&path, &to, &cfg.setup())?;
-            cfg.profile = Some(to);
-            cfg.save(&path)?;
-            config::delete_profile(&path, &from)?;
-        } else {
-            // A rename that only changes case keeps the file, which Windows still finds
-            // under the old name until the config names the new one.
-            std::fs::rename(&old, &new).with_context(|| format!("renaming {}", old.display()))?;
-            if running {
+        let res = (|| -> Result<()> {
+            if running && !case_only {
+                // The new file comes first, so the service never runs a profile that is missing.
+                config::save_profile(&path, &to, &cfg.setup())?;
                 cfg.profile = Some(to);
                 cfg.save(&path)?;
+                config::delete_profile(&path, &from)?;
+            } else {
+                // A rename that only changes case keeps the file, which Windows still finds
+                // under the old name until the config names the new one.
+                std::fs::rename(&old, &new).with_context(|| format!("renaming {}", old.display()))?;
+                if running {
+                    cfg.profile = Some(to);
+                    cfg.save(&path)?;
+                }
             }
-        }
+            Ok(())
+        })();
+        self.invalidate_disk_cache();
+        res?;
         Ok(json!({}))
     }
 
@@ -330,15 +538,20 @@ impl Backend {
             bail_refused(format!("{name:?} is running; switch to another profile before deleting it"))?;
         }
         config::delete_profile(&path, &name)?;
+        self.invalidate_disk_cache();
         Ok(json!({}))
     }
 
     /// A new profile from what NZXT CAM is set to, and what did not carry over.
     fn import_cam(&self) -> Answer {
+        if self.sandbox {
+            bail_refused("the sandbox does not read NZXT CAM's files")?;
+        }
         let (path, _) = self.current()?;
         let imported = cam_import::import(&cam_import::default_dir())?;
         let name = config::unused_profile_name(&path, "NZXT CAM");
         config::create_profile(&path, &name, &imported.config.setup())?;
+        self.invalidate_disk_cache();
         Ok(json!({ "name": name, "notes": imported.notes }))
     }
 
@@ -361,6 +574,7 @@ impl Backend {
         }
         let name = config::unused_profile_name(&path, &profile_name_from(&name));
         config::create_profile(&path, &name, &file.setup())?;
+        self.invalidate_disk_cache();
         Ok(json!({ "name": name }))
     }
 
@@ -384,7 +598,11 @@ impl Backend {
             return Ok(json!({ "autostart": on }));
         }
         tray::autostart::set(on)?;
-        Ok(json!({ "autostart": tray::autostart::enabled() }))
+        let enabled = tray::autostart::enabled();
+        if let Some(c) = &mut self.lock().system_cache {
+            c.autostart = Some(enabled);
+        }
+        Ok(json!({ "autostart": enabled }))
     }
 
     /// Sets up or removes the task in the background, since Windows asks the user first.
@@ -397,8 +615,19 @@ impl Backend {
         if self.sandbox {
             self.lock().admin_task = on;
         } else {
+            if let Some(c) = &mut self.lock().system_cache {
+                c.admin_task = None;
+            }
             task::spawn(on)?;
         }
+        Ok(json!({}))
+    }
+
+    fn check_update(&self) -> Answer {
+        if self.sandbox {
+            bail_refused("the sandbox does not check for updates")?;
+        }
+        update::check(update::channel(&self.path()))?;
         Ok(json!({}))
     }
 
@@ -415,11 +644,16 @@ impl Backend {
             bail_refused("the sandbox does not open a browser")?;
         }
         let page = update::page().ok_or_else(|| anyhow!("no release found yet; check for updates first"))?;
-        #[cfg(windows)]
-        std::process::Command::new("explorer.exe").arg(page).spawn().context("opening the browser")?;
-        #[cfg(not(windows))]
         report::open_url(&page)?;
         Ok(json!({}))
+    }
+
+    fn start_report(&self) -> Answer {
+        if self.sandbox {
+            bail_refused("the sandbox does not run camless report")?;
+        }
+        report::start(&self.path())?;
+        Ok(json!(report::state()))
     }
 
     /// Opens a new GitHub issue with the last report in the browser: a problem, or
@@ -469,11 +703,101 @@ impl Backend {
             path.parent().filter(|d| d.exists()).map(Path::to_path_buf).ok_or_else(|| anyhow!("{} has no folder yet", path.display()))?
         };
         #[cfg(windows)]
-        std::process::Command::new("explorer.exe").arg(&dir).spawn().context("starting Explorer")?;
+        std::process::Command::new(explorer_exe()?).arg(&dir).spawn().context("starting Explorer")?;
         #[cfg(not(windows))]
         report::open_url(&dir.to_string_lossy())?;
         Ok(json!({}))
     }
+}
+
+/// Explorer from the Windows folder, by its full path, so nothing in the current
+/// folder or on PATH stands in for it.
+#[cfg(windows)]
+fn explorer_exe() -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buf = vec![0u16; 260];
+    loop {
+        let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 {
+            return Err(anyhow!("finding the Windows folder: {}", std::io::Error::last_os_error()));
+        }
+        if n < buf.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..n])).join("explorer.exe"));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+/// Accepts `config_path` from `/v1/status` only when it is a safe local path inside
+/// camless's own config or application folder, so a spoofed loopback listener cannot
+/// redirect the app to an arbitrary or UNC path.
+fn safe_service_config_path(raw: &str) -> Option<PathBuf> {
+    let default = config::default_path();
+    let mut dirs = Vec::new();
+    let app_dir = config::app_config_dir();
+    if app_dir.is_absolute() {
+        dirs.push(app_dir.join("camless"));
+    }
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        if exe_dir.is_absolute() {
+            dirs.push(exe_dir);
+        }
+    }
+    safe_service_config_path_in(raw, &default, &dirs)
+}
+
+fn safe_service_config_path_in(raw: &str, allowed_default: &Path, allowed_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if raw.is_empty() || raw.starts_with(r"\\") || raw.starts_with("//") {
+        return None;
+    }
+    if raw.chars().any(|c| c.is_control() || c == '"' || c == '\'') {
+        return None;
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if !p.is_absolute() {
+        return None;
+    }
+    let norm = |path: &Path| {
+        let s = path.to_string_lossy();
+        if cfg!(windows) {
+            s.to_lowercase().replace('/', "\\")
+        } else {
+            s.into_owned()
+        }
+    };
+    if allowed_default.is_absolute() && norm(&p) == norm(allowed_default) {
+        return Some(p);
+    }
+    let is_under = |path: &Path, dir: &Path| {
+        if cfg!(windows) {
+            config::is_inside(path, dir)
+        } else {
+            path.starts_with(dir) && path != dir
+        }
+    };
+    if allowed_dirs.iter().any(|dir| dir.is_absolute() && is_under(&p, dir)) {
+        return Some(p);
+    }
+    None
+}
+
+fn profiles_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(config::profiles_dir(path)).and_then(|m| m.modified()).ok()
+}
+
+fn read_profiles(path: &Path) -> Vec<Value> {
+    config::list_profiles(path)
+        .into_iter()
+        .map(|name| match config::load_profile(path, &name) {
+            Ok(s) => json!({ "name": name, "summary": summary(&s) }),
+            Err(e) => json!({ "name": name, "error": format!("{e:#}") }),
+        })
+        .collect()
 }
 
 /// What the app itself needs from elsewhere: curl for updates, on Linux.
@@ -772,10 +1096,121 @@ mod tests {
         assert_eq!(call(&b, "GET", "/api/state", Value::Null).1["service_busy"], Value::Null);
         assert_eq!(call(&b, "POST", "/api/open-folder", json!({})).0, 409);
         assert_eq!(call(&b, "POST", "/api/report/issue", json!({})).0, 409);
+        assert_eq!(call(&b, "POST", "/api/import/cam", json!({})).0, 409);
+        assert_eq!(call(&b, "POST", "/api/update/check", json!({})).0, 409);
+        assert_eq!(call(&b, "POST", "/api/update/install", json!({})).0, 409);
+        assert_eq!(call(&b, "POST", "/api/update/notes", json!({})).0, 409);
+        assert_eq!(call(&b, "POST", "/api/report", json!({})).0, 409);
         assert_eq!(call(&b, "PUT", "/api/autostart", json!({ "on": true })).1["autostart"], true);
         assert_eq!(call(&b, "GET", "/api/state", Value::Null).1["autostart"], true);
         assert_eq!(call(&b, "POST", "/api/admin-task", json!({ "on": true })).0, 200);
         let (_, state) = call(&b, "GET", "/api/state", Value::Null);
         assert_eq!((&state["admin_task"], &state["admin_task_busy"]), (&json!(true), &json!(false)));
+    }
+
+    #[test]
+    fn follow_service_rejects_unc_and_external_paths() {
+        let base = std::env::temp_dir().join("camless-follow-test");
+        let app_dir = base.join("config").join("camless");
+        let exe_dir = base.join("bin");
+        let default = app_dir.join("camless.toml");
+        let allowed = vec![app_dir.clone(), exe_dir.clone()];
+
+        let ok_default = default.to_string_lossy().into_owned();
+        let ok_custom = app_dir.join("alt.toml").to_string_lossy().into_owned();
+        let ok_portable = exe_dir.join("camless.toml").to_string_lossy().into_owned();
+        assert_eq!(safe_service_config_path_in(&ok_default, &default, &allowed), Some(default.clone()));
+        assert_eq!(safe_service_config_path_in(&ok_custom, &default, &allowed), Some(app_dir.join("alt.toml")));
+        assert_eq!(safe_service_config_path_in(&ok_portable, &default, &allowed), Some(exe_dir.join("camless.toml")));
+
+        let sibling = base.join("config").join("camless-evil").join("camless.toml").to_string_lossy().into_owned();
+        let external = base.join("outside").join("camless.toml").to_string_lossy().into_owned();
+        let traversal = format!("{}/../../outside/camless.toml", app_dir.display());
+        let trailing_dotdot = format!("{}/..", app_dir.display());
+        let quoted = app_dir.join("\"evil\".toml").to_string_lossy().into_owned();
+        let newline = app_dir.join("evil\n.toml").to_string_lossy().into_owned();
+        for bad in [
+            "",
+            "camless.toml",
+            r"\\attacker\share\camless.toml",
+            "//attacker/share/camless.toml",
+            r"\\?\C:\camless\camless.toml",
+            &sibling,
+            &external,
+            &traversal,
+            &trailing_dotdot,
+            &quoted,
+            &newline,
+        ] {
+            assert_eq!(safe_service_config_path_in(bad, &default, &allowed), None, "should reject {bad:?}");
+        }
+        #[cfg(not(windows))]
+        {
+            let backslash_sibling = format!(r"{}\evil.toml", app_dir.display());
+            assert_eq!(safe_service_config_path_in(&backslash_sibling, &default, &allowed), None);
+        }
+    }
+
+    #[test]
+    fn state_cache_invalidates_after_config_and_profile_edits() {
+        let (b, cfg) = fixture("camless-gui-cache");
+        // First state call populates the disk cache.
+        let (code, state0) = call(&b, "GET", "/api/state", Value::Null);
+        assert_eq!(code, 200);
+        assert_eq!(state0["config"]["interval_ms"], 1000);
+        assert!(b.lock().disk_cache.is_some());
+
+        // PUT /api/config invalidates the cache immediately even within the same mtime tick.
+        let mut updated = state0["config"].clone();
+        updated["interval_ms"] = json!(500);
+        assert_eq!(call(&b, "PUT", "/api/config", updated).0, 200);
+        assert!(b.lock().disk_cache.is_none());
+        let (_, state1) = call(&b, "GET", "/api/state", Value::Null);
+        assert_eq!(state1["config"]["interval_ms"], 500);
+
+        // Profile mutations invalidate the cache immediately too.
+        assert_eq!(call(&b, "POST", "/api/profiles/save-current", json!({ "name": "Base" })).0, 200);
+        let (_, state2) = call(&b, "GET", "/api/state", Value::Null);
+        assert_eq!(state2["config"]["profile"], "Base");
+        assert_eq!(state2["profiles"].as_array().unwrap().len(), 1);
+
+        assert_eq!(call(&b, "POST", "/api/profiles/create", json!({ "name": "Quiet", "copy": false })).0, 200);
+        let (_, state3) = call(&b, "GET", "/api/state", Value::Null);
+        let names = |s: &Value| s["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&state3), vec!["Base", "Quiet"]);
+
+        assert_eq!(call(&b, "POST", "/api/profiles/switch", json!({ "name": "Quiet" })).0, 200);
+        let (_, state4) = call(&b, "GET", "/api/state", Value::Null);
+        assert_eq!(state4["config"]["profile"], "Quiet");
+
+        assert_eq!(call(&b, "POST", "/api/profiles/rename", json!({ "from": "Base", "to": "Default" })).0, 200);
+        let (_, state5) = call(&b, "GET", "/api/state", Value::Null);
+        assert_eq!(names(&state5), vec!["Default", "Quiet"]);
+
+        assert_eq!(call(&b, "POST", "/api/profiles/delete", json!({ "name": "Default" })).0, 200);
+        let (_, state6) = call(&b, "GET", "/api/state", Value::Null);
+        assert_eq!(names(&state6), vec!["Quiet"]);
+
+        let demo_text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/demo.toml")).unwrap();
+        assert_eq!(call(&b, "POST", "/api/import/file", json!({ "name": "Extra.toml", "text": demo_text })).0, 200);
+        let (_, state7) = call(&b, "GET", "/api/state", Value::Null);
+        assert_eq!(names(&state7), vec!["Extra", "Quiet"]);
+        let _ = std::fs::remove_dir_all(cfg.parent().unwrap());
+    }
+
+    #[test]
+    fn cache_control_caches_embedded_assets_and_game_art_only() {
+        let (embedded, _) = fixture("camless-gui-cc-embedded");
+        assert_eq!(embedded.cache_control("/", 200), "private, max-age=3600");
+        assert_eq!(embedded.cache_control("/app.js?v=1", 200), "private, max-age=3600");
+        assert_eq!(embedded.cache_control("/api/game-art?steam=730", 200), "private, max-age=3600");
+        assert_eq!(embedded.cache_control("/api/game-art?steam=730", 404), "no-store");
+        assert_eq!(embedded.cache_control("/api/state", 200), "no-store");
+        assert_eq!(embedded.cache_control("/api/history?span=600", 200), "no-store");
+
+        let dir = std::env::temp_dir().join("camless-gui-cc-dev");
+        let dev = Backend::new(Options { config: Some(dir.join("camless.toml")), ui_dir: Some(dir), sandbox: true }, None);
+        assert_eq!(dev.cache_control("/app.js", 200), "no-store");
+        assert_eq!(dev.cache_control("/api/game-art?steam=730", 200), "private, max-age=3600");
     }
 }

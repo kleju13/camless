@@ -14,11 +14,14 @@ use gtk::{gdk, gdk_pixbuf, glib};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tray_icon::menu::MenuEvent;
 use wry::http::{Request, Response};
-use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
+use wry::{RequestAsyncResponder, WebContext, WebView, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
+
+/// Worker threads serving custom protocol requests off the GTK main loop.
+const PROTOCOL_WORKERS: usize = 4;
 
 /// The page's address; WebKitGTK serves the custom protocol as it is.
 const ORIGIN: &str = "camless://localhost/";
@@ -49,6 +52,7 @@ struct Open {
     // Dropped in this order: the page before its window.
     webview: WebView,
     window: gtk::Window,
+    backend: Arc<Backend>,
     /// Closing, waiting for the page to save; the number tells timeouts apart.
     closing: Option<u64>,
 }
@@ -200,9 +204,12 @@ impl App {
                 }
             }
             UserEvent::Focused => {
-                // Start at login may have changed in the page.
+                // Start at login may have changed in the page or elsewhere.
                 if let Some(t) = &self.tray {
                     t.sync();
+                }
+                if let Some(o) = &self.open {
+                    o.backend.invalidate_system_cache();
                 }
             }
         }
@@ -215,6 +222,7 @@ impl App {
         if let Some(o) = &mut self.open {
             // Coming back while it was closing keeps the same page.
             o.closing = None;
+            o.backend.set_paused(false);
             o.window.show();
             o.window.deiconify();
             o.window.present();
@@ -254,27 +262,38 @@ impl App {
         let saved: Box<dyn Fn() + Send + Sync> = Box::new(|| send(UserEvent::Saved));
         let options = Options { config: None, ui_dir: self.ui_dir.clone(), sandbox: false };
         let backend = Arc::new(Backend::new(options, Some(saved)));
+        let workers = spawn_workers(backend.clone(), PROTOCOL_WORKERS);
+        let fallback_backend = backend.clone();
         // WebKitGTK keeps its cache and storage here.
         let context = self.context.get_or_insert_with(|| {
             WebContext::new(Some(camless_core::config::xdg_dir("XDG_DATA_HOME", ".local/share").join("camless").join("webkit")))
         });
         let webview = WebViewBuilder::new_with_web_context(context)
-            .with_custom_protocol("camless".into(), move |_, req| respond(&backend, req))
+            .with_asynchronous_custom_protocol("camless".into(), move |_, req, responder| {
+                if let Err(mpsc::SendError(job)) = workers.lock().unwrap_or_else(|e| e.into_inner()).send(Job { req, responder }) {
+                    job.responder.respond(respond(&fallback_backend, job.req));
+                }
+            })
             .with_url(ORIGIN)
             .with_background_color(BACKGROUND)
             // The page never leaves the app, and opens no windows of its own.
             .with_navigation_handler(|url| url.starts_with(ORIGIN))
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .build_gtk(&page)?;
-        // Minimized: the page stops drawing until it is back.
+        // Minimized: the page stops drawing and polling until it is back.
         let view = webview.webview();
+        let weak = Arc::downgrade(&backend);
         window.connect_window_state_event(move |_, e| {
-            view.set_visible(!e.new_window_state().contains(gdk::WindowState::ICONIFIED));
+            let iconified = e.new_window_state().contains(gdk::WindowState::ICONIFIED);
+            view.set_visible(!iconified);
+            if let Some(b) = weak.upgrade() {
+                b.set_paused(iconified);
+            }
             glib::Propagation::Proceed
         });
         window.show_all();
         window.present();
-        Ok(Open { webview, window, closing: None })
+        Ok(Open { webview, window, backend, closing: None })
     }
 
     /// Hides the window, lets the page save, then drops it; `exit` then ends the app.
@@ -302,7 +321,8 @@ impl App {
     }
 
     fn closed(&mut self) {
-        if let Some(Open { webview, window, .. }) = self.open.take() {
+        if let Some(Open { webview, window, backend, .. }) = self.open.take() {
+            backend.set_paused(true);
             drop(webview);
             // SAFETY: nothing else holds the window; it was ours alone.
             unsafe { window.destroy() };
@@ -317,15 +337,41 @@ impl App {
     }
 }
 
+struct Job {
+    req: Request<Vec<u8>>,
+    responder: RequestAsyncResponder,
+}
+
+/// Runs protocol requests on a small fixed pool so slow disk or loopback calls never
+/// block the GTK main loop. Workers exit once the web context drops its sender.
+fn spawn_workers(backend: Arc<Backend>, count: usize) -> Mutex<mpsc::Sender<Job>> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..count {
+        let rx = rx.clone();
+        let backend = backend.clone();
+        let _ = std::thread::Builder::new().name(format!("ui-worker-{i}")).spawn(move || loop {
+            let job = {
+                let Ok(guard) = rx.lock() else { return };
+                guard.recv()
+            };
+            let Ok(job) = job else { return };
+            job.responder.respond(respond(&backend, job.req));
+        });
+    }
+    Mutex::new(tx)
+}
+
 fn respond(backend: &Backend, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let content_type = req.headers().get("Content-Type").and_then(|v| v.to_str().ok());
     let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
     let r = backend.handle(req.method().as_str(), target, content_type, req.body());
+    let cache = backend.cache_control(target, r.status);
     let body: Cow<'static, [u8]> = Cow::Owned(r.body);
     Response::builder()
         .status(r.status)
         .header("Content-Type", r.content_type)
-        .header("Cache-Control", "no-store")
+        .header("Cache-Control", cache)
         .body(body)
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
 }

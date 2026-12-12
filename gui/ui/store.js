@@ -62,6 +62,7 @@
   let polling = 0;
   async function poll() {
     clearTimeout(polling);
+    polling = 0;
     try {
       const s = await api('GET', 'state');
       take(s);
@@ -70,7 +71,7 @@
       st.linkDown++;
       emit('state');
     }
-    polling = setTimeout(poll, document.hidden ? 4000 : 1000);
+    if (!document.hidden) { clearTimeout(polling); polling = setTimeout(poll, 1000); }
   }
 
   function take(s) {
@@ -730,7 +731,16 @@
   for (const evt of ['click', 'input', 'change']) addEventListener(evt, changed, { passive: true, capture: true });
   // The motion setting lives with the page's other prefs, in kit.js, loaded later.
   addEventListener('DOMContentLoaded', () => K.on('prefs', (k) => { if (k === 'motion') { lastFrame = due = 0; schedule(); } else changed(); }));
-  document.addEventListener('visibilitychange', () => { lastFrame = due = 0; if (!document.hidden) { poll(); schedule(); } });
+  document.addEventListener('visibilitychange', () => {
+    lastFrame = due = 0;
+    if (document.hidden) {
+      clearTimeout(polling); polling = 0;
+      if (timer) { clearTimeout(timer); timer = 0; }
+    } else {
+      poll();
+      schedule();
+    }
+  });
 
   window.S = {
     get st() { return st; },

@@ -113,9 +113,19 @@
       }
       ruler(this.x(a), this.y(0), this.x(b), this.y(0));
       const warm = this.opts.warmFrom ? this.opts.warmFrom() : null;
+      this.warmLabel = null;
+      this.warmRoom = 0;
       if (warm != null && warm < b) {
+        const txt = `Warm from ${this.label(warm)}`;
         this.warmLabel = el('text', { class: 'ce-redline-label', x: this.x(b), y: 12, 'text-anchor': 'end' }, this.gGrid);
-        this.warmLabel.textContent = `Warm from ${this.label(warm)}`;
+        this.warmLabel.textContent = txt;
+        if (txt !== this.warmText || !this.warmWidth) {
+          const len = this.warmLabel.getComputedTextLength();
+          if (len > 0) { this.warmText = txt; this.warmWidth = len; }
+          this.warmRoom = (len > 0 ? len : txt.length * 6.5) + 16;
+        } else {
+          this.warmRoom = this.warmWidth + 16;
+        }
       }
       for (let d = 0; d <= 100; d += yStep) {
         if (d && (!quiet || d === 50)) el('line', { x1: this.x(a), x2: this.x(b), y1: this.y(d), y2: this.y(d), stroke: 'var(--ce-grid, rgba(255,255,255,.07))' }, this.gGrid);
@@ -131,10 +141,7 @@
       // A channel's own minimum, on the cards where the plot is all there is.
       if (quiet && m.minDuty && !fixed && !((this.opts.live && this.opts.live()) || {}).hold) el('path', { d: `M${this.x(a)},${this.y(0)}V${this.y(m.minDuty)}H${this.x(b)}V${this.y(0)}Z`, fill: `url(#${this.ids.hatch})` }, this.gGrid);
 
-      const pts = fixed ? [[a, m.duty], [b, m.duty]] : m.points;
-      let line = `M${this.x(a)},${this.y(CV.dutyAtExact(pts, a))}`;
-      for (const [t, d] of pts) if (t > a && t < b) line += `L${this.x(t)},${this.y(d)}`;
-      line += `L${this.x(b)},${this.y(CV.dutyAtExact(pts, b))}`;
+      const line = this.buildLine(m);
       // Over a temperature, the curve takes the color of the temperature under it.
       const heat = !fixed && this.opts.heat && this.opts.heat(a) ? this.opts.heat : null;
       if (heat) {
@@ -148,6 +155,7 @@
       this.area.setAttribute('fill', (this.opts.quiet && paint) || 'var(--ce-fill, #4c8dff)');
       // On a card the color goes only as far as the reading, as in a thermometer.
       const meter = !!heat && !!this.opts.quiet;
+      this.meter = meter;
       this.track.setAttribute('d', meter ? line : '');
       for (const p of [this.line, this.area]) { if (meter) p.setAttribute('clip-path', `url(#${this.ids.clip})`); else p.removeAttribute('clip-path'); }
       this.line.setAttribute('d', line);
@@ -179,6 +187,59 @@
         });
       }
       if (had != null) this.focusPoint(+had);
+      this.updateLive(true);
+    }
+
+    buildLine(m) {
+      const [a, b] = this.range;
+      const pts = m.kind === 'fixed' ? [[a, m.duty], [b, m.duty]] : m.points;
+      let line = `M${this.x(a)},${this.y(CV.dutyAtExact(pts, a))}`;
+      for (const [t, d] of pts) if (t > a && t < b) line += `L${this.x(t)},${this.y(d)}`;
+      return line + `L${this.x(b)},${this.y(CV.dutyAtExact(pts, b))}`;
+    }
+
+    // Updates curve path, fill area and handle coordinates in-place during drag,
+    // keeping the SVG grid and heat gradient intact.
+    updateDrag() {
+      const m = this.m;
+      if (!m || !this.range) { this.render(); return; }
+      if (!this.drag && (m.range[0] !== this.range[0] || m.range[1] !== this.range[1])) { this.render(); return; }
+      const [a, b] = this.range;
+      const fixed = m.kind === 'fixed';
+      const line = this.buildLine(m);
+      if (this.meter) this.track.setAttribute('d', line);
+      this.line.setAttribute('d', line);
+      this.area.setAttribute('d', line + `L${this.x(b)},${this.y(0)}L${this.x(a)},${this.y(0)}Z`);
+      if (!m.disabled) {
+        if (fixed) {
+          const g = this.gPts.firstElementChild;
+          if (!g) { this.render(); return; }
+          const cx = this.x((a + b) / 2), cy = this.y(m.duty);
+          g.setAttribute('aria-label', `Fixed duty ${m.duty} %`);
+          g.setAttribute('aria-valuenow', m.duty);
+          g.children[0].setAttribute('cx', cx);
+          g.children[0].setAttribute('cy', cy);
+          g.children[1].setAttribute('x', cx - 16);
+          g.children[1].setAttribute('y', cy - 6);
+        } else {
+          const handles = this.gPts.children;
+          if (handles.length !== m.points.length) { this.render(); return; }
+          for (let i = 0; i < m.points.length; i++) {
+            const [t, d] = m.points[i];
+            const g = handles[i];
+            const px = this.x(t), py = this.y(d);
+            const r = this.drag && this.drag.i === i ? this.opts.pointR + 1 : this.opts.pointR - 0.5;
+            g.setAttribute('aria-label', `Point ${i + 1}: ${this.label(t)}, ${d} %`);
+            g.setAttribute('aria-valuenow', d);
+            g.children[0].setAttribute('cx', px);
+            g.children[0].setAttribute('cy', py);
+            g.children[1].setAttribute('x', px - r);
+            g.children[1].setAttribute('y', py - r);
+            g.children[1].setAttribute('width', 2 * r);
+            g.children[1].setAttribute('height', 2 * r);
+          }
+        }
+      }
       this.updateLive(true);
     }
 
@@ -227,7 +288,7 @@
       // Above the plot, over the needle when there is one, and always inside the chart.
       const half = text.length * 3.3;
       // Keeps clear of the "Warm from" label at the right end of the same line.
-      const warmRoom = this.warmLabel && this.warmLabel.isConnected ? this.warmLabel.getComputedTextLength() + 16 : 0;
+      const warmRoom = this.warmRoom || 0;
       this.liveText.setAttribute('x', hasX ? clamp(x - half, this.opts.pad.l, Math.max(this.opts.pad.l, this.w - this.opts.pad.r - half * 2 - warmRoom)) : this.opts.pad.l);
       this.liveText.setAttribute('y', 12);
       const target = this.opts.liveEl || this.liveText;
@@ -258,7 +319,7 @@
         const d = fine < 1 ? old[1] + (this.d(py) - old[1]) * fine : this.d(py);
         this.opts.set({ points: CV.dragPoint(m.points, this.drag.i, t, d, this.range, m.minDuty || 0) }, false);
       }
-      this.render();
+      this.updateDrag();
       this.showTip(this.drag.i);
     }
 
