@@ -19,7 +19,7 @@ On a standard account the switch refuses: a task that runs as you could not give
 
 Some of what camless does needs software that Windows or a Linux desktop may not come with. The service checks for it every 5 seconds and lists it in its status. *Settings → Software from elsewhere* shows each one, what it is for, and whether this PC needs and has it:
 - **PawnIO**, on Windows: the driver that lets a program read the CPU's sensors. FanControl and LibreHardwareMonitor install the same one. Found at `C:\Program Files\PawnIO\PawnIOLib.dll`.
-- **`IntelMSR.bin` or `AMDFamily17.bin`**, on Windows: PawnIO's signed module for this CPU's maker, which the service reads from its own folder (or `pawnio_module` in `camless.toml`). The CPU's maker comes from the registry, so the app says which file this PC needs.
+- **`IntelMSR.bin` or `AMDFamily17.bin`**, on Windows: PawnIO's signed module for this CPU's maker, which the service reads from its own folder (or `pawnio_module` in `camless.toml` when not running as the installed administrator service in Program Files, which ignores `pawnio_module` and reads only next to `camless.exe`). The CPU's maker comes from the registry, so the app says which file this PC needs.
 - **A Chromium browser**, needed only while an LCD shows a [web page](#web-pages-on-the-lcd).
 - **curl**, on Linux, for [updates](#installs-and-updates). The app checks this one itself.
 

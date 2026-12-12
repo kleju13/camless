@@ -616,14 +616,81 @@ struct Manifest {
     installdir: Option<String>,
 }
 
+/// Maximum size of a Steam or Epic manifest file (256 KiB).
+const MAX_MANIFEST_BYTES: u64 = 256 << 10;
+
+fn is_unc_or_device(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let b = raw.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+}
+
+/// Reads a manifest file safely: rejects UNC/device paths and symlinks/reparse
+/// points, and caps reads at `limit` bytes.
+fn read_capped(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    if is_unc_or_device(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+        let meta = f.metadata().ok()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() || meta.len() > limit {
+            return None;
+        }
+        f
+    };
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.len() > limit {
+            return None;
+        }
+        f
+    };
+    #[cfg(not(any(windows, unix)))]
+    let file = {
+        let sym = std::fs::symlink_metadata(path).ok()?;
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() || sym.len() > limit {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > limit {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// The manifest in the Steam library at `library` for the game in
 /// `steamapps\common\<folder>`. A manifest without an `appid` has it in its file name.
 fn steam_app(library: &Path, folder: &str) -> Option<Manifest> {
-    for entry in std::fs::read_dir(library.join("steamapps")).ok()?.flatten() {
+    if is_unc_or_device(library) {
+        return None;
+    }
+    let dir = library.join("steamapps");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return None;
+        }
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some(id) = name.strip_prefix("appmanifest_").and_then(|n| n.strip_suffix(".acf")) else { continue };
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let Some(text) = read_capped(&entry.path(), MAX_MANIFEST_BYTES) else { continue };
         let m = manifest(&text);
         if m.installdir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(folder)) {
             return Some(Manifest { appid: m.appid.or_else(|| id.parse().ok()), ..m });
@@ -676,14 +743,26 @@ fn epic_installs() -> Vec<(String, String)> {
 
 #[cfg(windows)]
 fn epic_installs() -> Vec<(String, String)> {
-    let data = std::env::var_os("ProgramData").map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    let Ok(dir) = std::fs::read_dir(data.join(r"Epic\EpicGamesLauncher\Data\Manifests")) else { return Vec::new() };
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let data = crate::sensors::reg_string(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+        "Common AppData",
+    )
+    .filter(|s| !s.is_empty())
+    .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+    let manifests = data.join(r"Epic\EpicGamesLauncher\Data\Manifests");
+    let Ok(meta) = std::fs::symlink_metadata(&manifests) else { return Vec::new() };
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(dir) = std::fs::read_dir(manifests) else { return Vec::new() };
     let mut out = Vec::new();
     for entry in dir.flatten() {
         if entry.path().extension().is_none_or(|e| e != "item") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let Some(text) = read_capped(&entry.path(), MAX_MANIFEST_BYTES) else { continue };
         if let Some(install) = epic_install(&text) {
             out.push(install);
         }
@@ -925,6 +1004,38 @@ mod tests {
         // The next session starts a line of its own.
         append(&file, &s[0]).unwrap();
         assert_eq!(load(&file), [&s[..], &s[..1]].concat());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifests_reject_unc_links_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("camless-manifest-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("steamapps")).unwrap();
+
+        assert_eq!(read_capped(Path::new(r"\\attacker\share\a.acf"), MAX_MANIFEST_BYTES), None);
+        assert_eq!(read_capped(Path::new("//attacker/share/a.acf"), MAX_MANIFEST_BYTES), None);
+        assert_eq!(steam_app(Path::new(r"\\attacker\share"), "Game"), None);
+
+        let small = dir.join("steamapps").join("appmanifest_10.acf");
+        let content = "\"AppState\"\n{\n\t\"appid\"\t\t\"10\"\n\t\"name\"\t\t\"Small\"\n\t\"installdir\"\t\t\"Small\"\n}\n";
+        std::fs::write(&small, content).unwrap();
+        assert_eq!(read_capped(&small, MAX_MANIFEST_BYTES).as_deref(), Some(content));
+
+        let big = dir.join("steamapps").join("appmanifest_20.acf");
+        let mut oversized = "\"AppState\"\n{\n\t\"appid\"\t\t\"20\"\n\t\"name\"\t\t\"Big\"\n\t\"installdir\"\t\t\"Big\"\n}\n".to_string();
+        oversized.push_str(&" ".repeat(MAX_MANIFEST_BYTES as usize));
+        std::fs::write(&big, oversized).unwrap();
+        assert_eq!(read_capped(&big, MAX_MANIFEST_BYTES), None);
+        assert_eq!(steam_app(&dir, "Big"), None);
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("steamapps").join("appmanifest_30.acf");
+            std::os::unix::fs::symlink(&small, &link).unwrap();
+            assert_eq!(read_capped(&link, MAX_MANIFEST_BYTES), None);
+        }
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

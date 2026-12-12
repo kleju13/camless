@@ -113,7 +113,22 @@ fn usage() -> String {
 static STOP: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+fn restrict_dll_search() {
+    // LOAD_LIBRARY_SEARCH_SYSTEM32: never resolve DLLs from the current directory or PATH.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+    unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    restrict_dll_search();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let option = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));

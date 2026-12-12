@@ -15,6 +15,8 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// A file larger than this is not the service's own.
 const LARGEST: u64 = 64 << 20;
+/// Total bytes brought over from the user's folder in one migration.
+const MAX_TOTAL: u64 = 64 << 20;
 
 /// Settles the folder for the service that runs the config at `config`. Without a
 /// call, [`dir`] goes by the default config.
@@ -65,11 +67,91 @@ pub fn bring_history_over(config: &Path) {
     }
 }
 
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = i64::from((m + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_day_file(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".csv")?;
+    let mut parts = stem.split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return None;
+    }
+    let (y, m, d): (i64, u32, u32) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let max_d = match m {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    (1..=max_d).contains(&d).then(|| days_from_civil(y, m, d))
+}
+
+fn day_in_window(name: &str, today: i64) -> bool {
+    parse_day_file(name).is_some_and(|day| (today - history::KEEP_DAYS..=today).contains(&day))
+}
+
+fn open_plain_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 /// Only the service's own files, and of each only the lines that are its own. `from`
 /// is a folder of the user's, and this may run as administrator: a link there could
 /// name a file the user may not read, and a copy of it would land where they may.
 fn bring_over(from: &Path, to: &Path) {
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as i64);
+    bring_over_with_limit(from, to, today, MAX_TOTAL);
+}
+
+fn bring_over_with_limit(from: &Path, to: &Path, today: i64, max_total: u64) {
+    use std::io::Read;
     if to.exists() {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(parent) = from.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if std::fs::symlink_metadata(parent).is_ok_and(|m| is_reparse_or_symlink(&m)) {
+            return;
+        }
+    }
+    let Ok(from_meta) = std::fs::symlink_metadata(from) else { return };
+    if is_reparse_or_symlink(&from_meta) || !from_meta.file_type().is_dir() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(from) else { return };
@@ -81,20 +163,46 @@ fn bring_over(from: &Path, to: &Path) {
         eprintln!("history: {} not made, so the old history stays in {}: {e}", part.display(), from.display());
         return;
     }
+    let mut candidates: Vec<(String, PathBuf, fn(&str) -> String)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let clean: fn(&str) -> String = match name.as_str() {
+                games::FILE => games::clean,
+                _ if history::is_day_file(&name) && day_in_window(&name, today) => history::clean,
+                _ => return None,
+            };
+            Some((name, e.path(), clean))
+        })
+        .collect();
+    // Deterministic order: sessions and newest days first if the cap is reached.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
     let mut brought = 0;
-    for e in entries.flatten() {
-        let name = e.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let clean: fn(&str) -> String = match name {
-            games::FILE => games::clean,
-            _ if history::is_day_file(name) => history::clean,
-            _ => continue,
-        };
-        if !e.metadata().is_ok_and(|m| m.file_type().is_file() && m.len() <= LARGEST) {
+    let mut total: u64 = 0;
+    for (name, path, clean) in candidates {
+        let remaining = max_total.saturating_sub(total);
+        if remaining == 0 {
+            break;
+        }
+        let Ok(file) = open_plain_file(&path) else { continue };
+        let Ok(meta) = file.metadata() else { continue };
+        let cap = LARGEST.min(remaining);
+        if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() || meta.len() > cap {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-        if std::fs::write(part.join(name), clean(&text)).is_ok() {
+        let mut bytes = Vec::new();
+        if file.take(cap + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > cap {
+            continue;
+        }
+        let raw_len = bytes.len() as u64;
+        let Ok(text) = String::from_utf8(bytes) else { continue };
+        let cleaned = clean(&text);
+        if cleaned.len() as u64 > remaining {
+            continue;
+        }
+        if std::fs::write(part.join(&name), &cleaned).is_ok() {
+            total = total.saturating_add(raw_len.max(cleaned.len() as u64));
             brought += 1;
         }
     }
@@ -125,7 +233,8 @@ mod tests {
         std::fs::create_dir_all(&part).unwrap();
         std::fs::write(part.join("2026-10-19.csv"), "#t\n").unwrap();
 
-        bring_over(&from, &to);
+        let today = days_from_civil(2026, 10, 20);
+        bring_over_with_limit(&from, &to, today, MAX_TOTAL);
         assert!(!part.exists() && !to.join("2026-10-19.csv").exists());
         assert_eq!(std::fs::read_to_string(to.join("2026-10-20.csv")).unwrap(), "#t,cpu.temp\n1760918400,40,41.5\n1760918460,,\n1760918520,4\n");
         let sessions = std::fs::read_to_string(to.join(games::FILE)).unwrap();
@@ -135,8 +244,61 @@ mod tests {
         // The old files stay, and a second run leaves what the service has written since.
         assert!(from.join("2026-10-20.csv").exists());
         std::fs::write(to.join("2026-10-20.csv"), "#t\n").unwrap();
-        bring_over(&from, &to);
+        bring_over_with_limit(&from, &to, today, MAX_TOTAL);
         assert_eq!(std::fs::read_to_string(to.join("2026-10-20.csv")).unwrap(), "#t\n");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bring_over_enforces_day_window_total_cap_and_rejects_links() {
+        let root = std::env::temp_dir().join(format!("camless-state-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("old").join("history"), root.join("new").join("history"));
+        std::fs::create_dir_all(&from).unwrap();
+
+        let today = days_from_civil(2026, 10, 20);
+        // Inside 30-day window: today and today - 30.
+        std::fs::write(from.join("2026-10-20.csv"), "#t,cpu.temp\n1,40,40\n").unwrap();
+        std::fs::write(from.join("2026-09-20.csv"), "#t,cpu.temp\n1,41,41\n").unwrap();
+        // Outside window: too old, extreme years, and future.
+        std::fs::write(from.join("2026-09-19.csv"), "#t,cpu.temp\n1,42,42\n").unwrap();
+        std::fs::write(from.join("0000-01-01.csv"), "#t,cpu.temp\n1,43,43\n").unwrap();
+        std::fs::write(from.join("9999-12-31.csv"), "#t,cpu.temp\n1,44,44\n").unwrap();
+        std::fs::write(from.join("2026-10-21.csv"), "#t,cpu.temp\n1,45,45\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let secret = root.join("secret.csv");
+            std::fs::write(&secret, "#t,cpu.temp\n1,99,99\n").unwrap();
+            std::os::unix::fs::symlink(&secret, from.join("2026-10-19.csv")).unwrap();
+        }
+
+        bring_over_with_limit(&from, &to, today, MAX_TOTAL);
+        assert!(to.join("2026-10-20.csv").exists());
+        assert!(to.join("2026-09-20.csv").exists());
+        assert!(!to.join("2026-09-19.csv").exists());
+        assert!(!to.join("0000-01-01.csv").exists());
+        assert!(!to.join("9999-12-31.csv").exists());
+        assert!(!to.join("2026-10-21.csv").exists());
+        #[cfg(unix)]
+        assert!(!to.join("2026-10-19.csv").exists());
+
+        // Total byte cap stops bringing over additional files once exhausted.
+        let to_capped = root.join("capped").join("history");
+        bring_over_with_limit(&from, &to_capped, today, 25);
+        assert!(to_capped.join("2026-10-20.csv").exists());
+        assert!(!to_capped.join("2026-09-20.csv").exists());
+
+        // A symlinked source folder is ignored altogether.
+        #[cfg(unix)]
+        {
+            let link_from = root.join("link-history");
+            let to_link = root.join("from-link").join("history");
+            std::os::unix::fs::symlink(&from, &link_from).unwrap();
+            bring_over_with_limit(&link_from, &to_link, today, MAX_TOTAL);
+            assert!(!to_link.exists());
+        }
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 

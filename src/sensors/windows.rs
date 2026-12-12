@@ -7,7 +7,8 @@ use anyhow::{bail, Context, Result};
 use libloading::Library;
 use std::ffi::c_void;
 use camless_core::status::{PowerSource, PowerStats};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows_sys::Wdk::Graphics::Direct3D::{
     D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, D3DKMT_ADAPTERINFO,
@@ -16,10 +17,31 @@ use windows_sys::Wdk::Graphics::Direct3D::{
     D3DKMT_QUERYSTATISTICS_TYPE, D3DKMT_SEGMENTSIZEINFO, KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERREGISTRYINFO,
     KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_GETSEGMENTSIZE, KMTQUERYADAPTERINFOTYPE,
 };
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, LUID, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, LUID, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetSystemTimes, ReleaseMutex, WaitForSingleObject};
+
+/// Search flags for `LoadLibraryExW`, so dependent DLLs resolve only from System32
+/// or the DLL's own directory, never from the current working directory or PATH.
+const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+unsafe fn load_library(path: &Path, flags: u32) -> std::result::Result<Library, libloading::Error> {
+    libloading::os::windows::Library::load_with_flags(path, flags).map(Library::from)
+}
+
+/// Program Files from HKLM, never from `%ProgramFiles%` which user processes control.
+fn program_files_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        reg_string(r"SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    })
+    .clone()
+}
 
 /// The library NVIDIA's driver installs.
 pub const NVML: &str = "nvml.dll";
@@ -38,11 +60,13 @@ pub fn system_dir() -> Option<PathBuf> {
 /// camless and in every folder on the PATH, which the user's programs can write to,
 /// and the service would load that one as administrator on a PC without the driver.
 pub fn nvml() -> Result<Library> {
-    let system = system_dir().map(|d| d.join(NVML));
-    let nvsmi = reg_string(r"SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir")
-        .map(|p| PathBuf::from(p).join("NVIDIA Corporation").join("NVSMI").join(NVML));
-    for path in [system, nvsmi].into_iter().flatten().filter(|p| p.is_file()) {
-        if let Ok(lib) = unsafe { Library::new(&path) } {
+    let system = system_dir().map(|d| (d.join(NVML), LOAD_LIBRARY_SEARCH_SYSTEM32));
+    let nvsmi = Some((
+        program_files_dir().join("NVIDIA Corporation").join("NVSMI").join(NVML),
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+    ));
+    for (path, flags) in [system, nvsmi].into_iter().flatten().filter(|(p, _)| p.is_file()) {
+        if let Ok(lib) = unsafe { load_library(&path, flags) } {
             return Ok(lib);
         }
     }
@@ -61,7 +85,9 @@ pub fn cpu(pawnio_module: std::result::Result<Vec<u8>, String>) -> std::result::
 pub type Cpu = PawnCpu;
 
 /// Where PawnIO's setup puts the library camless loads it through.
-pub const PAWNIO_LIB: &str = r"C:\Program Files\PawnIO\PawnIOLib.dll";
+pub fn pawnio_lib_path() -> PathBuf {
+    program_files_dir().join("PawnIO").join("PawnIOLib.dll")
+}
 
 /// "Intel" or "AMD": the maker whose module [`pawnio_module_file`] names.
 pub fn cpu_maker() -> &'static str {
@@ -96,10 +122,11 @@ impl Maker {
 
 /// Any CPU but Intel's is taken for AMD's, which only `AMDFamily17.bin` reads.
 fn maker() -> Maker {
-    match reg_string(CPU_KEY, "VendorIdentifier").as_deref() {
+    static MAKER: OnceLock<Maker> = OnceLock::new();
+    *MAKER.get_or_init(|| match reg_string(CPU_KEY, "VendorIdentifier").as_deref() {
         Some("GenuineIntel") => Maker::Intel,
         _ => Maker::Amd,
-    }
+    })
 }
 
 /// Idle time and all time, in 100 ns, since the PC started.
@@ -122,7 +149,8 @@ pub fn memory() -> Option<(u64, u64, f32)> {
 }
 
 pub fn cpu_name() -> Option<String> {
-    reg_string(CPU_KEY, "ProcessorNameString")
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| reg_string(CPU_KEY, "ProcessorNameString")).clone()
 }
 
 /// A string value under HKEY_LOCAL_MACHINE.
@@ -182,17 +210,21 @@ struct Pawn {
     _lib: Library,
     handle: HANDLE,
     execute: PawnExecute,
+    close: unsafe extern "system" fn(HANDLE) -> i32,
 }
 
 impl Pawn {
     /// `file` only names the module in errors.
     fn load(module: &[u8], file: &str) -> Result<Pawn> {
         unsafe {
-            let lib = Library::new(PAWNIO_LIB).context("PawnIO is not installed")?;
+            let path = pawnio_lib_path();
+            let lib = load_library(&path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .context("PawnIO is not installed")?;
             let open: unsafe extern "system" fn(*mut HANDLE) -> i32 = *lib.get(b"pawnio_open\0")?;
             let load: unsafe extern "system" fn(HANDLE, *const u8, usize) -> i32 =
                 *lib.get(b"pawnio_load\0")?;
             let execute: PawnExecute = *lib.get(b"pawnio_execute\0")?;
+            let close: unsafe extern "system" fn(HANDLE) -> i32 = *lib.get(b"pawnio_close\0")?;
             let mut handle: HANDLE = std::ptr::null_mut();
             let hr = open(&mut handle);
             if hr < 0 {
@@ -200,9 +232,10 @@ impl Pawn {
             }
             let hr = load(handle, module.as_ptr(), module.len());
             if hr < 0 {
+                close(handle);
                 bail!("pawnio_load of {file} failed ({hr:#x})");
             }
-            Ok(Pawn { _lib: lib, handle, execute })
+            Ok(Pawn { _lib: lib, handle, execute, close })
         }
     }
 
@@ -220,6 +253,14 @@ impl Pawn {
     }
 }
 
+impl Drop for Pawn {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.close)(self.handle) };
+        }
+    }
+}
+
 /// How the CPU's temperature is read.
 enum Thermal {
     /// AMD Zen's Tctl, over SMN. The PCI index/data pair is shared with HWiNFO, LHM
@@ -228,6 +269,16 @@ enum Thermal {
     /// Intel's package sensor, which counts down from TjMax, as LibreHardwareMonitor
     /// and Linux's coretemp read it.
     Intel { tj_max: f32 },
+}
+
+impl Drop for Thermal {
+    fn drop(&mut self) {
+        if let Thermal::Amd { pci_mutex } = *self {
+            if !pci_mutex.is_null() {
+                unsafe { CloseHandle(pci_mutex) };
+            }
+        }
+    }
 }
 
 /// CPU temperature and package energy (RAPL MSRs) through PawnIO.
@@ -265,8 +316,14 @@ impl PawnCpu {
     pub fn temperature(&self) -> Result<f32> {
         match self.thermal {
             Thermal::Amd { pci_mutex } => {
-                let locked = !pci_mutex.is_null()
-                    && matches!(unsafe { WaitForSingleObject(pci_mutex, 20) }, WAIT_OBJECT_0 | WAIT_ABANDONED);
+                let locked = if pci_mutex.is_null() {
+                    false
+                } else {
+                    match unsafe { WaitForSingleObject(pci_mutex, 20) } {
+                        WAIT_OBJECT_0 | WAIT_ABANDONED => true,
+                        _ => bail!(r"Global\Access_PCI mutex timed out"),
+                    }
+                };
                 let raw = self.pawn.call("ioctl_read_smn", SMN_THM_TCON_CUR_TMP);
                 if locked {
                     unsafe { ReleaseMutex(pci_mutex) };
@@ -748,7 +805,7 @@ impl AdlPower {
         // A full path, so no atiadlxx.dll beside camless loads instead.
         let path = system_dir().map(|d| d.join("atiadlxx.dll")).filter(|p| p.is_file()).context("atiadlxx.dll not found: no AMD driver")?;
         unsafe {
-            let lib = Library::new(&path).context("atiadlxx.dll does not load")?;
+            let lib = load_library(&path, LOAD_LIBRARY_SEARCH_SYSTEM32).context("atiadlxx.dll does not load")?;
             let create: unsafe extern "C" fn(extern "C" fn(i32) -> *mut c_void, i32, *mut *mut c_void) -> i32 =
                 *lib.get(b"ADL2_Main_Control_Create\0")?;
             let destroy: unsafe extern "C" fn(*mut c_void) -> i32 = *lib.get(b"ADL2_Main_Control_Destroy\0")?;

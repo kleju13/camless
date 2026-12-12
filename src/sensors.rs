@@ -17,13 +17,28 @@ mod os;
 #[path = "sensors/windows.rs"]
 mod os;
 #[cfg(windows)]
-pub use os::{cpu_maker, nvml as nvml_library, pawnio_module_file, reg_dword, reg_string, PAWNIO_LIB};
+pub use os::{cpu_maker, nvml as nvml_library, pawnio_lib_path, pawnio_module_file, reg_dword, reg_string};
 pub use os::{cpu_name, NO_CPU_TEMP};
 
+/// Maximum size of a signed PawnIO module file (1 MiB).
+#[cfg(any(windows, test))]
+const MAX_PAWNIO_MODULE: u64 = 1 << 20;
+
+/// Whether `path` starts with a UNC or Win32 device prefix (`\\...`, `//...`, etc.).
+#[cfg(any(windows, test))]
+pub fn is_unc_or_device_path(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    let b = raw.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+}
+
 /// Where camless reads the signed PawnIO module from: the config's path, or the
-/// module for this CPU next to camless.exe.
+/// module for this CPU next to camless.exe. The installed service, running as
+/// administrator from Program Files, ignores `configured` and reads only next to
+/// `camless.exe`, where only administrators write.
 #[cfg(windows)]
 pub fn pawnio_module_path(configured: Option<&std::path::PathBuf>) -> std::path::PathBuf {
+    let configured = if crate::state::own().is_some() { None } else { configured };
     configured.cloned().unwrap_or_else(|| {
         let file = pawnio_module_file();
         std::env::current_exe()
@@ -33,11 +48,83 @@ pub fn pawnio_module_path(configured: Option<&std::path::PathBuf>) -> std::path:
     })
 }
 
+/// Whether a PawnIO module exists at `path` as a plain local file, without touching
+/// network/device paths or following reparse points.
+#[cfg(windows)]
+pub fn pawnio_module_present(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if is_unc_or_device_path(path) {
+        return false;
+    }
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && m.is_file())
+}
+
+/// Reads a signed PawnIO module safely: rejects UNC/device paths and symlinks/reparse
+/// points, and caps reads at [`MAX_PAWNIO_MODULE`].
+#[cfg(any(windows, test))]
+fn read_pawnio_module(path: &std::path::Path) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    if is_unc_or_device_path(path) {
+        return Err(format!("{}: network and device paths are not allowed", path.display()));
+    }
+    #[cfg(windows)]
+    let (file, len) = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+            return Err(format!("{}: must be a regular file, not a link", path.display()));
+        }
+        (file, meta.len())
+    };
+    #[cfg(unix)]
+    let (file, len) = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{}: must be a regular file", path.display()));
+        }
+        (file, meta.len())
+    };
+    #[cfg(not(any(windows, unix)))]
+    let (file, len) = {
+        let sym = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+            return Err(format!("{}: must be a regular file, not a link", path.display()));
+        }
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        (file, sym.len())
+    };
+    if len > MAX_PAWNIO_MODULE {
+        return Err(format!("{}: larger than {MAX_PAWNIO_MODULE} bytes", path.display()));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_PAWNIO_MODULE + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_PAWNIO_MODULE {
+        return Err(format!("{}: larger than {MAX_PAWNIO_MODULE} bytes", path.display()));
+    }
+    Ok(buf)
+}
+
 /// The signed PawnIO module's bytes, or why there are none.
 #[cfg(windows)]
 pub fn pawnio_module(configured: Option<&std::path::PathBuf>) -> std::result::Result<Vec<u8>, String> {
-    let path = pawnio_module_path(configured);
-    std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+    read_pawnio_module(&pawnio_module_path(configured))
 }
 
 /// PawnIO is Windows only; Linux reads CPU temperature from hwmon.
@@ -303,5 +390,52 @@ impl Nvml {
         let mut mw = 0;
         nvml_ok(unsafe { (self.get_power)(self.device, &mut mw) }, "power")?;
         Ok(mw as f32 / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn pawnio_module_rejects_unc_and_device_paths() {
+        for bad in [
+            r"\\attacker\share\IntelMSR.bin",
+            "//attacker/share/IntelMSR.bin",
+            r"\\?\C:\IntelMSR.bin",
+            r"\\.\pipe\camless",
+            r"\/attacker\share\IntelMSR.bin",
+        ] {
+            assert!(is_unc_or_device_path(Path::new(bad)), "{bad}");
+            let err = read_pawnio_module(Path::new(bad)).unwrap_err();
+            assert!(err.contains("network and device paths"), "{bad}: {err}");
+        }
+        assert!(!is_unc_or_device_path(Path::new(r"C:\Program Files\camless\IntelMSR.bin")));
+        assert!(!is_unc_or_device_path(Path::new("/tmp/IntelMSR.bin")));
+    }
+
+    #[test]
+    fn pawnio_module_caps_file_size_and_rejects_links() {
+        let dir = std::env::temp_dir().join(format!("camless-pawnio-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ok_file = dir.join("ok.bin");
+        std::fs::write(&ok_file, b"pawnio-bytes").unwrap();
+        assert_eq!(read_pawnio_module(&ok_file).unwrap(), b"pawnio-bytes");
+
+        let big_file = dir.join("big.bin");
+        std::fs::write(&big_file, vec![0u8; MAX_PAWNIO_MODULE as usize + 1]).unwrap();
+        assert!(read_pawnio_module(&big_file).unwrap_err().contains("larger than"));
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&ok_file, &link).unwrap();
+            assert!(read_pawnio_module(&link).is_err());
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

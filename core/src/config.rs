@@ -483,7 +483,89 @@ pub fn is_inside(path: &Path, dir: &Path) -> bool {
     let lower = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
     let (path, dir) = (lower(path), lower(dir));
     let dir = dir.trim_end_matches('\\');
-    !dir.is_empty() && path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('\\') && !rest.contains("\\..\\"))
+    !dir.is_empty()
+        && path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('\\') && !rest.contains("\\..\\") && !rest.ends_with("\\.."))
+}
+
+/// Maximum size of a config or profile file (1 MiB).
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+/// Formats a TOML parse error with its line number and message, without quoting
+/// raw lines from the file (the error is surfaced through `GET /v1/status`).
+fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    match e.span() {
+        Some(span) => {
+            let offset = span.start.min(text.len());
+            let line = text.as_bytes()[..offset].iter().filter(|&&b| b == b'\n').count() + 1;
+            format!("line {line}: {}", e.message())
+        }
+        None => e.message().to_string(),
+    }
+}
+
+#[cfg(windows)]
+fn reject_reparse_dir(dir: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if !dir.as_os_str().is_empty() {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                bail!("refusing to read through a link in {}", dir.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a config or profile file safely: rejects UNC/device paths and reparse
+/// points on Windows, refuses non-regular files, and caps reads at [`MAX_CONFIG_BYTES`].
+fn read_config_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    #[cfg(windows)]
+    let (file, known_len) = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let raw = path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+            bail!("network and device paths are not allowed");
+        }
+        if let Some(parent) = path.parent() {
+            reject_reparse_dir(parent)?;
+        }
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+            bail!("must be a regular file, not a link");
+        }
+        (file, meta.len())
+    };
+    #[cfg(not(windows))]
+    let (file, known_len) = {
+        let pre = std::fs::metadata(path)?;
+        if !pre.is_file() {
+            bail!("must be a regular file");
+        }
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            bail!("must be a regular file");
+        }
+        (file, meta.len())
+    };
+    if known_len > MAX_CONFIG_BYTES {
+        bail!("file is larger than {MAX_CONFIG_BYTES} bytes");
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_CONFIG_BYTES {
+        bail!("file is larger than {MAX_CONFIG_BYTES} bytes");
+    }
+    String::from_utf8(buf).context("file is not valid UTF-8")
 }
 
 fn split_channel(channel: &str) -> Option<(&str, &str)> {
@@ -493,7 +575,7 @@ fn split_channel(channel: &str) -> Option<(&str, &str)> {
 impl Config {
     /// Reads `path` and, if it names one, the profile it selects.
     pub fn load(path: &Path) -> Result<Config> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text = read_config_file(path).with_context(|| format!("reading {}", path.display()))?;
         let mut cfg = Config::parse_unchecked(&text).with_context(|| format!("in {}", path.display()))?;
         cfg.validate_service().with_context(|| format!("in {}", path.display()))?;
         match cfg.profile.clone() {
@@ -520,11 +602,12 @@ impl Config {
 
     fn parse_unchecked(text: &str) -> Result<Config> {
         toml::from_str(text).map_err(|e| {
+            let msg = toml_error(text, &e);
             let old = ["pump", "radiator", "hub_fan", "hub_led", "ring", "external"];
             if old.iter().any(|k| text.lines().any(|l| l.trim_start().trim_start_matches('[').starts_with(k))) {
-                anyhow::anyhow!("{e}\nThis is a camless 0.1 config; `camless import-cam` writes the new format.")
+                anyhow::anyhow!("{msg}\nThis is a camless 0.1 config; `camless import-cam` writes the new format.")
             } else {
-                anyhow::anyhow!("{e}")
+                anyhow::anyhow!("{msg}")
             }
         })
     }
@@ -577,6 +660,11 @@ impl Config {
         }
         if let Some(name) = &self.profile {
             check_profile_name(name)?;
+        }
+        let addr: std::net::SocketAddr =
+            self.api.listen.parse().with_context(|| format!("api listen {:?} is not ip:port", self.api.listen))?;
+        if !addr.ip().is_loopback() {
+            bail!("api listen must be a loopback address; {} would expose the devices to the network", self.api.listen);
         }
         if self.games.add.iter().chain(&self.games.skip).any(|e| e.trim().is_empty()) {
             bail!("an entry in [games] is empty");
@@ -652,7 +740,7 @@ fn validate_setup(curves: &[CurveSpec], fans: &[Fan], lights: &[Light], lcds: &[
 /// Replaces `path` through a temporary file. An unchanged file is left alone, so its
 /// modification time only moves when something did change.
 fn write_file(path: &Path, text: &str) -> Result<()> {
-    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
+    if read_config_file(path).is_ok_and(|old| old == text) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -727,8 +815,13 @@ pub fn list_profiles(config_path: &Path) -> Vec<String> {
 
 pub fn load_profile(config_path: &Path, name: &str) -> Result<Setup> {
     let p = profile_path(config_path, name)?;
-    let text = std::fs::read_to_string(&p).with_context(|| format!("reading profile {name:?} from {}", p.display()))?;
-    let setup: Setup = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{e}")).with_context(|| format!("in {}", p.display()))?;
+    #[cfg(windows)]
+    if let Some(parent) = config_path.parent() {
+        reject_reparse_dir(parent).with_context(|| format!("reading profile {name:?} from {}", p.display()))?;
+    }
+    let text = read_config_file(&p).with_context(|| format!("reading profile {name:?} from {}", p.display()))?;
+    let setup: Setup =
+        toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}", toml_error(&text, &e))).with_context(|| format!("in {}", p.display()))?;
     setup.validate().with_context(|| format!("in {}", p.display()))?;
     Ok(setup)
 }
@@ -871,6 +964,9 @@ mod tests {
         assert!(!is_inside(Path::new(r"C:\Users\A\AppData\Local\Programs\camless\camless-gui.exe"), pf));
         assert!(!is_inside(Path::new(r"C:\Program Files Evil\camless-gui.exe"), pf));
         assert!(!is_inside(Path::new(r"C:\Program Files\..\Users\A\camless-gui.exe"), pf));
+        assert!(!is_inside(Path::new(r"C:\Program Files\.."), pf));
+        assert!(!is_inside(Path::new(r"C:\Program Files\camless\.."), pf));
+        assert!(is_inside(Path::new(r"C:\Program Files\camless\a..b"), pf));
         assert!(!is_inside(Path::new(r"C:\Program Files"), pf));
         assert!(!is_inside(Path::new(r"C:\x.exe"), Path::new("")));
     }
@@ -1090,5 +1186,49 @@ url = "http://127.0.0.1:30640/lcd"
         assert!(Config::parse("profile = \"../camless\"\n").is_err());
         assert!(same_profile_name("Łagodny É", "łAGODNY é"));
         assert!(!same_profile_name("Łagodny", "Lagodny"));
+    }
+
+    #[test]
+    fn api_listen_must_be_loopback() {
+        assert!(Config::parse("[api]\nlisten = \"127.0.0.1:30641\"\n").is_ok());
+        assert!(Config::parse("[api]\nlisten = \"[::1]:30641\"\n").is_ok());
+        for bad in ["0.0.0.0:30641", "192.168.1.5:30641", "localhost:30641", "127.0.0.1:30641/v1", "not-an-addr"] {
+            let err = format!("{:#}", Config::parse(&format!("[api]\nlisten = \"{bad}\"\n")).unwrap_err());
+            assert!(err.contains("loopback") || err.contains("ip:port"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn toml_errors_do_not_quote_source_lines() {
+        let secret = "SUPER_SECRET_PASSWORD_LINE_98765";
+        let err = format!("{:#}", Config::parse(&format!("interval_ms = 1000\n{secret}\n")).unwrap_err());
+        assert!(err.contains("line 2:"), "{err}");
+        assert!(!err.contains(secret), "parse error leaked raw source line: {err}");
+
+        let path = temp_config("redact-profile");
+        let prof = profiles_dir(&path).join("Bad.toml");
+        std::fs::create_dir_all(prof.parent().unwrap()).unwrap();
+        std::fs::write(&prof, format!("\n\n{secret}\n")).unwrap();
+        let err = format!("{:#}", load_profile(&path, "Bad").unwrap_err());
+        assert!(err.contains("line 3:"), "{err}");
+        assert!(!err.contains(secret), "profile error leaked raw source line: {err}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn config_and_profile_reads_are_capped() {
+        let path = temp_config("cap");
+        let big = "#".repeat(MAX_CONFIG_BYTES as usize + 1);
+        std::fs::write(&path, &big).unwrap();
+        let err = format!("{:#}", Config::load(&path).unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+
+        std::fs::write(&path, "profile = \"Huge\"\n").unwrap();
+        let prof = profiles_dir(&path).join("Huge.toml");
+        std::fs::create_dir_all(prof.parent().unwrap()).unwrap();
+        std::fs::write(&prof, &big).unwrap();
+        let err = format!("{:#}", Config::load(&path).unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
