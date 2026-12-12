@@ -30,6 +30,9 @@ const WRITE_LEN: usize = 65;
 const STATUS_ID: u8 = 0x04;
 /// The Linux driver's `STATUS_VALIDITY`.
 const STALE: Duration = Duration::from_secs(3);
+/// Once at least one port has answered, wait at most this long for silent ports so an
+/// unplugged fan header does not stall the daemon loop for `REPLY_TIMEOUT`.
+const PARTIAL_WAIT: Duration = Duration::from_millis(400);
 /// The device takes 40 LEDs on its one channel: four HUE+ strips or five Aer RGB fans.
 const MAX_LEDS: u16 = 40;
 
@@ -212,13 +215,20 @@ impl SmartDevice {
             got |= parse_status(&msg).is_some();
             self.keep(&msg);
         }
-        let end = Instant::now() + hid::REPLY_TIMEOUT;
+        let mut end = Instant::now() + if got { PARTIAL_WAIT } else { hid::REPLY_TIMEOUT };
         while !self.fresh() {
             let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() && got {
+                break;
+            }
             match hid::read_prefix_within(&self.hid, &[STATUS_ID], left) {
                 Ok(msg) => {
+                    let was = got;
                     got |= parse_status(&msg).is_some();
                     self.keep(&msg);
+                    if !was && got {
+                        end = end.min(Instant::now() + PARTIAL_WAIT);
+                    }
                 }
                 Err(_) if got => break,
                 Err(e) => return Err(e),

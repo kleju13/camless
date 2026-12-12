@@ -306,6 +306,12 @@ fn settle() {
     std::thread::sleep(Duration::from_millis(1));
 }
 
+/// Whether a forward wall-clock jump between polls looks like waking from sleep.
+/// Backward NTP adjustments return false so they do not reset manual mode.
+fn woke_from_sleep(last: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(last).is_ok_and(|gap| gap > ASLEEP)
+}
+
 pub struct LianLi {
     model: &'static Model,
     profile: Profile,
@@ -435,7 +441,7 @@ impl Driver for LianLi {
 
     fn poll(&mut self) -> Result<Reading> {
         let now = SystemTime::now();
-        if now.duration_since(self.last_poll).map_or(true, |gap| gap > ASLEEP) {
+        if woke_from_sleep(self.last_poll, now) {
             self.manual = [false; PORTS];
         }
         self.last_poll = now;
@@ -590,5 +596,17 @@ mod tests {
         // `BuildEffectCommit` with the static effect, full and off.
         assert_eq!(commit(5, BRIGHTNESS_FULL), [0xe0, 0x15, 1, 0, 0, 0, 0]);
         assert_eq!(commit(0, BRIGHTNESS_OFF), [0xe0, 0x10, 1, 0, 0, 8, 0]);
+    }
+
+    #[test]
+    fn backward_clock_jump_does_not_trigger_wake_reset() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(!woke_from_sleep(base, base));
+        assert!(!woke_from_sleep(base, base + Duration::from_secs(10)));
+        assert!(!woke_from_sleep(base, base + ASLEEP));
+        assert!(woke_from_sleep(base, base + ASLEEP + Duration::from_secs(1)));
+        // Backward NTP adjustments must not reset manual mode.
+        assert!(!woke_from_sleep(base, base - Duration::from_secs(5)));
+        assert!(!woke_from_sleep(base, base - Duration::from_secs(3600)));
     }
 }

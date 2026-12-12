@@ -352,6 +352,24 @@ fn color_stream(devices: &[Linked], colors: &HashMap<u8, Rgb>, firmware_major: u
     out
 }
 
+/// Extracts a validated endpoint reply from `buf[..n]`, rejecting short reads
+/// and mismatched data types so stale trailing bytes are never parsed.
+fn endpoint_reply(buf: &[u8], n: usize, data_type: Option<[u8; 2]>) -> Option<Vec<u8>> {
+    let n = n.min(buf.len()).min(REPORT_LEN);
+    if n < 6 {
+        return None;
+    }
+    if data_type.is_some_and(|t| buf[4..6] != t) {
+        return None;
+    }
+    Some(buf[..n].to_vec())
+}
+
+/// Converts a signed speed slot reading to RPM, dropping negative sentinel values.
+fn rpm_value(raw: i16) -> Option<u16> {
+    u16::try_from(raw).ok()
+}
+
 pub struct Link {
     dev: HidDevice,
     reply: [u8; WRITE_LEN],
@@ -442,7 +460,8 @@ impl Link {
         w[HEADER + cmd.len()..HEADER + cmd.len() + payload.len()].copy_from_slice(payload);
         self.dev.write(&w).context("write to the hub failed")?;
         let n = self.dev.read_timeout(&mut self.reply, READ_TIMEOUT.as_millis() as i32)?;
-        if n > 0 {
+        self.reply[n..].fill(0);
+        if n > 2 {
             self.note_echo(cmd[0]);
         }
         Ok(n)
@@ -451,7 +470,8 @@ impl Link {
     /// A read without a command, for a reply that came late.
     fn read_again(&mut self) -> Result<usize> {
         let n = self.dev.read_timeout(&mut self.reply, RESYNC_TIMEOUT.as_millis() as i32)?;
-        if n > 0 {
+        self.reply[n..].fill(0);
+        if n > 2 {
             self.note_echo(0);
         }
         Ok(n)
@@ -475,7 +495,7 @@ impl Link {
     /// Reads until the reply has the data type, five times at most.
     fn resync(&mut self, mut n: usize, data_type: [u8; 2]) -> Result<usize> {
         for _ in 0..RESYNC_TRIES {
-            if n == 0 || self.reply[4..6] == data_type {
+            if n == 0 || (n >= 6 && self.reply[4..6] == data_type) {
                 break;
             }
             n = self.read_again()?;
@@ -491,8 +511,7 @@ impl Link {
         if let Some(t) = data_type {
             n = self.resync(n, t)?;
         }
-        let ok = n > 0 && data_type.is_none_or(|t| self.reply[4..6] == t);
-        let reply = ok.then(|| self.reply[..REPORT_LEN].to_vec());
+        let reply = endpoint_reply(&self.reply, n, data_type);
         self.transfer(CLOSE, &[endpoint])?;
         Ok(reply)
     }
@@ -634,13 +653,18 @@ impl Driver for Link {
     }
 
     fn poll(&mut self) -> Result<Reading> {
-        let chain = self.chain()?;
-        let same = |a: &Linked, b: &Linked| (a.channel, a.kind, a.model) == (b.channel, b.kind, b.model);
-        if chain.len() != self.devices.len() || !chain.iter().zip(&self.devices).all(|(a, b)| same(a, b)) {
+        let devices = self.read_endpoint(DEVICES, Some(DEVICES_DATA))?.context("the hub sent no device list")?;
+        let current = parse_devices(&devices);
+        let same = |&(ch, kind, model): &(u8, u8, u8), d: &Linked| (ch, kind, model) == (d.channel, d.kind, d.model);
+        if current.len() != self.devices.len() || !current.iter().zip(&self.devices).all(|(a, b)| same(a, b)) {
             bail!("the chain changed; camless opens the hub again");
         }
         let rpm = self.read_endpoint(SPEEDS, Some(SPEEDS_DATA))?.map(|r| parse_values(&r));
-        let temps = self.read_endpoint(TEMPERATURES, Some(TEMPERATURES_DATA))?.map(|r| parse_values(&r));
+        let temps = if self.devices.iter().any(|d| d.temperature) {
+            self.read_endpoint(TEMPERATURES, Some(TEMPERATURES_DATA))?.map(|r| parse_values(&r))
+        } else {
+            None
+        };
         // In software mode the hub holds the last duties; Nexus sends them every poll.
         self.send_duties()?;
         self.send_colors()?;
@@ -655,7 +679,7 @@ impl Driver for Link {
             }
             if d.speed {
                 let fan = FanReading {
-                    rpm: slot(&rpm, d.channel).map(|r| r as u16),
+                    rpm: slot(&rpm, d.channel).and_then(rpm_value),
                     duty: self.duties.get(&d.channel).copied(),
                     connected: None,
                 };
@@ -690,6 +714,14 @@ impl Driver for Link {
         self.duties.clear();
         self.colors.clear();
         self.hand_back()
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if self.software && !self.foreign {
+            let _ = self.hand_back();
+        }
     }
 }
 
@@ -806,5 +838,34 @@ mod tests {
         // Three 5000T cases: 480 LEDs.
         let devices: Vec<_> = (1..=3).map(|ch| Linked::new(ch, 5, 2, 0)).collect();
         assert_eq!(port_cap(&devices, 3), 0.10);
+    }
+
+    #[test]
+    fn negative_rpm_values_are_rejected() {
+        assert_eq!(rpm_value(-1), None);
+        assert_eq!(rpm_value(i16::MIN), None);
+        assert_eq!(rpm_value(0), Some(0));
+        assert_eq!(rpm_value(1200), Some(1200));
+        assert_eq!(rpm_value(i16::MAX), Some(i16::MAX as u16));
+    }
+
+    #[test]
+    fn short_reads_never_parse_stale_bytes() {
+        // Buffer contains a full previous valid speeds reply.
+        let stale = reply(SPEEDS_DATA, 2, &[0, 0, 0, 0, 0xb0, 0x04]);
+        // Short reads (< 6 bytes) are rejected even though stale[4..6] still matches SPEEDS_DATA.
+        for n in 0..6 {
+            assert_eq!(endpoint_reply(&stale, n, Some(SPEEDS_DATA)), None, "n={n}");
+            assert_eq!(endpoint_reply(&stale, n, None), None, "n={n}");
+        }
+        // A valid partial read returns only the n received bytes, never stale bytes past n.
+        let partial = endpoint_reply(&stale, 10, Some(SPEEDS_DATA)).unwrap();
+        assert_eq!(partial.len(), 10);
+        // Channel 0 (bytes 7..10) parses, while channel 1 (bytes 10..13) is not fabricated from stale bytes.
+        let vals = parse_values(&partial);
+        assert_eq!(vals[0], Some(0));
+        assert_eq!(vals[1], None);
+        // Mismatched data type is rejected.
+        assert_eq!(endpoint_reply(&stale, REPORT_LEN, Some(TEMPERATURES_DATA)), None);
     }
 }
