@@ -63,11 +63,13 @@ Linux only and experimental. Enabled with `[devices] motherboard = true` or *Set
 
 ## GPU fans
 
-Experimental and off by default (`[devices] gpu = true` or *Settings → Devices → GPU fans*).
+Experimental and off by default (`[devices] gpu = true` or *Settings → Devices → GPU fans*). Assign a curve based on GPU temperature, keep other fan control programs closed and check that the fans respond.
 
-- **Windows (NVIDIA).** Uses NVML (`nvml.dll`, loaded by full path from `System32` or `NVSMI` so unprivileged folders cannot hijack an elevated service). Requires administrator rights. Saves state to `taken-gpu-fans` for crash recovery. Cards returning `NVML_ERROR_NOT_SUPPORTED` are skipped until restart. Windows AMD cards (ADLX) are not supported yet.
+- **Windows feedback and retry.** *Cooling* shows the percentage reported by the driver alongside the percentage requested by the curve. Positive duties stay within the driver's limits; 0% returns the fan to automatic control (the card decides whether it stops). If the driver reports a stop, a return to automatic mode or a different target over at least three readings spanning two seconds, camless retries once. If that continues or recurs within 30 seconds, camless tries to return that channel to automatic control and shows a warning (with a separate warning if hand-back fails). Remove and reassign the curve to try again.
+- **Windows (NVIDIA).** Uses NVML (`nvml.dll`, loaded by full path from `System32` or `NVSMI` so unprivileged folders cannot hijack an elevated service). Requires administrator rights. Saves state to `taken-gpu-fans` for crash recovery. Cards returning `NVML_ERROR_NOT_SUPPORTED` are skipped until restart.
+- **Windows (AMD).** Supports cards with direct percentage control through ADL2 Overdrive5 (one shared fan channel, named `gpu-amd-<bus>-<device>-<function>/fan1`). Checks that the PCI address matches the card supplying `gpu.temp`, that percentage reads/writes and reset are supported, and leaves existing manual settings alone. Cards requiring Adrenalin tuning profile edits are unsupported. Saves the PCI address to `taken-amd-fan` for crash recovery.
 - **Linux (AMD).** Uses `amdgpu` hwmon (`pwm1_enable` and `pwm1`) via `72-camless-fans.rules` with the same crash recovery as motherboard fans. RX 7000+ cards using `gpu_od` fan curves are not supported yet. Linux NVML requires root and is not used.
-- **Hand-back and conflicts.** Cards are named `gpu`, `gpu#2`, etc. Fans return to the card's curve when unassigned, on stop, or when MSI Afterburner or any motherboard fan tool starts.
+- **Hand-back and conflicts.** Non-AMD-Windows cards are named `gpu`, `gpu#2`, etc. Fans return to the card's curve when unassigned, on stop, when the setting is turned off, or when MSI Afterburner or any motherboard fan tool starts.
 
 ## History
 
@@ -77,6 +79,15 @@ The service records every sensor plus fan speeds and duties:
 - **On disk:** per-minute average and maximum in daily UTC CSV files under `history/` (in [the service's data folder](#service-data-files)), retained for 30 days (~300 KB/day with a Kraken and Control Hub).
 
 *Monitoring → History* plots 10 minutes, 1 hour, 24 hours, 7 days or 30 days. Ranges of 24 hours and up draw the average line with a shaded band up to the peak. Drag horizontally to zoom time across all charts (loading finer data when available), vertically to zoom values on one chart, or double-click / click *Reset zoom* to reset. `camless run --demo` keeps simulated history in memory only.
+
+On *Monitoring*, open *Layout* to rearrange charts, set a base size (*Compact*, *Default* or *Large*) and turn chart borders on or off.
+
+- Drag the dots beside a title onto another chart to move it to that position, even in a different row.
+- Choose a size below any chart. *Auto* follows the base size. Drag the bottom handle to set the plot height by hand, from 100 to 600 pixels.
+- Drag the handle on the right to share space with the next chart in the row. The proportions adapt to the window width.
+- Use the arrow keys on a focused handle to move or resize. Press Escape to cancel a drag. Dragging inside the plot still zooms in.
+
+The app saves changes on this PC. Choose *Layout* again to hide the handles. *Reset layout* restores the original order, sizes and borders, including charts you enlarged. It keeps the time range and zoom.
 
 ## Games
 
@@ -185,10 +196,10 @@ Browser access from web pages is blocked: foreign `Host` headers receive `421` (
 
 ### Service data files
 
-The service writes three outputs: daily `history/` CSVs, `history/sessions.jsonl` and `taken-gpu-fans`.
+The service writes daily `history/` CSVs, `history/sessions.jsonl`, and GPU recovery files (`taken-gpu-fans`, `taken-amd-fan`).
 
-- **Default:** `history/` and `sessions.jsonl` live beside `camless.toml`; `taken-gpu-fans` lives in `%APPDATA%\camless`.
-- **Installed elevated Windows service:** keeps all three in `C:\Program Files\camless\data`. Writing directly into a user-writable folder while elevated would allow symlink redirection attacks. On first elevated run, the service safely imports existing daily CSVs and `sessions.jsonl` from beside `camless.toml`. Unprivileged runs continue writing beside `camless.toml`.
+- **Default:** `history/` and `sessions.jsonl` live beside `camless.toml`; `taken-gpu-fans` and `taken-amd-fan` live in `%APPDATA%\camless`.
+- **Installed elevated Windows service:** keeps all of them in `C:\Program Files\camless\data`. Writing directly into a user-writable folder while elevated would allow symlink redirection attacks. On first elevated run, the service safely imports existing daily CSVs and `sessions.jsonl` from beside `camless.toml`. Unprivileged runs continue writing beside `camless.toml`.
 
 ## Linux
 

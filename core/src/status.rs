@@ -186,6 +186,18 @@ pub struct FanChannel {
     pub connected: Option<bool>,
     pub rpm: Option<u16>,
     pub duty: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_control: Option<GpuControl>,
+}
+
+/// The card's feedback, separate from the curve's requested duty.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct GpuControl {
+    pub manual: Option<bool>,
+    pub target: Option<u8>,
+    pub retried: bool,
+    pub paused: bool,
+    pub reset_failed: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

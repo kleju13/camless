@@ -71,7 +71,7 @@ None of these hubs have been verified with camless on real hardware yet. Lightin
 Both are off by default and have not yet been verified on real hardware:
 
 - **Motherboard fans** (*Settings → Devices → Motherboard fans*, Linux only): drives Super I/O fan headers (`nct6775`, `it87`, `f71882fg`, `w83627ehf`) through hwmon. The BIOS keeps any unassigned header and regains control when camless stops. Windows Super I/O register access is not implemented yet.
-- **GPU fans** (*Settings → Devices → GPU fans*): controls NVIDIA card fans on Windows via NVML (requires administrator rights) and AMD card fans on Linux via `amdgpu` hwmon. Unassigned fans stay on the card's own curve.
+- **GPU fans** (*Settings → Devices → GPU fans*): controls NVIDIA card fans on Windows via NVML (requires administrator rights), AMD cards on Windows that offer direct percentage control via ADL2 Overdrive5, and AMD card fans on Linux via `amdgpu` hwmon. Unassigned fans stay on the card's own curve; on Windows, 0% returns control to the card, which decides whether the fans stop.
 
 See [Motherboard fans](how-it-works.md#motherboard-fans) and [GPU fans](how-it-works.md#gpu-fans) for hand-back and conflict details.
 

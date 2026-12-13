@@ -304,6 +304,15 @@ All three are CDC ACM USB serial (`115200 8N1`, DTR+RTS on, exclusive open) and 
 - **Speeds:** `FF DD 06` → `FF DD 06 01 _ <p1> 02 _ <p2>`, `rpm = 60000 / (period * 0.4)`. Valid only while LED frames stream; median-filtered (5 of last 20 readings in 200..4000 RPM within 2%).
 - **LEDs:** `FF EE 03 <port> 01 68 00` + GRB, padded to 50 LEDs (157 B) on ports 1..3 and 100 LEDs (307 B) on port 4. All 4 ports sent every poll when configured.
 
+## Graphics card fans on Windows
+
+Experimental (`[devices] gpu = true`):
+
+- **NVIDIA NVML** ([commands](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceCommands.html), [queries](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html)): `nvmlDeviceSetFanSpeed_v2` selects manual control for one channel; `nvmlDeviceSetDefaultFanSpeed_v2` releases it. Reported percentage is read separately from optional `nvmlDeviceGetTargetFanSpeed`, `nvmlDeviceGetFanControlPolicy_v2` and `nvmlDeviceGetFanSpeedRPM` (a missing reading is unknown).
+- **Lost-control detection (#111):** On an RTX 5070 Ti, fans started and stopped after a few seconds; in 0.6.1, losing a fixed setting left the service waiting for its 60 s refresh. camless compares the driver's target against the last clamped command (tolerance 2 percentage points, allowing normal ramps), treats a reported stop or return to auto as a mismatch, and retries only the affected channel.
+- **AMD ADL2 Overdrive5** ([ADL SDK](https://github.com/GPUOpen-LibrariesAndSDKs/display-library/tree/84c881cb2136f04287eb3af12de00a9e2867aa9e)): matches the WDDM card by PCI bus, device and function, and uses controller 0 (`ADL2_Overdrive5_FanSpeedInfo_Get`, `FanSpeed_Get`, `FanSpeed_Set`, `FanSpeedToDefault_Set`). Requires both percentage flags, reads RPM only when available, sets the user-defined flag on percentage writes, and skips invalid ranges or cards without direct control.
+- Both Windows paths were exercised with simulated driver libraries on Linux; no physical GPU was verified by those tests.
+
 ## What did not work
 
 Recorded from Kraken Elite V2 and Control Hub bring-up so future drivers do not repeat these dead ends:

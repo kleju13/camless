@@ -475,7 +475,8 @@ impl Daemon {
                 // Keep Bus::Usb discovery enabled (Asetek Kraken X31/X41/X61 is always
                 // eligible even without other_brands); healthy scans already back off to 30 s.
                 let (mut found, unsupported) = drivers::scan_with_usb(api, self.cfg.devices.other_brands, true);
-                found.extend(drivers::scan_host(&self.cfg.devices));
+                drivers::gpu::hand_back_abandoned();
+                found.extend(drivers::scan_host(&self.cfg.devices, &self.sensors));
                 (found, unsupported)
             }
         };
@@ -788,7 +789,7 @@ impl Daemon {
                     continue;
                 }
                 let fresh = s.sent.get(fan).is_some_and(|(sent, at)| *sent == d && at.elapsed() < RESEND_EVERY);
-                if force || !fresh {
+                if force || !fresh || dev.needs_duty(fan) {
                     batch.push((fan.to_string(), d));
                 }
             }
@@ -934,6 +935,9 @@ impl Daemon {
             .map(|s| {
                 let mut d = s.info.clone();
                 d.connected = s.dev.is_some();
+                if let Some(dev) = &s.dev {
+                    dev.update_status(&mut d);
+                }
                 d.error = if s.dev.is_some() { None } else { s.last_error.clone() };
                 d.web = self.pages.get(s.id()).map(|r| {
                     let state = r.renderer.state();
