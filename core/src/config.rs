@@ -505,47 +505,151 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
     }
 }
 
-#[cfg(windows)]
-fn reject_reparse_dir(dir: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    if !dir.as_os_str().is_empty() {
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                bail!("refusing to read through a link in {}", dir.display());
-            }
-        }
-    }
-    Ok(())
+/// Whether `path` starts with a UNC or Win32 device prefix (`\\...`, `//...`, etc.).
+pub fn is_unc_or_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let b = raw.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
 }
 
-/// Reads a config or profile file safely: rejects UNC/device paths and reparse
-/// points on Windows, refuses non-regular files, and caps reads at [`MAX_CONFIG_BYTES`].
-fn read_config_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    #[cfg(windows)]
-    let (file, known_len) = {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+mod win_path {
+    use anyhow::{bail, Result};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
 
-        let raw = path.to_string_lossy();
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const VOLUME_NAME_DOS: u32 = 0x0000_0000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFullPathNameW(name: *const u16, len: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32;
+        fn GetLongPathNameW(short: *const u16, long: *mut u16, len: u32) -> u32;
+        fn GetFinalPathNameByHandleW(file: *mut std::ffi::c_void, path: *mut u16, len: u32, flags: u32) -> u32;
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn full_path(path: &Path) -> Result<PathBuf> {
+        let w = wide(path);
+        let need = unsafe { GetFullPathNameW(w.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if need == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut buf = vec![0u16; need as usize];
+        let got = unsafe { GetFullPathNameW(w.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), std::ptr::null_mut()) };
+        if got == 0 || got as usize >= buf.len() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        buf.truncate(got as usize);
+        Ok(PathBuf::from(OsString::from_wide(&buf)))
+    }
+
+    fn long_path(path: &Path) -> Result<String> {
+        let w = wide(path);
+        let need = unsafe { GetLongPathNameW(w.as_ptr(), std::ptr::null_mut(), 0) };
+        if need == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut buf = vec![0u16; need as usize];
+        let got = unsafe { GetLongPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if got == 0 || got as usize >= buf.len() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        buf.truncate(got as usize);
+        Ok(OsString::from_wide(&buf).to_string_lossy().into_owned())
+    }
+
+    fn final_path_by_handle(file: &std::fs::File) -> Result<String> {
+        let h = file.as_raw_handle();
+        let need = unsafe { GetFinalPathNameByHandleW(h, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+        if need == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut buf = vec![0u16; need as usize];
+        let got = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS) };
+        if got == 0 || got as usize >= buf.len() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        buf.truncate(got as usize);
+        Ok(OsString::from_wide(&buf).to_string_lossy().into_owned())
+    }
+
+    pub(super) fn check_no_link_ancestors(path: &Path) -> Result<PathBuf> {
+        if super::is_unc_or_device_path(path) {
             bail!("network and device paths are not allowed");
         }
-        if let Some(parent) = path.parent() {
-            reject_reparse_dir(parent)?;
+        let full = full_path(path)?;
+        if super::is_unc_or_device_path(&full) {
+            bail!("network and device paths are not allowed");
         }
-        let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        for ancestor in full.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(ancestor)?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                bail!("refusing to read through a link in {}", ancestor.display());
+            }
+        }
+        Ok(full)
+    }
+
+    pub(super) fn open_plain_local_file(path: &Path) -> Result<std::fs::File> {
+        let full = check_no_link_ancestors(path)?;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&full)?;
         let meta = file.metadata()?;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
             bail!("must be a regular file, not a link");
         }
-        (file, meta.len())
-    };
+        let final_raw = final_path_by_handle(&file)?;
+        let Some(actual) = final_raw.strip_prefix(r"\\?\") else {
+            bail!("refusing to read a non-local path");
+        };
+        if actual.len() >= 4 && actual[..4].eq_ignore_ascii_case(r"UNC\") {
+            bail!("network and device paths are not allowed");
+        }
+        let expected = long_path(&full)?;
+        if actual.to_lowercase() != expected.to_lowercase() {
+            bail!("refusing to read through a redirected path");
+        }
+        Ok(file)
+    }
+}
+
+/// Rejects UNC/device paths and, on Windows, verifies that no ancestor directory of
+/// `path` is a reparse point (junction or symbolic link).
+pub fn check_no_link_ancestors(path: &Path) -> Result<()> {
+    if is_unc_or_device_path(path) {
+        bail!("network and device paths are not allowed");
+    }
+    #[cfg(windows)]
+    {
+        win_path::check_no_link_ancestors(path)?;
+    }
+    Ok(())
+}
+
+/// Opens a regular local file without following links or reparse points on Windows.
+/// Binds the opened handle back to the verified path via `GetFinalPathNameByHandleW`
+/// so replacing an ancestor directory with a junction between the check and the open
+/// cannot redirect the read.
+pub fn open_plain_local_file(path: &Path) -> Result<std::fs::File> {
+    if is_unc_or_device_path(path) {
+        bail!("network and device paths are not allowed");
+    }
+    #[cfg(windows)]
+    {
+        win_path::open_plain_local_file(path)
+    }
     #[cfg(not(windows))]
-    let (file, known_len) = {
+    {
         let pre = std::fs::metadata(path)?;
         if !pre.is_file() {
             bail!("must be a regular file");
@@ -555,8 +659,17 @@ fn read_config_file(path: &Path) -> Result<String> {
         if !meta.is_file() {
             bail!("must be a regular file");
         }
-        (file, meta.len())
-    };
+        Ok(file)
+    }
+}
+
+/// Reads a config or profile file safely: rejects UNC/device paths and reparse
+/// points (including ancestors and races) on Windows, refuses non-regular files,
+/// and caps reads at [`MAX_CONFIG_BYTES`].
+fn read_config_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let file = open_plain_local_file(path)?;
+    let known_len = file.metadata()?.len();
     if known_len > MAX_CONFIG_BYTES {
         bail!("file is larger than {MAX_CONFIG_BYTES} bytes");
     }
@@ -618,12 +731,21 @@ impl Config {
         self.validate()?;
         match &self.profile {
             Some(name) => {
-                save_profile(path, name, &self.setup())?;
+                let prof_path = profile_path(path, name)?;
+                let prof_toml = self.setup().to_toml()?;
+                check_config_size(&prof_toml)?;
                 let mut service = self.clone();
                 service.set_setup(Setup::default());
-                write_file(path, &service.to_toml()?)
+                let service_toml = service.to_toml()?;
+                check_config_size(&service_toml)?;
+                write_file(&prof_path, &prof_toml)?;
+                write_file(path, &service_toml)
             }
-            None => write_file(path, &self.to_toml()?),
+            None => {
+                let text = self.to_toml()?;
+                check_config_size(&text)?;
+                write_file(path, &text)
+            }
         }
     }
 
@@ -737,9 +859,17 @@ fn validate_setup(curves: &[CurveSpec], fans: &[Fan], lights: &[Light], lcds: &[
     Ok(())
 }
 
+fn check_config_size(text: &str) -> Result<()> {
+    if text.len() as u64 > MAX_CONFIG_BYTES {
+        bail!("config is larger than {MAX_CONFIG_BYTES} bytes");
+    }
+    Ok(())
+}
+
 /// Replaces `path` through a temporary file. An unchanged file is left alone, so its
 /// modification time only moves when something did change.
 fn write_file(path: &Path, text: &str) -> Result<()> {
+    check_config_size(text)?;
     if read_config_file(path).is_ok_and(|old| old == text) {
         return Ok(());
     }
@@ -815,10 +945,6 @@ pub fn list_profiles(config_path: &Path) -> Vec<String> {
 
 pub fn load_profile(config_path: &Path, name: &str) -> Result<Setup> {
     let p = profile_path(config_path, name)?;
-    #[cfg(windows)]
-    if let Some(parent) = config_path.parent() {
-        reject_reparse_dir(parent).with_context(|| format!("reading profile {name:?} from {}", p.display()))?;
-    }
     let text = read_config_file(&p).with_context(|| format!("reading profile {name:?} from {}", p.display()))?;
     let setup: Setup =
         toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}", toml_error(&text, &e))).with_context(|| format!("in {}", p.display()))?;
@@ -1230,5 +1356,61 @@ url = "http://127.0.0.1:30640/lcd"
         let err = format!("{:#}", Config::load(&path).unwrap_err());
         assert!(err.contains("larger than"), "{err}");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn config_and_profile_saves_enforce_size_limit_before_replacing() {
+        let path = temp_config("save-cap");
+        let mut base = Config::parse(SAMPLE).unwrap();
+        base.profile = Some("Daily".into());
+        base.save(&path).unwrap();
+        let orig_cfg = std::fs::read_to_string(&path).unwrap();
+        let prof_path = profiles_dir(&path).join("Daily.toml");
+        let orig_prof = std::fs::read_to_string(&prof_path).unwrap();
+
+        // A valid fixed curve with a 1 MiB+ name serializes past MAX_CONFIG_BYTES.
+        // Config::save must reject it before overwriting either file.
+        let mut huge = base.clone();
+        huge.curves.push(CurveSpec::Fixed(Fixed { name: "x".repeat(MAX_CONFIG_BYTES as usize), duty: 50 }));
+        let err = format!("{:#}", huge.save(&path).unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), orig_cfg);
+        assert_eq!(std::fs::read_to_string(&prof_path).unwrap(), orig_prof);
+
+        // Same when saving a single-file config with no profile.
+        let mut huge_single = Config::parse(SAMPLE).unwrap();
+        huge_single.curves.push(CurveSpec::Fixed(Fixed { name: "y".repeat(MAX_CONFIG_BYTES as usize), duty: 50 }));
+        let err = format!("{:#}", huge_single.save(&path).unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), orig_cfg);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn config_and_profile_reject_junction_ancestors() {
+        let root = std::env::temp_dir().join(format!("camless-junction-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_dir = root.join("real");
+        let link_dir = root.join("link");
+        std::fs::create_dir_all(real_dir.join("profiles")).unwrap();
+        std::fs::write(real_dir.join("camless.toml"), "interval_ms = 1000\n").unwrap();
+        std::fs::write(real_dir.join("profiles").join("Work.toml"), "").unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&real_dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(Config::load(&link_dir.join("camless.toml")).is_err());
+        assert!(load_profile(&link_dir.join("camless.toml"), "Work").is_err());
+        assert!(Config::load(&real_dir.join("camless.toml")).is_ok());
+
+        let _ = std::fs::remove_dir(&link_dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

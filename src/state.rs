@@ -111,21 +111,19 @@ fn day_in_window(name: &str, today: i64) -> bool {
     parse_day_file(name).is_some_and(|day| (today - history::KEEP_DAYS..=today).contains(&day))
 }
 
-fn open_plain_file(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_plain_file(path: &Path) -> anyhow::Result<std::fs::File> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+        camless_core::config::open_plain_local_file(path)
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+        Ok(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?)
     }
     #[cfg(not(any(windows, unix)))]
     {
-        std::fs::File::open(path)
+        Ok(std::fs::File::open(path)?)
     }
 }
 
@@ -144,11 +142,8 @@ fn bring_over_with_limit(from: &Path, to: &Path, today: i64, max_total: u64) {
     if to.exists() {
         return;
     }
-    #[cfg(windows)]
-    if let Some(parent) = from.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if std::fs::symlink_metadata(parent).is_ok_and(|m| is_reparse_or_symlink(&m)) {
-            return;
-        }
+    if camless_core::config::check_no_link_ancestors(from).is_err() {
+        return;
     }
     let Ok(from_meta) = std::fs::symlink_metadata(from) else { return };
     if is_reparse_or_symlink(&from_meta) || !from_meta.file_type().is_dir() {
@@ -297,6 +292,27 @@ mod tests {
             std::os::unix::fs::symlink(&from, &link_from).unwrap();
             bring_over_with_limit(&link_from, &to_link, today, MAX_TOTAL);
             assert!(!to_link.exists());
+        }
+
+        // A junction in an ancestor above the immediate parent is also rejected on Windows.
+        #[cfg(windows)]
+        {
+            let real_grandparent = root.join("real_gp");
+            let nested_from = real_grandparent.join("camless").join("history");
+            std::fs::create_dir_all(&nested_from).unwrap();
+            std::fs::write(nested_from.join("2026-10-20.csv"), "#t,cpu.temp\n1,40,40\n").unwrap();
+            let junc = root.join("redirect");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&real_grandparent)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+            let to_junc = root.join("from-junc").join("history");
+            bring_over_with_limit(&junc.join("camless").join("history"), &to_junc, today, MAX_TOTAL);
+            assert!(!to_junc.exists());
+            let _ = std::fs::remove_dir(&junc);
         }
 
         std::fs::remove_dir_all(&root).unwrap();

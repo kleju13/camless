@@ -217,28 +217,32 @@ mod nvidia {
         if let Some(cached) = PROBED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return cached.iter().map(|(id, path)| Found { model: &MODEL, id: id.clone(), path: path.clone() }).collect();
         }
-        let probed = probe();
+        // Only cache a complete, successful probe so a transient NVML startup
+        // failure is retried on the next scan instead of sticking until restart.
+        let Some(probed) = probe() else {
+            return Vec::new();
+        };
         let out = probed.iter().map(|(id, path)| Found { model: &MODEL, id: id.clone(), path: path.clone() }).collect();
         *PROBED.lock().unwrap_or_else(|e| e.into_inner()) = Some(probed);
         out
     }
 
-    fn probe() -> Vec<(String, CString)> {
-        let Ok(api) = Api::open() else { return Vec::new() };
+    fn probe() -> Option<Vec<(String, CString)>> {
+        let api = Api::open().ok()?;
         let mut count = 0;
         if unsafe { (api.count)(&mut count) } != 0 {
-            return Vec::new();
+            return None;
         }
         let mut out = Vec::new();
         for i in 0..count {
-            let Ok(dev) = api.device(i) else { continue };
+            let dev = api.device(i).ok()?;
             if api.fans(dev) == 0 {
                 continue;
             }
             let id = if out.is_empty() { MODEL.slug.to_string() } else { format!("{}#{}", MODEL.slug, out.len() + 1) };
             out.push((id, CString::new(i.to_string()).unwrap_or_default()));
         }
-        out
+        Some(out)
     }
 
     /// Fans NVML would not let camless set, by card and fan, with why: left out when

@@ -27,9 +27,7 @@ const MAX_PAWNIO_MODULE: u64 = 1 << 20;
 /// Whether `path` starts with a UNC or Win32 device prefix (`\\...`, `//...`, etc.).
 #[cfg(any(windows, test))]
 pub fn is_unc_or_device_path(path: &std::path::Path) -> bool {
-    let raw = path.to_string_lossy();
-    let b = raw.as_bytes();
-    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
+    camless_core::config::is_unc_or_device_path(path)
 }
 
 /// Where camless reads the signed PawnIO module from: the config's path, or the
@@ -48,21 +46,22 @@ pub fn pawnio_module_path(configured: Option<&std::path::PathBuf>) -> std::path:
     })
 }
 
-/// Whether a PawnIO module exists at `path` as a plain local file, without touching
-/// network/device paths or following reparse points.
+/// Whether a PawnIO module exists at `path` as a plain local file within
+/// [`MAX_PAWNIO_MODULE`], without touching network/device paths or following links.
 #[cfg(windows)]
 pub fn pawnio_module_present(path: &std::path::Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    if is_unc_or_device_path(path) {
+    if camless_core::config::check_no_link_ancestors(path).is_err() {
         return false;
     }
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && m.is_file())
+    std::fs::symlink_metadata(path).is_ok_and(|m| {
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && m.is_file() && m.len() <= MAX_PAWNIO_MODULE
+    })
 }
 
 /// Reads a signed PawnIO module safely: rejects UNC/device paths and symlinks/reparse
-/// points, and caps reads at [`MAX_PAWNIO_MODULE`].
+/// points (including ancestors and races on Windows), and caps reads at [`MAX_PAWNIO_MODULE`].
 #[cfg(any(windows, test))]
 fn read_pawnio_module(path: &std::path::Path) -> std::result::Result<Vec<u8>, String> {
     use std::io::Read;
@@ -71,18 +70,9 @@ fn read_pawnio_module(path: &std::path::Path) -> std::result::Result<Vec<u8>, St
     }
     #[cfg(windows)]
     let (file, len) = {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = camless_core::config::open_plain_local_file(path)
+            .map_err(|e| format!("{}: {e:#}", path.display()))?;
         let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
-            return Err(format!("{}: must be a regular file, not a link", path.display()));
-        }
         (file, meta.len())
     };
     #[cfg(unix)]
@@ -428,6 +418,25 @@ mod tests {
         let big_file = dir.join("big.bin");
         std::fs::write(&big_file, vec![0u8; MAX_PAWNIO_MODULE as usize + 1]).unwrap();
         assert!(read_pawnio_module(&big_file).unwrap_err().contains("larger than"));
+        #[cfg(windows)]
+        {
+            assert!(pawnio_module_present(&ok_file));
+            assert!(!pawnio_module_present(&big_file));
+            let link_dir = dir.join("junc");
+            let target_dir = dir.join("real");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::fs::write(target_dir.join("IntelMSR.bin"), b"pawnio-bytes").unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&target_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+            assert!(!pawnio_module_present(&link_dir.join("IntelMSR.bin")));
+            assert!(read_pawnio_module(&link_dir.join("IntelMSR.bin")).is_err());
+            let _ = std::fs::remove_dir(&link_dir);
+        }
 
         #[cfg(unix)]
         {

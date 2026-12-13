@@ -292,6 +292,11 @@ pub struct PawnCpu {
 
 unsafe impl Send for PawnCpu {}
 
+enum TempError {
+    MutexTimeout,
+    Other(anyhow::Error),
+}
+
 impl PawnCpu {
     fn open(module: &[u8], maker: Maker) -> Result<PawnCpu> {
         let pawn = Pawn::load(module, maker.module_file())?;
@@ -309,30 +314,45 @@ impl PawnCpu {
         };
         let energy_unit_j = pawn.call("ioctl_read_msr", unit_msr).ok().map(energy_unit_j);
         let cpu = PawnCpu { pawn, thermal, energy_msr, energy_unit_j, last_energy: None };
-        cpu.temperature()?;
-        Ok(cpu)
+        // Probe once with a longer mutex wait at startup. If Global\Access_PCI is still
+        // contended by HWiNFO/LHM, keep the initialized sensor rather than discarding CPU
+        // sensing until restart; subsequent ticks still fail closed on timeout.
+        match cpu.temperature_with_timeout(200) {
+            Ok(_) | Err(TempError::MutexTimeout) => Ok(cpu),
+            Err(TempError::Other(e)) => Err(e),
+        }
     }
 
     pub fn temperature(&self) -> Result<f32> {
+        match self.temperature_with_timeout(20) {
+            Ok(t) => Ok(t),
+            Err(TempError::MutexTimeout) => bail!(r"Global\Access_PCI mutex timed out"),
+            Err(TempError::Other(e)) => Err(e),
+        }
+    }
+
+    fn temperature_with_timeout(&self, pci_wait_ms: u32) -> std::result::Result<f32, TempError> {
         match self.thermal {
             Thermal::Amd { pci_mutex } => {
                 let locked = if pci_mutex.is_null() {
                     false
                 } else {
-                    match unsafe { WaitForSingleObject(pci_mutex, 20) } {
+                    match unsafe { WaitForSingleObject(pci_mutex, pci_wait_ms) } {
                         WAIT_OBJECT_0 | WAIT_ABANDONED => true,
-                        _ => bail!(r"Global\Access_PCI mutex timed out"),
+                        _ => return Err(TempError::MutexTimeout),
                     }
                 };
                 let raw = self.pawn.call("ioctl_read_smn", SMN_THM_TCON_CUR_TMP);
                 if locked {
                     unsafe { ReleaseMutex(pci_mutex) };
                 }
-                Ok(amd_tctl(raw? as u32))
+                Ok(amd_tctl(raw.map_err(TempError::Other)? as u32))
             }
             Thermal::Intel { tj_max } => {
-                let status = self.pawn.call("ioctl_read_msr", IA32_PACKAGE_THERM_STATUS)?;
-                intel_package(status, tj_max).context("the CPU package's temperature reading is not valid")
+                let status = self.pawn.call("ioctl_read_msr", IA32_PACKAGE_THERM_STATUS).map_err(TempError::Other)?;
+                intel_package(status, tj_max)
+                    .context("the CPU package's temperature reading is not valid")
+                    .map_err(TempError::Other)
             }
         }
     }
