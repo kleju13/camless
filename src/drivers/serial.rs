@@ -113,6 +113,7 @@ mod windows {
 
     pub struct Serial {
         handle: HANDLE,
+        read_timeout_ms: u32,
     }
 
     impl Serial {
@@ -129,7 +130,7 @@ mod windows {
                 }
                 bail!("cannot open the port (Windows error {e})");
             }
-            let port = Serial { handle };
+            let mut port = Serial { handle, read_timeout_ms: 0 };
             let mut dcb: DCB = unsafe { std::mem::zeroed() };
             dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
             if unsafe { GetCommState(handle, &mut dcb) } == 0 {
@@ -145,28 +146,33 @@ mod windows {
             if unsafe { SetCommState(handle, &dcb) } == 0 {
                 bail!("cannot set the port to 115200 baud (Windows error {})", unsafe { GetLastError() });
             }
+            port.timeouts(Duration::from_millis(1))?;
             unsafe { PurgeComm(handle, PURGE_RXCLEAR | PURGE_TXCLEAR) };
             Ok(port)
         }
 
-        fn timeouts(&self, read: Duration) -> Result<()> {
+        fn timeouts(&mut self, read: Duration) -> Result<()> {
+            let ms = read.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+            if self.read_timeout_ms == ms {
+                return Ok(());
+            }
             // A read returns at once with what has arrived, or waits up to `read`
             // for the first byte.
             let t = COMMTIMEOUTS {
                 ReadIntervalTimeout: u32::MAX,
                 ReadTotalTimeoutMultiplier: u32::MAX,
-                ReadTotalTimeoutConstant: read.as_millis().clamp(1, u32::MAX as u128 - 1) as u32,
+                ReadTotalTimeoutConstant: ms,
                 WriteTotalTimeoutMultiplier: 0,
                 WriteTotalTimeoutConstant: WRITE_TIMEOUT.as_millis() as u32,
             };
             if unsafe { SetCommTimeouts(self.handle, &t) } == 0 {
                 bail!("cannot set the port's timeouts (Windows error {})", unsafe { GetLastError() });
             }
+            self.read_timeout_ms = ms;
             Ok(())
         }
 
         pub fn write(&mut self, data: &[u8]) -> Result<()> {
-            self.timeouts(Duration::from_millis(1))?;
             let mut written = 0;
             let ok = unsafe { WriteFile(self.handle, data.as_ptr(), data.len() as u32, &mut written, std::ptr::null_mut()) };
             if ok == 0 || written as usize != data.len() {

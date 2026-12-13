@@ -68,10 +68,19 @@ lto = true
 codegen-units = 1
 strip = true
 
-# Decoding a browser's frames for an LCD is most of what the service does while it
+# Decoding and inflating frames for an LCD is most of what the service does while it
 # streams. The rest of the program stays small.
 [profile.release.package.png]
 opt-level = 3
 
 [profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
 opt-level = 3

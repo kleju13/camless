@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RESCAN_EVERY: Duration = Duration::from_secs(5);
+/// When every discovered device is open, bus rescans back off to this interval so
+/// idle ticks skip full HID/USB enumeration; vendor app checks still run every 5 s.
+const HEALTHY_RESCAN_EVERY: Duration = Duration::from_secs(30);
 /// How often the service looks for software from elsewhere it needs: a few file
 /// checks.
 const REQUIREMENTS_EVERY: Duration = Duration::from_secs(5);
@@ -47,6 +50,17 @@ pub enum Event {
     /// One Q565-encoded frame for the LCD of `device`, which must be in frames or web
     /// mode.
     Frame { device: String, q565: Vec<u8> },
+    /// One Q565-encoded frame shared with its producer, optionally pre-rotated for
+    /// the LCD's orientation.
+    ReadyFrame { device: String, q565: Arc<[u8]>, rotated: bool },
+}
+
+impl Event {
+    fn device(&self) -> &str {
+        match self {
+            Event::Frame { device, .. } | Event::ReadyFrame { device, .. } => device,
+        }
+    }
 }
 
 /// What the API serves.
@@ -71,6 +85,7 @@ struct Slot {
     last_error: Option<String>,
     failures: u32,
     applied: bool,
+    lights_applied: bool,
     /// Fans running a curve stored on the device.
     on_device: HashSet<String>,
     /// What the device was last given, so a config change only resends what it
@@ -98,6 +113,7 @@ impl Slot {
             last_error: None,
             failures: 0,
             applied: false,
+            lights_applied: false,
             on_device: HashSet::new(),
             lights_sent: HashMap::new(),
             lcd_sent: None,
@@ -142,7 +158,9 @@ pub struct Daemon {
     elevated: bool,
     slots: Vec<Slot>,
     unsupported: Vec<Unsupported>,
+    first_scan: bool,
     next_scan: Instant,
+    next_yield: Instant,
     /// The failsafe duties of the config before the one that turned other brands off,
     /// for the hubs camless lets go of then: the new engine has none yet.
     yield_duties: Option<Vec<(String, Duty)>>,
@@ -198,7 +216,9 @@ impl Daemon {
             elevated: web::is_elevated(),
             slots: Vec::new(),
             unsupported: Vec::new(),
+            first_scan: true,
             next_scan: Instant::now(),
+            next_yield: Instant::now(),
             yield_duties: None,
             last_tick: None,
             shared,
@@ -250,16 +270,17 @@ impl Daemon {
             let now = Instant::now();
             if now >= next {
                 self.tick();
-                next = now + Duration::from_millis(self.cfg.interval_ms.max(250));
+                next = Instant::now() + Duration::from_millis(self.cfg.interval_ms.max(250));
                 continue;
             }
             match events.recv_timeout((next - now).min(Duration::from_millis(250))) {
-                Ok(Event::Frame { mut device, mut q565 }) => {
-                    // Only the newest frame matters.
-                    while let Ok(Event::Frame { device: d, q565: q }) = events.try_recv() {
-                        (device, q565) = (d, q);
+                Ok(first) => {
+                    for ev in drain_latest_frames(first, events) {
+                        match ev {
+                            Event::Frame { device, q565 } => self.frame(&device, &q565, false),
+                            Event::ReadyFrame { device, q565, rotated } => self.frame(&device, &q565, rotated),
+                        }
                     }
-                    self.frame(&device, &q565);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(250)),
@@ -275,20 +296,24 @@ impl Daemon {
         self.last_tick = Some(now);
         self.reload();
         self.check_requirements();
-        self.scan();
-        self.open_devices();
+        let mut running = None;
+        let scanned = self.scan();
+        self.yield_other_brands(&mut running);
+        self.open_devices(&mut running);
+        if scanned {
+            let healthy = !self.slots.is_empty() && self.slots.iter().all(|s| s.dev.is_some());
+            self.next_scan = Instant::now() + if healthy { HEALTHY_RESCAN_EVERY } else { RESCAN_EVERY };
+        }
         for i in 0..self.slots.len() {
             self.poll(i);
             if self.slots[i].dev.is_some() && !self.slots[i].applied {
-                self.apply(i);
+                self.apply_cooling_and_lcd(i);
             }
         }
         let readings = self.sensors.read();
         let sensors = self.sensors_now(&readings);
         let values: HashMap<&str, f32> = sensors.iter().filter_map(|s| Some((s.id.as_str(), s.value?))).collect();
-        let critical = self.slots.iter().any(|s| {
-            s.reading.as_ref().is_some_and(|r| r.sensors.iter().any(|&(id, v)| id == "liquid" && v >= LIQUID_CRITICAL_C))
-        });
+        let critical = self.has_critical_liquid();
         self.engine.step(&|id| values.get(id).copied(), dt, critical);
         self.drive(false);
         self.render_pages();
@@ -311,6 +336,13 @@ impl Daemon {
         }
         self.record(&sensors, fps);
         self.publish(readings, sensors);
+        // Slow Hue 2 lighting writes run after fans are driven and status is published,
+        // so startup cooling and `/v1/status` are live without waiting on lighting sleeps.
+        for i in 0..self.slots.len() {
+            if self.slots[i].dev.is_some() && !self.slots[i].lights_applied {
+                self.apply_lighting(i);
+            }
+        }
     }
 
     /// Looks again for what camless needs from elsewhere. When something changed and
@@ -368,6 +400,36 @@ impl Daemon {
         self.history.lock().unwrap_or_else(|e| e.into_inner()).record(ms, &values);
     }
 
+    fn apply_config(&mut self, cfg: Config) {
+        if self.cfg.devices.other_brands && !cfg.devices.other_brands {
+            self.yield_duties = Some(self.safe_duties());
+        }
+        let cooling_changed = cfg.curves != self.cfg.curves
+            || cfg.fans != self.cfg.fans
+            || cfg.failsafe_duty != self.cfg.failsafe_duty;
+        if cooling_changed {
+            self.engine = Engine::new(&cfg);
+        }
+        if cfg.devices != self.cfg.devices {
+            // Other brands' devices come and go with the setting at once.
+            let now = Instant::now();
+            self.next_scan = now;
+            self.next_yield = now;
+        }
+        self.cfg = cfg;
+        self.cfg_error = None;
+        for s in &mut self.slots {
+            s.applied = false;
+            s.lights_applied = false;
+            if cooling_changed {
+                s.sent.clear();
+            }
+        }
+        if cooling_changed {
+            self.warn_missing_sensors();
+        }
+    }
+
     fn reload(&mut self) {
         let now = config::stamp(&self.cfg_path, self.cfg.profile.as_deref());
         if now == self.cfg_stamp {
@@ -385,20 +447,7 @@ impl Daemon {
                     }
                     _ => self.log("config changed, applying it"),
                 }
-                if self.cfg.devices.other_brands && !cfg.devices.other_brands {
-                    self.yield_duties = Some(self.safe_duties());
-                }
-                self.engine = Engine::new(&cfg);
-                if cfg.devices != self.cfg.devices {
-                    // Other brands' devices come and go with the setting at once.
-                    self.next_scan = Instant::now();
-                }
-                self.cfg = cfg;
-                self.cfg_error = None;
-                for s in &mut self.slots {
-                    s.applied = false;
-                }
-                self.warn_missing_sensors();
+                self.apply_config(cfg);
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -410,16 +459,22 @@ impl Daemon {
         }
     }
 
-    fn scan(&mut self) {
+    fn scan(&mut self) -> bool {
         if Instant::now() < self.next_scan {
-            return;
+            return false;
         }
-        self.next_scan = Instant::now() + RESCAN_EVERY;
         let (found, unsupported) = match &mut self.api {
             None => (drivers::demo::found(), Vec::new()),
             Some(api) => {
-                let _ = api.refresh_devices();
-                let (mut found, unsupported) = drivers::scan(api, self.cfg.devices.other_brands);
+                if self.first_scan {
+                    // HidApi::new() just enumerated the bus moments earlier.
+                    self.first_scan = false;
+                } else {
+                    let _ = api.refresh_devices();
+                }
+                // Keep Bus::Usb discovery enabled (Asetek Kraken X31/X41/X61 is always
+                // eligible even without other_brands); healthy scans already back off to 30 s.
+                let (mut found, unsupported) = drivers::scan_with_usb(api, self.cfg.devices.other_brands, true);
                 found.extend(drivers::scan_host(&self.cfg.devices));
                 (found, unsupported)
             }
@@ -440,7 +495,8 @@ impl Daemon {
             }
         }
         self.unsupported = unsupported;
-        self.yield_other_brands();
+        self.next_yield = Instant::now();
+        true
     }
 
     /// Lets go of other brands' devices while their brand's app runs, which would
@@ -448,20 +504,29 @@ impl Daemon {
     /// the motherboard's headers, with another fan program or `motherboard` off. They
     /// go back to how they run without camless. `Found::open` keeps them closed while
     /// the app runs.
-    fn yield_other_brands(&mut self) {
+    fn yield_other_brands(&mut self, running: &mut Option<HashSet<String>>) {
+        let now = Instant::now();
+        if now < self.next_yield {
+            return;
+        }
+        self.next_yield = now + RESCAN_EVERY;
         if !self.slots.iter().any(|s| s.found.model.vendor.is_some()) {
             return;
         }
-        let running = drivers::vendor::running_processes();
+        let need_procs = self.slots.iter().any(|s| {
+            s.dev.is_some() && s.found.model.vendor.is_some() && drivers::allowed(s.found.model, &self.cfg.devices)
+        });
+        let procs = need_procs.then(|| running.get_or_insert_with(drivers::vendor::running_processes));
         let duties = match self.yield_duties.take() {
             Some(d) if !self.cfg.devices.other_brands => d,
             _ => self.safe_duties(),
         };
         let mut notes = Vec::new();
+        let mut yielded = false;
         for s in &mut self.slots {
             let Some(vendor) = s.found.model.vendor else { continue };
             let why = if drivers::allowed(s.found.model, &self.cfg.devices) {
-                vendor.busy(&running)
+                procs.as_deref().and_then(|r| vendor.busy(r))
             } else if s.found.model.slug == drivers::gpu::MODEL.slug {
                 Some("GPU fans are off".to_string())
             } else if s.found.model.bus == drivers::Bus::Host {
@@ -488,6 +553,10 @@ impl Daemon {
             s.reading = None;
             s.last_error = Some(why);
             s.next_try = Instant::now() + RESCAN_EVERY;
+            yielded = true;
+        }
+        if yielded {
+            self.next_scan = self.next_scan.min(Instant::now() + RESCAN_EVERY);
         }
         let devices = self.cfg.devices.clone();
         self.slots.retain(|s| drivers::allowed(s.found.model, &devices));
@@ -496,7 +565,7 @@ impl Daemon {
         }
     }
 
-    fn open_devices(&mut self) {
+    fn open_devices(&mut self, running: &mut Option<HashSet<String>>) {
         let now = Instant::now();
         for i in 0..self.slots.len() {
             let s = &mut self.slots[i];
@@ -505,7 +574,10 @@ impl Daemon {
             }
             s.next_try = now + RESCAN_EVERY;
             let opened = match &self.api {
-                Some(api) => s.found.open(api),
+                Some(api) => {
+                    let procs = s.found.model.vendor.map(|_| running.get_or_insert_with(drivers::vendor::running_processes) as &HashSet<String>);
+                    s.found.open_with_running(api, procs)
+                }
                 None => drivers::demo::open(&s.found),
             };
             match opened {
@@ -516,6 +588,7 @@ impl Daemon {
                     s.info = info;
                     s.dev = Some(dev);
                     s.applied = false;
+                    s.lights_applied = false;
                     s.failures = 0;
                     s.last_error = None;
                     s.sent.clear();
@@ -563,39 +636,21 @@ impl Daemon {
                     s.reading = None;
                     s.last_error = Some(format!("{e:#}"));
                     let id = s.found.id.clone();
+                    self.next_scan = self.next_scan.min(Instant::now() + RESCAN_EVERY);
                     self.log(&format!("{id}: lost ({e:#}), reopening"));
                 }
             }
         }
     }
 
-    /// Lighting, the LCD and stored curves for one device, as far as they differ from
-    /// what it was last given. Config mistakes are logged and skipped; I/O errors
-    /// show up in the next poll.
-    fn apply(&mut self, i: usize) {
+    /// LCD settings and stored curves for one device, as far as they differ from what
+    /// it was last given. Runs before `drive()` and `publish()` because it does not
+    /// sleep.
+    fn apply_cooling_and_lcd(&mut self, i: usize) {
         let mut notes = Vec::new();
         let s = &mut self.slots[i];
         let id = s.found.id.clone();
         let Some(dev) = s.dev.as_mut() else { return };
-        for l in self.cfg.lights.iter().filter(|l| l.managed()) {
-            let Some(light) = local(&s.found.id, &l.channel) else { continue };
-            // A new name alone changes nothing on the device. The brightness of every
-            // light goes into the channel's, so a change to it sends the light again.
-            let sent = Light { name: String::new(), ..l.at(self.cfg.light_brightness) };
-            if s.lights_sent.get(light) == Some(&sent) {
-                continue;
-            }
-            if !s.info.lights.iter().any(|x| x.id == light) {
-                notes.push(format!("light {}: this device has no {light:?}", l.channel));
-                continue;
-            }
-            match sent.to_lighting().and_then(|lighting| dev.set_lighting(light, &lighting)) {
-                Ok(()) => {
-                    s.lights_sent.insert(light.to_string(), sent);
-                }
-                Err(e) => notes.push(format!("light {}: {e:#}", l.channel)),
-            }
-        }
         // The screen dims with every light, so the global brightness goes into its own.
         let lcd_config = self.cfg.lcds.iter().find(|c| c.device == id).map(|c| c.at(self.cfg.light_brightness));
         let frames = s.info.lcd.as_ref().is_some_and(|l| l.frames);
@@ -668,7 +723,9 @@ impl Daemon {
         }
         s.curves_sent = stored;
         // Fans that left the device are driven from the host from now on.
-        s.sent.clear();
+        for fan in before.difference(&s.on_device) {
+            s.sent.remove(fan);
+        }
         s.applied = true;
         if s.on_device != before {
             let mut on_device: Vec<String> = s.on_device.iter().map(|f| format!("{id}/{f}")).collect();
@@ -679,6 +736,37 @@ impl Daemon {
                 notes.push(format!("running on the device: {}", on_device.join(", ")));
             }
         }
+        for n in notes {
+            self.log(&n);
+        }
+    }
+
+    /// Lighting for one device, as far as it differs from what it was last given.
+    /// Runs after `drive()` and `publish()` because Hue 2 packets space out by 150 ms.
+    fn apply_lighting(&mut self, i: usize) {
+        let mut notes = Vec::new();
+        let s = &mut self.slots[i];
+        let Some(dev) = s.dev.as_mut() else { return };
+        for l in self.cfg.lights.iter().filter(|l| l.managed()) {
+            let Some(light) = local(&s.found.id, &l.channel) else { continue };
+            // A new name alone changes nothing on the device. The brightness of every
+            // light goes into the channel's, so a change to it sends the light again.
+            let sent = Light { name: String::new(), ..l.at(self.cfg.light_brightness) };
+            if s.lights_sent.get(light) == Some(&sent) {
+                continue;
+            }
+            if !s.info.lights.iter().any(|x| x.id == light) {
+                notes.push(format!("light {}: this device has no {light:?}", l.channel));
+                continue;
+            }
+            match sent.to_lighting().and_then(|lighting| dev.set_lighting(light, &lighting)) {
+                Ok(()) => {
+                    s.lights_sent.insert(light.to_string(), sent);
+                }
+                Err(e) => notes.push(format!("light {}: {e:#}", l.channel)),
+            }
+        }
+        s.lights_applied = true;
         for n in notes {
             self.log(&n);
         }
@@ -729,8 +817,10 @@ impl Daemon {
                 }
                 Err(e) => {
                     s.dev = None;
+                    s.reading = None;
                     s.last_error = Some(format!("{e:#}"));
                     let id = s.found.id.clone();
+                    self.next_scan = self.next_scan.min(Instant::now() + RESCAN_EVERY);
                     self.log(&format!("{id}: write failed ({e:#}), reopening"));
                 }
             }
@@ -740,7 +830,7 @@ impl Daemon {
         }
     }
 
-    fn frame(&mut self, device: &str, q565: &[u8]) {
+    fn frame(&mut self, device: &str, q565: &[u8], rotated: bool) {
         if !self.cfg.lcds.iter().any(|c| c.device == device && matches!(c.mode, LcdMode::Frames | LcdMode::Web)) {
             return;
         }
@@ -752,7 +842,8 @@ impl Daemon {
             return;
         }
         let Some(lcd) = s.dev.as_mut().and_then(|d| d.lcd()) else { return };
-        if let Err(e) = lcd.frame(q565) {
+        let res = if rotated { lcd.frame_preturned(q565) } else { lcd.frame(q565) };
+        if let Err(e) = res {
             s.lcd_error_at = Some(Instant::now());
             let id = s.found.id.clone();
             self.log(&format!("{id}: lcd frame: {e:#}; dropping frames for {} s", LCD_BACKOFF.as_secs()));
@@ -783,14 +874,17 @@ impl Daemon {
             let Some(s) = self.slots.iter().find(|s| s.found.id == c.device && s.dev.is_some()) else { continue };
             let Some(lcd) = s.info.lcd.as_ref().filter(|l| l.frames) else { continue };
             let page = web::Page { url: c.url.clone(), fps: c.fps, width: lcd.width, height: lcd.height, round: lcd.round };
-            want.insert(c.device.clone(), page);
+            let turns = (c.orientation / 90) as u8 & 3;
+            want.insert(c.device.clone(), (page, turns));
         }
-        self.pages.retain(|device, r| want.get(device) == Some(&r.renderer.page));
+        self.pages.retain(|device, r| want.get(device).is_some_and(|(page, _)| *page == r.renderer.page));
         let mut notes = Vec::new();
-        for (device, page) in want {
-            if !self.pages.contains_key(&device) {
+        for (device, (page, turns)) in want {
+            if let Some(r) = self.pages.get(&device) {
+                r.renderer.set_turns(turns);
+            } else {
                 notes.push(format!("{device}: opening {} for the LCD", page.url));
-                let renderer = web::Renderer::start(&device, page, self.shared.clone(), self.frames.clone());
+                let renderer = web::Renderer::start_rotated(&device, page, turns, self.shared.clone(), self.frames.clone());
                 self.pages.insert(device, Rendering { renderer, logged: None, shown: false });
             }
         }
@@ -813,12 +907,20 @@ impl Daemon {
         }
     }
 
+    /// Whether any connected device currently reports liquid at or above the critical threshold.
+    fn has_critical_liquid(&self) -> bool {
+        self.slots.iter().any(|s| {
+            s.dev.is_some()
+                && s.reading.as_ref().is_some_and(|r| r.sensors.iter().any(|&(id, v)| id == "liquid" && v >= LIQUID_CRITICAL_C))
+        })
+    }
+
     /// Host sensors, then every device sensor as `<device>.<sensor>`.
     fn sensors_now(&self, readings: &Readings) -> Vec<Sensor> {
         let mut out = readings.list(self.sensors.gpu_name.is_some());
         for s in &self.slots {
             for &(id, name, unit) in &s.sensors {
-                let value = s.reading.as_ref().and_then(|r| r.sensors.iter().find(|(x, _)| *x == id).map(|(_, v)| *v));
+                let value = s.dev.as_ref().and(s.reading.as_ref()).and_then(|r| r.sensors.iter().find(|(x, _)| *x == id).map(|(_, v)| *v));
                 out.push(Sensor { id: format!("{}.{id}", s.id()), name: format!("{name} ({})", s.info.name), unit, value });
             }
         }
@@ -962,5 +1064,196 @@ impl Daemon {
             note += &format!("; {handed} devices handed back to their own control");
         }
         self.log(&note);
+    }
+}
+
+/// Drains queued frame events, keeping only the newest frame per device so two LCDs
+/// never overwrite each other's frames.
+fn drain_latest_frames(first: Event, events: &Receiver<Event>) -> Vec<Event> {
+    let mut latest = vec![first];
+    while let Ok(ev) = events.try_recv() {
+        let dev = ev.device();
+        if let Some(slot) = latest.iter_mut().find(|e| e.device() == dev) {
+            *slot = ev;
+        } else {
+            latest.push(ev);
+        }
+    }
+    latest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use camless_core::config::{CurveSpec, Fan, Graph};
+    use camless_core::status::FanChannel;
+    use std::ffi::CString;
+    use std::sync::mpsc::sync_channel;
+
+    struct FailingWriteDriver;
+
+    impl Driver for FailingWriteDriver {
+        fn describe(&self) -> Device {
+            Device {
+                name: "Test Cooler".into(),
+                fans: vec![FanChannel { id: "fan".into(), name: "Fan".into(), ..Default::default() }],
+                ..Default::default()
+            }
+        }
+
+        fn sensors(&self) -> Vec<(&'static str, &'static str, Unit)> {
+            vec![("liquid", "Liquid", Unit::Celsius)]
+        }
+
+        fn poll(&mut self) -> anyhow::Result<Reading> {
+            Ok(Reading { sensors: vec![("liquid", 35.0)], fans: Vec::new() })
+        }
+
+        fn set_duties(&mut self, _duties: &[(&str, u8)]) -> anyhow::Result<()> {
+            anyhow::bail!("simulated USB disconnect")
+        }
+
+        fn set_lighting(&mut self, _light: &str, _lighting: &camless_core::lighting::Lighting) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_daemon(cfg: Config) -> Daemon {
+        let (tx, _rx) = sync_channel(4);
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let history = Arc::new(Mutex::new(History::new(None)));
+        let games = Games::new(None, false, true);
+        let sensors = Sensors::open(Err("test".into()));
+        Daemon::new(PathBuf::from("test-camless.toml"), cfg, None, sensors, shared, history, games, tx, false, true).unwrap()
+    }
+
+    fn dummy_slot(id: &str) -> Slot {
+        let found = Found { model: &drivers::kraken_elite_v2::MODEL, id: id.into(), path: CString::new("test").unwrap() };
+        let mut s = Slot::new(found);
+        let dev = FailingWriteDriver;
+        s.info = dev.describe();
+        s.info.id = id.into();
+        s.sensors = dev.sensors();
+        s.dev = Some(Box::new(dev));
+        s
+    }
+
+    #[test]
+    fn failed_set_duties_clears_reading_and_disconnected_slots_are_ignored() {
+        let mut cfg = Config::default();
+        cfg.curves.push(CurveSpec::Fixed(config::Fixed { name: "fixed".into(), duty: 60 }));
+        cfg.fans.push(Fan {
+            channel: "cooler/fan".into(),
+            name: String::new(),
+            curve: Some("fixed".into()),
+            offset: 0,
+            min: 0,
+            max: 100,
+            step_up: 0.0,
+            step_down: 0.0,
+        });
+        let mut d = test_daemon(cfg);
+        let mut slot = dummy_slot("cooler");
+        slot.reading = Some(Reading { sensors: vec![("liquid", 60.0)], fans: Vec::new() });
+        d.slots.push(slot);
+
+        assert!(d.has_critical_liquid());
+        assert_eq!(
+            d.sensors_now(&Readings::default()).iter().find(|s| s.id == "cooler.liquid").and_then(|s| s.value),
+            Some(60.0)
+        );
+
+        // Step once so engine produces a duty, then drive: set_duties fails and disconnects.
+        d.engine.step(&|_| None, 1.0, false);
+        d.drive(true);
+        assert!(d.slots[0].dev.is_none());
+        assert!(d.slots[0].reading.is_none());
+        assert!(!d.has_critical_liquid());
+        assert_eq!(
+            d.sensors_now(&Readings::default()).iter().find(|s| s.id == "cooler.liquid").and_then(|s| s.value),
+            None
+        );
+
+        // Even if a stale reading remained on a disconnected slot, sensors_now and critical ignore it.
+        d.slots[0].reading = Some(Reading { sensors: vec![("liquid", 60.0)], fans: Vec::new() });
+        assert!(!d.has_critical_liquid());
+        assert_eq!(
+            d.sensors_now(&Readings::default()).iter().find(|s| s.id == "cooler.liquid").and_then(|s| s.value),
+            None
+        );
+    }
+
+    #[test]
+    fn unrelated_config_edits_preserve_engine_smoothing_and_sent_duties() {
+        let mut cfg = Config::default();
+        cfg.curves.push(CurveSpec::Graph(Graph {
+            name: "slow".into(),
+            sensor: "cpu.temp".into(),
+            points: vec![(30.0, 20), (80.0, 100)],
+            hysteresis: 0.0,
+            response_up: 10.0,
+            response_down: 10.0,
+        }));
+        cfg.fans.push(Fan {
+            channel: "cooler/fan".into(),
+            name: String::new(),
+            curve: Some("slow".into()),
+            offset: 0,
+            min: 0,
+            max: 100,
+            step_up: 0.0,
+            step_down: 0.0,
+        });
+        let mut d = test_daemon(cfg.clone());
+        let mut slot = dummy_slot("cooler");
+        slot.sent.insert("fan".into(), (20, Instant::now()));
+        d.slots.push(slot);
+
+        // First reading seeds the smoother at 30 C (20 %); next step jumps sensor to 80 C
+        // so smoothing is mid-ramp (well below 100 %).
+        d.engine.step(&|id| (id == "cpu.temp").then_some(30.0), 1.0, false);
+        assert_eq!(d.engine.curve_value("slow"), Some(20.0));
+        d.engine.step(&|id| (id == "cpu.temp").then_some(80.0), 1.0, false);
+        let mid = d.engine.curve_value("slow").unwrap();
+        assert!(mid > 20.0 && mid < 100.0, "expected smoothed duty between 20 and 100, got {mid}");
+
+        // Editing unrelated settings (games + light_brightness) must preserve Engine and s.sent.
+        let mut unrelated = cfg.clone();
+        unrelated.games.enabled = true;
+        unrelated.light_brightness = 42;
+        d.apply_config(unrelated);
+        assert!(d.slots[0].sent.contains_key("fan"));
+        d.engine.step(&|id| (id == "cpu.temp").then_some(80.0), 1.0, false);
+        let after = d.engine.curve_value("slow").unwrap();
+        assert!(after > mid && after < 100.0, "smoothing should continue smoothly: mid={mid}, after={after}");
+
+        // Changing a cooling setting (failsafe_duty) rebuilds Engine and clears s.sent.
+        let mut cooling_edit = d.cfg.clone();
+        cooling_edit.failsafe_duty = 80;
+        d.apply_config(cooling_edit);
+        assert!(d.slots[0].sent.is_empty());
+        // Fresh engine seeds directly at 80 C -> 100 % on its first step.
+        d.engine.step(&|id| (id == "cpu.temp").then_some(80.0), 1.0, false);
+        assert_eq!(d.engine.curve_value("slow"), Some(100.0));
+    }
+
+    #[test]
+    fn frame_drain_keeps_newest_frame_per_device() {
+        let (tx, rx) = sync_channel(8);
+        tx.send(Event::Frame { device: "lcd-a".into(), q565: vec![1] }).unwrap();
+        tx.send(Event::Frame { device: "lcd-b".into(), q565: vec![2] }).unwrap();
+        tx.send(Event::ReadyFrame { device: "lcd-a".into(), q565: Arc::from([3u8]), rotated: true }).unwrap();
+        tx.send(Event::ReadyFrame { device: "lcd-b".into(), q565: Arc::from([4u8]), rotated: true }).unwrap();
+        let first = rx.recv().unwrap();
+        let drained = drain_latest_frames(first, &rx);
+        assert_eq!(drained.len(), 2);
+        let bytes: Vec<(&str, &[u8])> = drained
+            .iter()
+            .map(|e| match e {
+                Event::Frame { device, q565 } => (device.as_str(), q565.as_slice()),
+                Event::ReadyFrame { device, q565, .. } => (device.as_str(), q565.as_ref()),
+            })
+            .collect();
+        assert_eq!(bytes, [("lcd-a", &[3u8][..]), ("lcd-b", &[4u8][..])]);
     }
 }

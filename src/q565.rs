@@ -22,82 +22,121 @@ const OP_RUN: u8 = 0b1100_0000;
 const OP_RGB565: u8 = 0xfe;
 const OP_END: u8 = 0xff;
 const MAX_RUN: usize = 62;
+/// Rejects malformed Q565 headers before allocating gigabytes of pixels.
+const MAX_PIXELS: usize = 4096 * 4096;
 
+#[inline(always)]
 fn slot(pixel: u16) -> usize {
     let [a, b] = pixel.to_le_bytes();
     usize::from(a.wrapping_add(b) & 63)
 }
 
+#[inline(always)]
 fn split(pixel: u16) -> [u8; 3] {
     [(pixel >> 11) as u8, ((pixel >> 5) & 63) as u8, (pixel & 31) as u8]
 }
 
 /// Signed difference of two `bits`-wide channel values, wrapping like the device does.
+#[inline(always)]
 fn diff(a: u8, b: u8, bits: u32) -> i8 {
     (a.wrapping_sub(b) as i8) << (8 - bits) >> (8 - bits)
 }
 
-/// Encodes `pixels` (row-major RGB565) the same way as the reference encoder.
-pub fn encode(width: u16, height: u16, pixels: &[u16]) -> Vec<u8> {
+/// Encodes `pixels` (row-major RGB565) into `out`, reusing its capacity.
+pub fn encode_into(width: u16, height: u16, pixels: &[u16], out: &mut Vec<u8>) {
     assert_eq!(pixels.len(), usize::from(width) * usize::from(height), "pixel count does not match the size");
-    let mut out = Vec::with_capacity(pixels.len() / 2);
+    out.clear();
+    out.reserve(pixels.len() / 2 + 9);
     out.extend_from_slice(b"q565");
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
 
     let mut prev = 0u16;
+    let (mut pr, mut pg, mut pb) = (0u8, 0u8, 0u8);
     let mut arr = [0u16; 64];
+    let mut arr_r = [0u8; 64];
+    let mut arr_g = [0u8; 64];
+    let mut arr_b = [0u8; 64];
     let mut i = 0;
     while i < pixels.len() {
         let pixel = pixels[i];
         if pixel == prev {
-            let run = pixels[i..].iter().take_while(|&&p| p == prev).count();
-            i += run;
-            for _ in 0..run / MAX_RUN {
-                out.push(OP_RUN | (MAX_RUN as u8 - 1));
+            let mut run = 1usize;
+            while i + run < pixels.len() && pixels[i + run] == prev {
+                run += 1;
             }
-            if run % MAX_RUN > 0 {
-                out.push(OP_RUN | (run % MAX_RUN) as u8 - 1);
+            i += run;
+            while run >= MAX_RUN {
+                out.push(OP_RUN | (MAX_RUN as u8 - 1));
+                run -= MAX_RUN;
+            }
+            if run > 0 {
+                out.push(OP_RUN | (run as u8 - 1));
             }
             continue;
         }
         i += 1;
 
         let [r, g, b] = split(pixel);
-        let [pr, pg, pb] = split(prev);
+        let (old_r, old_g, old_b) = (pr, pg, pb);
         prev = pixel;
+        (pr, pg, pb) = (r, g, b);
         let s = slot(pixel);
         if arr[s] == pixel {
             out.push(s as u8);
             continue;
         }
 
-        let (dr, dg, db) = (diff(r, pr, 5), diff(g, pg, 6), diff(b, pb, 5));
-        if (-2..=1).contains(&dr) && (-2..=1).contains(&dg) && (-2..=1).contains(&db) {
+        let (dr, dg, db) = (diff(r, old_r, 5), diff(g, old_g, 6), diff(b, old_b, 5));
+        if ((dr + 2) as u8) < 4 && ((dg + 2) as u8) < 4 && ((db + 2) as u8) < 4 {
             out.push(OP_DIFF | ((dr + 2) as u8) << 4 | ((dg + 2) as u8) << 2 | (db + 2) as u8);
             continue;
         }
         let (drg, dbg) = (dr - dg, db - dg);
-        if (-8..=7).contains(&drg) && (-16..=15).contains(&dg) && (-8..=7).contains(&dbg) {
+        if ((drg + 8) as u8) < 16 && ((dg + 16) as u8) < 32 && ((dbg + 8) as u8) < 16 {
             out.extend_from_slice(&[OP_LUMA | (dg + 16) as u8, ((drg + 8) as u8) << 4 | (dbg + 8) as u8]);
-        } else if let Some(op) = arr.iter().enumerate().find_map(|(j, &entry)| {
-            let [ar, ag, ab] = split(entry);
-            let (dr, dg, db) = (diff(r, ar, 5), diff(g, ag, 6), diff(b, ab, 5));
-            ((-2..=1).contains(&dr) && (-4..=3).contains(&dg) && (-2..=1).contains(&db))
-                .then(|| [OP_DIFF_INDEXED | ((dg + 4) as u8) << 2 | (dr + 2) as u8, ((db + 2) as u8) << 6 | j as u8])
-        }) {
-            out.extend_from_slice(&op);
         } else {
-            let [lo, hi] = pixel.to_le_bytes();
-            out.extend_from_slice(&[OP_RGB565, lo, hi]);
+            let mut indexed = None;
+            for j in 0..64 {
+                let dr = diff(r, arr_r[j], 5);
+                if ((dr + 2) as u8) < 4 {
+                    let dg = diff(g, arr_g[j], 6);
+                    if ((dg + 4) as u8) < 8 {
+                        let db = diff(b, arr_b[j], 5);
+                        if ((db + 2) as u8) < 4 {
+                            indexed = Some([
+                                OP_DIFF_INDEXED | ((dg + 4) as u8) << 2 | (dr + 2) as u8,
+                                ((db + 2) as u8) << 6 | j as u8,
+                            ]);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(op) = indexed {
+                out.extend_from_slice(&op);
+            } else {
+                let [lo, hi] = pixel.to_le_bytes();
+                out.extend_from_slice(&[OP_RGB565, lo, hi]);
+            }
         }
         arr[s] = pixel;
+        arr_r[s] = r;
+        arr_g[s] = g;
+        arr_b[s] = b;
     }
     out.push(OP_END);
+}
+
+/// Encodes `pixels` (row-major RGB565) the same way as the reference encoder.
+pub fn encode(width: u16, height: u16, pixels: &[u16]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(width, height, pixels, &mut out);
     out
 }
 
 /// One pixel as RGB565, dropping the low bits of each channel.
+#[inline(always)]
 pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
 }
@@ -107,31 +146,43 @@ pub fn rgb565_from_rgba(rgba: &[u8]) -> Vec<u16> {
     rgba.chunks_exact(4).map(|px| rgb565(px[0], px[1], px[2])).collect()
 }
 
-/// The inverse of `encode`, for checking what a screen will show.
-pub fn decode(data: &[u8]) -> Option<(u16, u16, Vec<u16>)> {
+/// Decodes a Q565 stream into `out`, reusing its capacity.
+pub fn decode_into(data: &[u8], out: &mut Vec<u16>) -> Option<(u16, u16)> {
+    #[inline(always)]
     fn add(pixel: u16, dr: i8, dg: i8, db: i8) -> u16 {
         let [r, g, b] = split(pixel);
         let (r, g, b) = (r.wrapping_add_signed(dr) & 31, g.wrapping_add_signed(dg) & 63, b.wrapping_add_signed(db) & 31);
         u16::from(r) << 11 | u16::from(g) << 5 | u16::from(b)
     }
 
-    if data.get(..4)? != b"q565" {
+    if data.len() < 8 || &data[..4] != b"q565" {
         return None;
     }
     let width = u16::from_le_bytes([data[4], data[5]]);
     let height = u16::from_le_bytes([data[6], data[7]]);
+    let expected = usize::from(width) * usize::from(height);
+    if expected > MAX_PIXELS {
+        return None;
+    }
+    out.clear();
+    out.reserve(expected);
     let mut bytes = data[8..].iter().copied();
-    let mut out = Vec::new();
     let (mut prev, mut arr) = (0u16, [0u16; 64]);
     loop {
         let op = bytes.next()?;
         let pixel = match op >> 6 {
             0b00 => {
+                if out.len() >= expected {
+                    return None;
+                }
                 prev = arr[usize::from(op)];
                 out.push(prev);
                 continue;
             }
             0b01 => {
+                if out.len() >= expected {
+                    return None;
+                }
                 prev = add(prev, (op >> 4 & 3) as i8 - 2, (op >> 2 & 3) as i8 - 2, (op & 3) as i8 - 2);
                 out.push(prev);
                 continue;
@@ -148,37 +199,94 @@ pub fn decode(data: &[u8]) -> Option<(u16, u16, Vec<u16>)> {
             _ if op == OP_END => break,
             _ if op == OP_RGB565 => u16::from_le_bytes([bytes.next()?, bytes.next()?]),
             _ => {
-                out.extend(std::iter::repeat_n(prev, usize::from(op & 63) + 1));
+                let run = usize::from(op & 63) + 1;
+                if out.len() + run > expected {
+                    return None;
+                }
+                out.resize(out.len() + run, prev);
                 continue;
             }
         };
+        if out.len() >= expected {
+            return None;
+        }
         arr[slot(pixel)] = pixel;
         prev = pixel;
         out.push(pixel);
     }
-    (bytes.next().is_none() && out.len() == usize::from(width) * usize::from(height)).then_some((width, height, out))
+    (bytes.next().is_none() && out.len() == expected).then_some((width, height))
+}
+
+/// The inverse of `encode`, for checking what a screen will show.
+pub fn decode(data: &[u8]) -> Option<(u16, u16, Vec<u16>)> {
+    let mut out = Vec::new();
+    let (w, h) = decode_into(data, &mut out)?;
+    Some((w, h, out))
+}
+
+/// Turns raw RGB565 `pixels` clockwise by `turns` quarter turns into `out`,
+/// returning the rotated `(width, height)`.
+pub fn turn_pixels(width: u16, height: u16, pixels: &[u16], turns: u8, out: &mut Vec<u16>) -> (u16, u16) {
+    let (w, h) = (usize::from(width), usize::from(height));
+    assert_eq!(pixels.len(), w * h, "pixel count does not match the size");
+    let turns = turns & 3;
+    out.clear();
+    match turns {
+        0 => {
+            out.extend_from_slice(pixels);
+            (width, height)
+        }
+        2 => {
+            out.reserve(pixels.len());
+            out.extend(pixels.iter().rev().copied());
+            (width, height)
+        }
+        1 => {
+            // 32x32 u16 tiles keep both source and destination blocks in L1 cache.
+            const TILE: usize = 32;
+            out.resize(pixels.len(), 0);
+            for by in (0..w).step_by(TILE) {
+                let y_end = (by + TILE).min(w);
+                for bx in (0..h).step_by(TILE) {
+                    let x_end = (bx + TILE).min(h);
+                    for y in by..y_end {
+                        let dst = &mut out[y * h..y * h + x_end];
+                        for x in bx..x_end {
+                            dst[x] = pixels[(h - 1 - x) * w + y];
+                        }
+                    }
+                }
+            }
+            (height, width)
+        }
+        _ => {
+            const TILE: usize = 32;
+            out.resize(pixels.len(), 0);
+            for by in (0..w).step_by(TILE) {
+                let y_end = (by + TILE).min(w);
+                for bx in (0..h).step_by(TILE) {
+                    let x_end = (bx + TILE).min(h);
+                    for y in by..y_end {
+                        let sx = w - 1 - y;
+                        let dst = &mut out[y * h..y * h + x_end];
+                        for x in bx..x_end {
+                            dst[x] = pixels[x * w + sx];
+                        }
+                    }
+                }
+            }
+            (height, width)
+        }
+    }
 }
 
 /// A frame turned `turns` quarter turns clockwise, for screens whose own rotation
 /// setting turns only their built-in display. `None` if `data` is not Q565.
 pub fn turn(data: &[u8], turns: u8) -> Option<Vec<u8>> {
     let (width, height, pixels) = decode(data)?;
-    let (w, h) = (usize::from(width), usize::from(height));
-    let turns = turns & 3;
-    let (tw, th) = if turns % 2 == 1 { (h, w) } else { (w, h) };
-    let mut out = Vec::with_capacity(pixels.len());
-    for y in 0..th {
-        for x in 0..tw {
-            let (sx, sy) = match turns {
-                1 => (y, h - 1 - x),
-                2 => (w - 1 - x, h - 1 - y),
-                3 => (w - 1 - y, x),
-                _ => (x, y),
-            };
-            out.push(pixels[sy * w + sx]);
-        }
-    }
-    Some(encode(tw as u16, th as u16, &out))
+    let mut rotated = Vec::new();
+    let (tw, th) = turn_pixels(width, height, &pixels, turns, &mut rotated);
+    Some(encode(tw, th, &rotated))
 }
 
 #[cfg(test)]
@@ -239,5 +347,67 @@ mod tests {
             frame = turn(&frame, 1).expect("turned frame decodes");
         }
         assert_eq!(frame, CAM_FRAME);
+    }
+
+    #[test]
+    fn decode_rejects_short_headers_and_overflowing_ops() {
+        // 4..7-byte slices with valid magic must return None, not panic.
+        for len in 0..8 {
+            assert_eq!(decode(&b"q565\x01\x00\x01"[..len]), None, "len={len}");
+        }
+        // Header exceeding MAX_PIXELS is rejected before allocating.
+        let mut huge = Vec::from(&b"q565"[..]);
+        huge.extend_from_slice(&5000u16.to_le_bytes());
+        huge.extend_from_slice(&5000u16.to_le_bytes());
+        huge.push(OP_END);
+        assert_eq!(decode(&huge), None);
+
+        // OP_RUN exceeding width * height is rejected.
+        let mut run_overflow = Vec::from(&b"q565"[..]);
+        run_overflow.extend_from_slice(&2u16.to_le_bytes());
+        run_overflow.extend_from_slice(&1u16.to_le_bytes());
+        run_overflow.push(OP_RUN | 10);
+        run_overflow.push(OP_END);
+        assert_eq!(decode(&run_overflow), None);
+
+        // Extra single-pixel ops past width * height are rejected.
+        let mut extra_px = Vec::from(&b"q565"[..]);
+        extra_px.extend_from_slice(&1u16.to_le_bytes());
+        extra_px.extend_from_slice(&1u16.to_le_bytes());
+        extra_px.extend_from_slice(&[0x00, 0x00, OP_END]);
+        assert_eq!(decode(&extra_px), None);
+    }
+
+    #[test]
+    fn encode_into_reuses_buffer_and_matches_cam_frame() {
+        let (w, h, pixels) = decode(CAM_FRAME).unwrap();
+        let mut out = vec![0xaa; 32];
+        encode_into(2, 1, &[0xf800, 0x001f], &mut out);
+        assert_eq!(decode(&out), Some((2, 1, vec![0xf800, 0x001f])));
+        encode_into(w, h, &pixels, &mut out);
+        assert_eq!(out, CAM_FRAME);
+    }
+
+    #[test]
+    fn tiled_turn_pixels_handles_non_square_frames_larger_than_tile() {
+        let (w, h) = (70u16, 45u16);
+        let pixels: Vec<u16> = (0..(usize::from(w) * usize::from(h))).map(|i| (i * 37) as u16).collect();
+        let mut cur = pixels.clone();
+        let mut scratch = Vec::new();
+        let (mut cw, mut ch) = (w, h);
+        for _ in 0..4 {
+            let (nw, nh) = turn_pixels(cw, ch, &cur, 1, &mut scratch);
+            assert_eq!((nw, nh), (ch, cw));
+            std::mem::swap(&mut cur, &mut scratch);
+            (cw, ch) = (nw, nh);
+        }
+        assert_eq!((cw, ch), (w, h));
+        assert_eq!(cur, pixels);
+
+        // Turn 1 followed by turn 3 is the identity too.
+        let (tw, th) = turn_pixels(w, h, &pixels, 1, &mut cur);
+        let (rw, rh) = turn_pixels(tw, th, &cur, 3, &mut scratch);
+        assert_eq!((rw, rh), (w, h));
+        assert_eq!(scratch, pixels);
     }
 }

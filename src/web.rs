@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 const KEEPALIVE: Duration = Duration::from_secs(1);
 const DATA_EVERY: Duration = Duration::from_secs(1);
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Caps buffered early Runtime.* events before Page.loadEventFired.
+const MAX_EARLY_EVENTS: usize = 256;
 
 /// What to render; a change restarts the renderer.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,20 +53,58 @@ pub struct State {
 
 pub struct Renderer {
     pub page: Page,
+    turns: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<State>>,
 }
 
 impl Renderer {
     pub fn start(device: &str, page: Page, shared: Arc<Mutex<Snapshot>>, events: SyncSender<Event>) -> Renderer {
+        Self::spawn(device, page, 0, false, shared, events)
+    }
+
+    /// Starts a renderer that pre-rotates frames by `turns` quarter turns and sends
+    /// zero-copy `Event::ReadyFrame` events.
+    pub fn start_rotated(
+        device: &str,
+        page: Page,
+        turns: u8,
+        shared: Arc<Mutex<Snapshot>>,
+        events: SyncSender<Event>,
+    ) -> Renderer {
+        Self::spawn(device, page, turns, true, shared, events)
+    }
+
+    fn spawn(
+        device: &str,
+        page: Page,
+        turns: u8,
+        ready_event: bool,
+        shared: Arc<Mutex<Snapshot>>,
+        events: SyncSender<Event>,
+    ) -> Renderer {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(State::default()));
-        let job = Job { device: device.to_string(), page: page.clone(), shared, events, stop: stop.clone(), state: state.clone() };
+        let turns = Arc::new(AtomicU8::new(turns & 3));
+        let job = Job {
+            device: device.to_string(),
+            page: page.clone(),
+            turns: turns.clone(),
+            ready_event,
+            shared,
+            events,
+            stop: stop.clone(),
+            state: state.clone(),
+        };
         let spawned = std::thread::Builder::new().name(format!("web {device}")).spawn(move || job.run());
         if let Err(e) = spawned {
             state.lock().unwrap_or_else(|e| e.into_inner()).error = Some(format!("starting the renderer: {e}"));
         }
-        Renderer { page, stop, state }
+        Renderer { page, turns, stop, state }
+    }
+
+    pub fn set_turns(&self, turns: u8) {
+        self.turns.store(turns & 3, Ordering::Relaxed);
     }
 
     pub fn state(&self) -> State {
@@ -83,6 +123,8 @@ impl Drop for Renderer {
 struct Job {
     device: String,
     page: Page,
+    turns: Arc<AtomicU8>,
+    ready_event: bool,
     shared: Arc<Mutex<Snapshot>>,
     events: SyncSender<Event>,
     stop: Arc<AtomicBool>,
@@ -96,6 +138,15 @@ impl Job {
 
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    fn send_frame(&self, q565: &Arc<[u8]>) -> std::result::Result<(), std::sync::mpsc::TrySendError<Event>> {
+        let ev = if self.ready_event {
+            Event::ReadyFrame { device: self.device.clone(), q565: Arc::clone(q565), rotated: true }
+        } else {
+            Event::Frame { device: self.device.clone(), q565: q565.to_vec() }
+        };
+        self.events.try_send(ev)
     }
 
     fn run(self) {
@@ -153,11 +204,31 @@ impl Job {
         // is the page's, wait.
         let screencast = json!({ "format": "png", "maxWidth": w, "maxHeight": h, "everyNthFrame": 1 });
         let mut early = VecDeque::new();
+        let mut early_bindings: usize = 0;
+        let mut early_bytes: usize = 0;
+        const MAX_EARLY_BYTES: usize = 16 << 20;
         let deadline = Instant::now() + Duration::from_secs(15);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match cdp.next_event(left)? {
+            if self.stopped() {
+                let _ = cdp.send("Browser.close", json!({}), None);
+                return Ok(());
+            }
+            match cdp.next_event(left.min(Duration::from_millis(200)))? {
                 Some(ev) if ev["method"] == "Page.loadEventFired" => break,
-                Some(ev) if ev["method"].as_str().is_some_and(|m| m.starts_with("Runtime.")) => early.push_back(ev),
+                Some(ev) if is_early_runtime_event(&ev) => {
+                    if ev["method"] == "Runtime.bindingCalled" {
+                        let payload_len = ev["params"]["payload"].as_str().map_or(0, str::len);
+                        // Never evict lifecycle events or earlier binding calls (`begin`);
+                        // drop overflowing newest binding calls instead.
+                        if early_bindings < MAX_EARLY_EVENTS && early_bytes.saturating_add(payload_len) <= MAX_EARLY_BYTES {
+                            early_bindings += 1;
+                            early_bytes += payload_len;
+                            early.push_back(ev);
+                        }
+                    } else {
+                        early.push_back(ev);
+                    }
+                }
                 _ => {}
             }
         }
@@ -165,14 +236,19 @@ impl Job {
         self.set(|st| st.error = None);
 
         let every = Duration::from_secs_f32(1.0 / f32::from(self.page.fps.clamp(1, 30)));
-        let mut last: Option<(Vec<u8>, Instant)> = None;
+        let mut last: Option<(Arc<[u8]>, Instant)> = None;
         let mut ack: Option<(Value, Instant)> = None;
         let mut last_ack = Instant::now();
         let mut next_data = Instant::now();
         let mut times: VecDeque<Instant> = VecDeque::new();
         let mut back = Backdrop::default();
-        // The page's latest frame, laid over a background it hands over from then on.
+        // The page's latest frame, for duplicate-frame skipping and the handoff into
+        // backdrop mode; freed once a backdrop starts.
         let mut last_png = Vec::new();
+        let mut last_turns = self.turns.load(Ordering::Relaxed) & 3;
+        let mut px_scratch = Vec::new();
+        let mut rot_scratch = Vec::new();
+        let mut q565_scratch = Vec::new();
         // Only the page itself, not a frame inside it, talks to camless.
         let mut page_context = None;
         let (mut ticked, mut next_tick) = (Instant::now(), Instant::now());
@@ -185,6 +261,21 @@ impl Job {
                 return Ok(());
             }
             let now = Instant::now();
+            let turns = self.turns.load(Ordering::Relaxed) & 3;
+            if turns != last_turns {
+                if back.active() {
+                    next_tick = now;
+                    last_turns = turns;
+                } else if !last_png.is_empty() {
+                    let q565 =
+                        q565_from_png_turned(&last_png, w, h, turns, &mut px_scratch, &mut rot_scratch, &mut q565_scratch)?;
+                    if self.send_frame(&q565).is_ok() {
+                        times.push_back(now);
+                    }
+                    last = Some((q565, now));
+                    last_turns = turns;
+                }
+            }
             if now >= next_data {
                 let data = api::monitoring(&self.shared.lock().unwrap_or_else(|e| e.into_inner()));
                 cdp.send("Runtime.evaluate", json!({ "expression": push_data(&data) }), s)?;
@@ -202,8 +293,9 @@ impl Job {
             // With a background, frames go out at the page's rate whether the page
             // changes or not.
             if back.active() && now >= next_tick {
-                if let Some(q565) = back.next(now - ticked) {
-                    if self.events.try_send(Event::Frame { device: self.device.clone(), q565: q565.clone() }).is_ok() {
+                if back.next_turned_into(now - ticked, turns, &mut q565_scratch) {
+                    let q565: Arc<[u8]> = Arc::from(q565_scratch.as_slice());
+                    if self.send_frame(&q565).is_ok() {
                         times.push_back(now);
                     }
                     last = Some((q565, now));
@@ -216,7 +308,7 @@ impl Job {
             }
             if let Some((q565, sent)) = last.as_mut() {
                 if sent.elapsed() >= KEEPALIVE {
-                    let _ = self.events.try_send(Event::Frame { device: self.device.clone(), q565: q565.clone() });
+                    let _ = self.send_frame(q565);
                     *sent = now;
                 }
             }
@@ -245,17 +337,19 @@ impl Job {
                     let png = cdp::base64_decode(p["data"].as_str().unwrap_or_default())?;
                     if back.active() {
                         back.page_frame(&png, w, h)?;
-                    } else {
-                        let q565 = q565_from_png(&png, w, h)?;
+                    } else if png != last_png || turns != last_turns {
+                        let q565 =
+                            q565_from_png_turned(&png, w, h, turns, &mut px_scratch, &mut rot_scratch, &mut q565_scratch)?;
                         if self.stopped() {
                             continue;
                         }
-                        if self.events.try_send(Event::Frame { device: self.device.clone(), q565: q565.clone() }).is_ok() {
+                        if self.send_frame(&q565).is_ok() {
                             times.push_back(Instant::now());
                         }
                         last = Some((q565, Instant::now()));
+                        last_turns = turns;
+                        last_png = png;
                     }
-                    last_png = png;
                     // On a fixed beat from the last ack, so the time a frame takes to
                     // arrive does not slow the rate down.
                     ack = Some((p["sessionId"].clone(), (last_ack + every).max(Instant::now())));
@@ -279,6 +373,7 @@ impl Job {
                         Ok(Change::Started) => {
                             if !last_png.is_empty() {
                                 back.page_frame(&last_png, w, h)?;
+                                last_png = Vec::new();
                             }
                             backdrop_alpha(&mut cdp, 0)?;
                             (ticked, next_tick) = (Instant::now(), Instant::now());
@@ -308,6 +403,14 @@ impl Job {
                 _ => {}
             }
         }
+    }
+}
+
+fn is_early_runtime_event(ev: &Value) -> bool {
+    match ev["method"].as_str() {
+        Some("Runtime.executionContextCreated" | "Runtime.executionContextsCleared") => true,
+        Some("Runtime.bindingCalled") => ev["params"]["name"] == backdrop::BINDING,
+        _ => false,
     }
 }
 
@@ -356,27 +459,94 @@ pub fn lcd_url(url: &str) -> String {
 
 /// A PNG from the browser as a Q565 frame of `w`×`h`; anything outside the
 /// browser's frame is black.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn q565_from_png(png_bytes: &[u8], w: u16, h: u16) -> Result<Vec<u8>> {
     Ok(q565::encode(w, h, &rgb565_from_png(png_bytes, w, h)?))
 }
 
+fn q565_from_png_turned(
+    png_bytes: &[u8],
+    w: u16,
+    h: u16,
+    turns: u8,
+    px: &mut Vec<u16>,
+    rot: &mut Vec<u16>,
+    out: &mut Vec<u8>,
+) -> Result<Arc<[u8]>> {
+    rgb565_from_png_into(png_bytes, w, h, px)?;
+    if turns & 3 == 0 {
+        q565::encode_into(w, h, px, out);
+    } else {
+        let (tw, th) = q565::turn_pixels(w, h, px, turns, rot);
+        q565::encode_into(tw, th, rot, out);
+    }
+    Ok(Arc::from(out.as_slice()))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rgb565_from_png(png_bytes: &[u8], w: u16, h: u16) -> Result<Vec<u16>> {
+    let mut out = Vec::new();
+    rgb565_from_png_into(png_bytes, w, h, &mut out)?;
+    Ok(out)
+}
+
+pub fn rgb565_from_png_into(png_bytes: &[u8], w: u16, h: u16, out: &mut Vec<u16>) -> Result<()> {
     let (buf, fw, fh, channels) = decode_png(png_bytes)?;
     let (w, h) = (w as usize, h as usize);
-    let mut out = vec![0u16; w * h];
+    out.clear();
+    if fw == w && fh == h {
+        out.reserve(w * h);
+        match channels {
+            4 => out.extend(buf[..w * h * 4].chunks_exact(4).map(|px| q565::rgb565(px[0], px[1], px[2]))),
+            3 => out.extend(buf[..w * h * 3].chunks_exact(3).map(|px| q565::rgb565(px[0], px[1], px[2]))),
+            2 => out.extend(buf[..w * h * 2].chunks_exact(2).map(|px| q565::rgb565(px[0], px[0], px[0]))),
+            _ => out.extend(buf[..w * h].iter().map(|&v| q565::rgb565(v, v, v))),
+        }
+        return Ok(());
+    }
+    out.resize(w * h, 0);
     let shown = fw.min(w);
-    for y in 0..fh.min(h) {
-        let row = buf[y * fw * channels..][..shown * channels].chunks_exact(channels);
-        for (to, px) in out[y * w..][..shown].iter_mut().zip(row) {
-            *to = if channels >= 3 { q565::rgb565(px[0], px[1], px[2]) } else { q565::rgb565(px[0], px[0], px[0]) };
+    let rows = fh.min(h);
+    match channels {
+        4 => {
+            for y in 0..rows {
+                let row = buf[y * fw * 4..][..shown * 4].chunks_exact(4);
+                for (to, px) in out[y * w..][..shown].iter_mut().zip(row) {
+                    *to = q565::rgb565(px[0], px[1], px[2]);
+                }
+            }
+        }
+        3 => {
+            for y in 0..rows {
+                let row = buf[y * fw * 3..][..shown * 3].chunks_exact(3);
+                for (to, px) in out[y * w..][..shown].iter_mut().zip(row) {
+                    *to = q565::rgb565(px[0], px[1], px[2]);
+                }
+            }
+        }
+        2 => {
+            for y in 0..rows {
+                let row = buf[y * fw * 2..][..shown * 2].chunks_exact(2);
+                for (to, px) in out[y * w..][..shown].iter_mut().zip(row) {
+                    *to = q565::rgb565(px[0], px[0], px[0]);
+                }
+            }
+        }
+        _ => {
+            for y in 0..rows {
+                let row = &buf[y * fw..][..shown];
+                for (to, &v) in out[y * w..][..shown].iter_mut().zip(row) {
+                    *to = q565::rgb565(v, v, v);
+                }
+            }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Wider or higher than any screen. A page hands frames over, so a PNG is checked
 /// against this before anything is allocated for its pixels.
-const MAX_SIDE: u32 = 4096;
+const MAX_SIDE: u32 = 2048;
 
 /// A PNG as 8-bit samples, with its width, height and samples per pixel.
 pub fn decode_png(png_bytes: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
@@ -1249,16 +1419,53 @@ mod tests {
 
     #[test]
     fn a_huge_frame_is_refused_before_it_is_decoded() {
-        // a few kB that would decode to 4097×4097 pixels
+        // a few kB that would decode to 2049×2049 pixels (over MAX_SIDE = 2048)
         let mut png_bytes = Vec::new();
         {
-            let mut enc = png::Encoder::new(&mut png_bytes, 4097, 4097);
+            let mut enc = png::Encoder::new(&mut png_bytes, 2049, 2049);
             enc.set_color(png::ColorType::Grayscale);
             enc.set_depth(png::BitDepth::One);
-            enc.write_header().unwrap().write_image_data(&vec![0; 4097 * 513]).unwrap();
+            enc.write_header().unwrap().write_image_data(&vec![0; 2049 * 257]).unwrap();
         }
         let err = decode_png(&png_bytes).unwrap_err().to_string();
-        assert!(err.contains("4097×4097"), "{err}");
+        assert!(err.contains("2049×2049"), "{err}");
         assert!(rgb565_from_png(&png_bytes, 640, 640).is_err());
+    }
+
+    #[test]
+    fn early_event_filter_keeps_only_runtime_lifecycle_and_camless_binding() {
+        assert!(is_early_runtime_event(&json!({ "method": "Runtime.executionContextCreated" })));
+        assert!(is_early_runtime_event(&json!({ "method": "Runtime.executionContextsCleared" })));
+        assert!(is_early_runtime_event(&json!({
+            "method": "Runtime.bindingCalled",
+            "params": { "name": backdrop::BINDING }
+        })));
+        assert!(!is_early_runtime_event(&json!({
+            "method": "Runtime.bindingCalled",
+            "params": { "name": "other" }
+        })));
+        assert!(!is_early_runtime_event(&json!({ "method": "Network.requestWillBeSent" })));
+    }
+
+    #[test]
+    fn q565_from_png_turned_matches_q565_turn_for_all_orientations() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 3, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+                    255, 255, 255, 255, 0, 0, 0, 255, 128, 128, 128, 255,
+                ])
+                .unwrap();
+        }
+        let base = q565_from_png(&png_bytes, 3, 2).unwrap();
+        let (mut px, mut rot, mut out) = (Vec::new(), Vec::new(), Vec::new());
+        for turns in 0..4 {
+            let turned = q565_from_png_turned(&png_bytes, 3, 2, turns, &mut px, &mut rot, &mut out).unwrap();
+            assert_eq!(turned.as_ref(), q565::turn(&base, turns).unwrap().as_slice(), "turns={turns}");
+        }
     }
 }

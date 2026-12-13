@@ -157,9 +157,26 @@ fn raw_frame(q565: &[u8], side: u16, turns: u8, stream: Stream) -> Result<Vec<u8
     }
     let n = usize::from(side);
     let mut out = Vec::with_capacity(n * n * if stream == Stream::Bgr888 { 3 } else { 2 });
+    let turns = turns & 3;
+    if turns == 0 {
+        match stream {
+            Stream::Bgr888 => {
+                for &p in &px {
+                    let (r, g, b) = ((p >> 11) as u8, ((p >> 5) & 63) as u8, (p & 31) as u8);
+                    out.extend_from_slice(&[b << 3 | b >> 2, g << 2 | g >> 4, r << 3 | r >> 2]);
+                }
+            }
+            _ => {
+                for &p in &px {
+                    out.extend_from_slice(&p.to_be_bytes());
+                }
+            }
+        }
+        return Ok(out);
+    }
     for y in 0..n {
         for x in 0..n {
-            let (sx, sy) = match turns & 3 {
+            let (sx, sy) = match turns {
                 1 => (y, n - 1 - x),
                 2 => (n - 1 - x, n - 1 - y),
                 3 => (n - 1 - y, x),
@@ -212,15 +229,10 @@ impl Kraken3 {
     }
 
     fn status(&mut self) -> Result<Status> {
-        let msg = if self.kind.asks {
-            hid::drain(&self.hid);
-            hid::request(&self.hid, &[0x74, 0x01], &[0x75])?
-        } else {
-            // The newest report waiting, or the next one.
-            match hid::pending(&self.hid).into_iter().rev().find(|m| m.first() == Some(&0x75)) {
-                Some(m) => m,
-                None => hid::read_prefix(&self.hid, &[0x75])?,
-            }
+        let msg = match hid::pending(&self.hid).into_iter().rev().find(|m| m.first() == Some(&0x75)) {
+            Some(m) => m,
+            None if self.kind.asks => hid::request(&self.hid, &[0x74, 0x01], &[0x75])?,
+            None => hid::read_prefix(&self.hid, &[0x75])?,
         };
         elite::parse_status(&msg).context("the cooler reported an invalid liquid temperature")
     }
@@ -265,19 +277,45 @@ impl Kraken3 {
     }
 
     /// Start, the header and the pixels in transfers of their own, end.
-    fn send_frame(&mut self, format: u8, data: &[u8]) -> Result<()> {
+    fn send_frame(&mut self, format: u8, data: Vec<u8>) -> Result<()> {
         if self.usb.is_none() {
             self.usb = Some(elite::open_lcd_interface(self.model)?);
         }
         self.expect(&[0x36, 0x01, 0x00, 0x01, format], "the frame")?;
         let usb = self.usb.as_ref().context("LCD interface not open")?;
-        for data in [elite::lcd_bulk_header(format, data.len() as u32), data.to_vec()] {
-            if let Err(e) = elite::lcd_bulk_out(usb, data) {
+        for buf in [elite::lcd_bulk_header(format, data.len() as u32), data] {
+            if let Err(e) = elite::lcd_bulk_out(usb, buf) {
                 let _ = self.command(&[0x36, 0x03], STREAM_REPLY_TIMEOUT);
                 return Err(e);
             }
         }
         self.expect(&[0x36, 0x02], "the end of the frame")
+    }
+
+    fn stream_q565(&mut self, q565: &[u8], turns: u8) -> Result<()> {
+        let side = self.kind.lcd.map_or(0, |(s, _)| s);
+        let stream = self.stream();
+        let format = match stream {
+            Stream::None => bail!("this cooler takes pictures only into its flash memory, which camless does not write"),
+            Stream::Rgb565 => FORMAT_RGB565,
+            Stream::Bgr888 => FORMAT_BGR888,
+        };
+        let data = raw_frame(q565, side, turns, stream)?;
+        let mut send_twice = false;
+        if !self.streaming {
+            // A transfer left open by an earlier process makes the device refuse new ones.
+            let _ = self.command(&[0x36, 0x03], STREAM_REPLY_TIMEOUT);
+            // liquidctl sends the first picture to the Kraken 2023 twice.
+            if stream == Stream::Rgb565 {
+                send_twice = true;
+            }
+        }
+        if send_twice {
+            self.send_frame(format, data.clone())?;
+        }
+        self.send_frame(format, data)?;
+        self.streaming = true;
+        Ok(())
     }
 }
 
@@ -387,28 +425,11 @@ impl Lcd for Kraken3 {
     /// One frame on the bucketless path. Nexus clears the memory buckets before
     /// streaming to the Elite 2023; camless does not touch them, as they are flash.
     fn frame(&mut self, q565: &[u8]) -> Result<()> {
-        let side = self.kind.lcd.map_or(0, |(s, _)| s);
-        let stream = self.stream();
-        let format = match stream {
-            Stream::None => bail!("this cooler takes pictures only into its flash memory, which camless does not write"),
-            Stream::Rgb565 => FORMAT_RGB565,
-            Stream::Bgr888 => FORMAT_BGR888,
-        };
-        let data = raw_frame(q565, side, self.turns, stream)?;
-        let mut times = 1;
-        if !self.streaming {
-            // A transfer left open by an earlier process makes the device refuse new ones.
-            let _ = self.command(&[0x36, 0x03], STREAM_REPLY_TIMEOUT);
-            // liquidctl sends the first picture to the Kraken 2023 twice.
-            if stream == Stream::Rgb565 {
-                times = 2;
-            }
-        }
-        for _ in 0..times {
-            self.send_frame(format, &data)?;
-        }
-        self.streaming = true;
-        Ok(())
+        self.stream_q565(q565, self.turns)
+    }
+
+    fn frame_preturned(&mut self, q565: &[u8]) -> Result<()> {
+        self.stream_q565(q565, 0)
     }
 
     fn is_streaming(&self) -> bool {

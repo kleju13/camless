@@ -166,12 +166,14 @@ impl History {
     fn append(&mut self, dir: &Path, day: i64, m: &Minute) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
         let names: Vec<String> = m.series.keys().cloned().collect();
+        let same_day = self.header.as_ref().is_some_and(|(d, _)| *d == day);
+        let same_header = same_day && self.header.as_ref().is_some_and(|(_, prev)| *prev == names);
         let mut text = String::new();
-        if self.header.as_ref() != Some(&(day, names.clone())) {
+        if !same_header {
             text.push_str(&header_line(&names));
         }
         text.push_str(&data_line(m));
-        append_lines(&dir.join(day_file(day)), &text)?;
+        append_lines_checked(&dir.join(day_file(day)), &text, !same_day)?;
         self.header = Some((day, names));
         Ok(())
     }
@@ -179,13 +181,18 @@ impl History {
     /// The samples in memory from `from` on, in buckets of `step` seconds.
     fn live_range(&self, from: i64, step: i64, count: usize, wanted: &dyn Fn(&str) -> bool) -> Range {
         let mut b = Buckets::new(from, step, count);
-        let cols: Vec<(usize, &str)> =
-            self.names.iter().enumerate().filter(|(_, n)| wanted(n)).map(|(i, n)| (i, n.as_str())).collect();
+        let cols: Vec<(usize, usize)> = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| wanted(n))
+            .map(|(i, n)| (i, b.col_for(n)))
+            .collect();
         for s in &self.live {
             let Some(at) = b.at(s.ms.div_euclid(1000)) else { continue };
-            for &(i, name) in &cols {
+            for &(i, col) in &cols {
                 if let Some(&v) = s.values.get(i).filter(|v| v.is_finite()) {
-                    b.add(name, at, v as f64, 1, v);
+                    b.add_col(col, at, v as f64, 1, v);
                 }
             }
         }
@@ -227,16 +234,24 @@ fn buckets(from: i64, to: i64, step: i64) -> (i64, usize) {
     (first, ((to - first).div_euclid(step) + 1) as usize)
 }
 
+struct BucketCol {
+    name: String,
+    sums: Vec<f64>,
+    ns: Vec<u32>,
+    maxes: Vec<f32>,
+}
+
 struct Buckets {
     from: i64,
     step: i64,
     count: usize,
-    series: BTreeMap<String, (Vec<f64>, Vec<u32>, Vec<f32>)>,
+    index: BTreeMap<String, usize>,
+    cols: Vec<BucketCol>,
 }
 
 impl Buckets {
     fn new(from: i64, step: i64, count: usize) -> Buckets {
-        Buckets { from, step, count, series: BTreeMap::new() }
+        Buckets { from, step, count, index: BTreeMap::new(), cols: Vec::new() }
     }
 
     /// The bucket that Unix second `t` falls in.
@@ -245,25 +260,43 @@ impl Buckets {
         (0..self.count as i64).contains(&i).then_some(i as usize)
     }
 
-    fn add(&mut self, name: &str, at: usize, sum: f64, n: u32, max: f32) {
-        let count = self.count;
-        let (sums, ns, maxes) = self
-            .series
-            .entry(name.to_string())
-            .or_insert_with(|| (vec![0.0; count], vec![0; count], vec![f32::MIN; count]));
-        sums[at] += sum;
-        ns[at] += n;
-        maxes[at] = maxes[at].max(max);
+    /// Returns a dense column index for `name`, reusing it across rows and files.
+    fn col_for(&mut self, name: &str) -> usize {
+        if let Some(&idx) = self.index.get(name) {
+            return idx;
+        }
+        let idx = self.cols.len();
+        self.index.insert(name.to_string(), idx);
+        self.cols.push(BucketCol {
+            name: name.to_string(),
+            sums: Vec::new(),
+            ns: Vec::new(),
+            maxes: Vec::new(),
+        });
+        idx
+    }
+
+    fn add_col(&mut self, col: usize, at: usize, sum: f64, n: u32, max: f32) {
+        let c = &mut self.cols[col];
+        if c.sums.is_empty() {
+            c.sums.resize(self.count, 0.0);
+            c.ns.resize(self.count, 0);
+            c.maxes.resize(self.count, f32::MIN);
+        }
+        c.sums[at] += sum;
+        c.ns[at] += n;
+        c.maxes[at] = c.maxes[at].max(max);
     }
 
     fn finish(self) -> Range {
         let series = self
-            .series
+            .cols
             .into_iter()
-            .map(|(name, (sums, ns, maxes))| {
-                let avg = sums.iter().zip(&ns).map(|(s, &n)| (n > 0).then(|| round1((s / n as f64) as f32))).collect();
-                let max = maxes.iter().zip(&ns).map(|(&m, &n)| (n > 0).then(|| round1(m))).collect();
-                (name, Series { avg, max })
+            .filter(|c| !c.sums.is_empty())
+            .map(|c| {
+                let avg = c.sums.iter().zip(&c.ns).map(|(s, &n)| (n > 0).then(|| round1((s / n as f64) as f32))).collect();
+                let max = c.maxes.iter().zip(&c.ns).map(|(&m, &n)| (n > 0).then(|| round1(m))).collect();
+                (c.name, Series { avg, max })
             })
             .collect();
         Range { from: self.from, step: self.step, count: self.count, series }
@@ -272,29 +305,44 @@ impl Buckets {
 
 /// Adds one day file's minutes to `b`. Each minute counts once, whatever number of
 /// samples it was made from.
-fn read_day(r: impl BufRead, b: &mut Buckets, wanted: &dyn Fn(&str) -> bool) {
-    let mut cols: Vec<Option<String>> = Vec::new();
-    for line in r.lines() {
-        let Ok(line) = line else { break };
-        if let Some(head) = line.strip_prefix('#') {
+fn read_day(mut r: impl BufRead, b: &mut Buckets, wanted: &dyn Fn(&str) -> bool) {
+    let mut cols: Vec<Option<usize>> = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match r.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(head) = trimmed.strip_prefix('#') {
             let mut names = head.split(',');
             if names.next() != Some("t") {
                 cols.clear();
                 continue;
             }
-            cols = names.map(|n| wanted(n).then(|| n.to_string())).collect();
+            cols.clear();
+            for n in names {
+                cols.push(wanted(n).then(|| b.col_for(n)));
+            }
             continue;
         }
-        let fields: Vec<&str> = line.split(',').collect();
-        if cols.is_empty() || fields.len() != 1 + 2 * cols.len() {
+        if cols.is_empty() {
             continue;
         }
-        let Some(at) = fields[0].parse().ok().and_then(|t| b.at(t)) else { continue };
-        for (i, name) in cols.iter().enumerate() {
-            let Some(name) = name else { continue };
-            let (Ok(avg), Ok(max)) = (fields[1 + 2 * i].parse::<f32>(), fields[2 + 2 * i].parse::<f32>()) else { continue };
+        let Some((ts, rest)) = trimmed.split_once(',') else { continue };
+        let Some(at) = ts.parse::<i64>().ok().and_then(|t| b.at(t)) else { continue };
+        // Reject cut-short or malformed lines before mutating any bucket.
+        if rest.bytes().filter(|&c| c == b',').count() + 1 != 2 * cols.len() {
+            continue;
+        }
+        let mut fields = rest.split(',');
+        for &col in &cols {
+            let (Some(avg_s), Some(max_s)) = (fields.next(), fields.next()) else { break };
+            let Some(col) = col else { continue };
+            let (Ok(avg), Ok(max)) = (avg_s.parse::<f32>(), max_s.parse::<f32>()) else { continue };
             if avg.is_finite() && max.is_finite() {
-                b.add(name, at, avg as f64, 1, max);
+                b.add_col(col, at, avg as f64, 1, max);
             }
         }
     }
@@ -303,6 +351,14 @@ fn read_day(r: impl BufRead, b: &mut Buckets, wanted: &dyn Fn(&str) -> bool) {
 /// Appends `text`, whole lines, to `path` in one write. When a crash cut the file's
 /// last line short, `text` starts on a line of its own, so only the cut line is lost.
 pub fn append_lines(path: &Path, text: &str) -> std::io::Result<()> {
+    append_lines_checked(path, text, true)
+}
+
+fn append_lines_checked(path: &Path, text: &str, check_torn: bool) -> std::io::Result<()> {
+    if !check_torn {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        return f.write_all(text.as_bytes());
+    }
     let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
     let torn = f.seek(SeekFrom::End(0))? > 0 && {
         let mut last = [0u8];
@@ -310,7 +366,11 @@ pub fn append_lines(path: &Path, text: &str) -> std::io::Result<()> {
         f.read_exact(&mut last)?;
         last[0] != b'\n'
     };
-    f.write_all(if torn { format!("\n{text}") } else { text.to_string() }.as_bytes())
+    if torn {
+        f.write_all(format!("\n{text}").as_bytes())
+    } else {
+        f.write_all(text.as_bytes())
+    }
 }
 
 fn header_line(names: &[String]) -> String {
@@ -595,5 +655,33 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["2026-09-20.csv", "2026-10-19.csv", "2026-10-20.csv", "keep-me.txt"]);
+    }
+
+    #[test]
+    fn read_day_skips_out_of_range_rows_and_omits_empty_series() {
+        let t0 = 1_800_000_000 / 60 * 60;
+        let text = format!(
+            "#t,only_old,cpu.temp\n\
+             {},10,20,30,40\n\
+             #t,cpu.temp,gpu.temp\n\
+             {},42,45,60,65\n\
+             {},44,48,62,68\n\
+             {},99,99,99,99\n\
+             #t,only_future\n\
+             {},5,5\n",
+            t0 - 120,
+            t0,
+            t0 + 60,
+            t0 + 180,
+            t0 + 240
+        );
+        let mut b = Buckets::new(t0, 60, 2);
+        read_day(text.as_bytes(), &mut b, &|_| true);
+        let r = b.finish();
+        assert_eq!(r.series.keys().collect::<Vec<_>>(), ["cpu.temp", "gpu.temp"]);
+        assert_eq!(r.series["cpu.temp"].avg, [Some(42.0), Some(44.0)]);
+        assert_eq!(r.series["cpu.temp"].max, [Some(45.0), Some(48.0)]);
+        assert_eq!(r.series["gpu.temp"].avg, [Some(60.0), Some(62.0)]);
+        assert_eq!(r.series["gpu.temp"].max, [Some(65.0), Some(68.0)]);
     }
 }

@@ -282,6 +282,8 @@ pub struct Games {
     /// The game each program is, by path, so each is looked up once. Not by process
     /// id: Windows soon gives a closed game's id to another program.
     known: HashMap<String, Option<Title>>,
+    #[cfg(target_os = "linux")]
+    scanner: linux::Scanner,
     open: Option<Open>,
     notes: Vec<String>,
 }
@@ -310,6 +312,8 @@ impl Games {
             lists: config::Games::default(),
             front: (u32::MAX, None),
             known: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            scanner: linux::Scanner::default(),
             open: None,
             notes: Vec::new(),
         }
@@ -337,6 +341,8 @@ impl Games {
         if *lists != self.lists {
             self.lists = lists.clone();
             self.known.clear();
+            #[cfg(target_os = "linux")]
+            self.scanner.clear();
             self.front = (u32::MAX, None);
         }
         let pid = self.in_front();
@@ -422,7 +428,10 @@ impl Games {
         if let Some(o) = self.open.as_ref().filter(|o| o.process.as_ref().is_some_and(|p| !p.exited())) {
             return o.pid;
         }
-        linux::processes().into_iter().find(|(_, path)| self.game_at(path).is_some()).map_or(0, |(pid, _)| pid)
+        let mut scanner = std::mem::take(&mut self.scanner);
+        let pid = scanner.find_game(|path| self.game_at(path).is_some());
+        self.scanner = scanner;
+        pid
     }
 
     /// Starts the capture, and starts it again after it failed or stopped.
@@ -458,8 +467,19 @@ impl Games {
             return game.clone();
         }
         let game = self.identify(path);
-        if self.known.len() >= 256 {
-            self.known.clear();
+        if self.known.len() >= 1024 {
+            let mut drop = self.known.len() / 2;
+            self.known.retain(|_, v| {
+                if v.is_some() || drop == 0 {
+                    true
+                } else {
+                    drop -= 1;
+                    false
+                }
+            });
+            if self.known.len() >= 1024 {
+                self.known.clear();
+            }
         }
         self.known.insert(path.to_string(), game.clone());
         game
