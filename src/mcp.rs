@@ -12,18 +12,29 @@
 use crate::api;
 use crate::history::Range;
 use anyhow::{bail, Context, Result};
-use camless_core::config::{Config, CurveSpec, Fan, Graph, Point, Response};
+use camless_core::config::{Config, CurveSpec, Fan, Graph, MixFunction, Point, Response};
 use camless_core::status::{Status, Unit};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// Protocol versions this server speaks, oldest first.
 const VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 /// The hottest a curve's points may be, in °C.
 const TOP_C: f32 = 90.0;
+/// The hottest a liquid temperature curve's points may be, in °C.
+const LIQUID_TOP_C: f32 = 50.0;
+/// Highest temperature allowed to hold 0 % duty on non-liquid sensors.
+const ZERO_DUTY_MAX_C: f32 = 65.0;
+/// Highest temperature allowed to hold 0 % duty on liquid sensors.
+const LIQUID_ZERO_DUTY_MAX_C: f32 = 40.0;
+/// Lowest duty any pump channel may be given through MCP, even if the device reports 0.
+const PUMP_MIN_FLOOR: u8 = 20;
+/// Maximum number of curves allowed in a config when adding a new one.
+const MAX_CURVES: usize = 64;
 const MAX_POINTS: usize = 16;
 /// The most smoothing a curve set here may have, so it still follows a rise.
 const MAX_RESPONSE_UP: f64 = 10.0;
@@ -34,7 +45,7 @@ const HISTORY_POINTS: usize = 30;
 
 const INSTRUCTIONS: &str = "camless runs the NZXT coolers and fans on this PC. \
 Call get_cooling_state before changing anything, and tell the user what you changed. \
-A curve set here must rise with temperature and reach failsafe_duty by 90 °C at the latest.";
+A curve set here must rise with temperature and reach failsafe_duty by 50 °C for liquid sensors or 90 °C for other sensors.";
 
 /// Serves one client until stdin closes.
 pub fn serve(config: PathBuf) -> Result<()> {
@@ -126,19 +137,24 @@ impl Server {
         Ok((api.listen, serde_json::from_str(&body)?))
     }
 
-    /// The config the service runs, to read or change.
-    fn service_config(status: &Status) -> Result<(PathBuf, Config)> {
-        let path = PathBuf::from(&status.config_path);
-        if !path.is_absolute() {
-            bail!("the service runs {}, a relative path, so it cannot be found from here", path.display());
+    /// The config the service runs, to read or change. Refuses any path outside this
+    /// server's own config, camless's config folder or `camless.toml` beside the exe.
+    fn service_config(&self, status: &Status) -> Result<(PathBuf, Config)> {
+        let allowed_dirs = [camless_core::config::app_config_dir().join("camless")];
+        let mut allowed_files = vec![self.config.clone()];
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                allowed_files.push(dir.join("camless.toml"));
+            }
         }
+        let path = check_config_path_allowed(Path::new(&status.config_path), &allowed_files, &allowed_dirs)?;
         let cfg = Config::load(&path).context("the config on disk does not load")?;
         Ok((path, cfg))
     }
 
     fn cooling_state(&self) -> Result<Value> {
         let (addr, status) = self.service()?;
-        let (path, cfg) = Server::service_config(&status)?;
+        let (path, cfg) = self.service_config(&status)?;
         Ok(cooling_state(&addr, &path, &cfg, &status))
     }
 
@@ -169,7 +185,7 @@ impl Server {
     fn set_fan_curve(&self, args: &Value) -> Result<Value> {
         let req = CurveRequest::parse(args)?;
         let (addr, status) = self.service()?;
-        let (path, mut cfg) = Server::service_config(&status)?;
+        let (path, mut cfg) = self.service_config(&status)?;
         let graph = set_curve(&mut cfg, &status, &req)?;
         self.save(&addr, &path, &cfg, &graph.name, json!({ "curve": graph }))
     }
@@ -179,7 +195,7 @@ impl Server {
         let curve = text(args, "curve")?.context("curve is required")?.to_string();
         let fans = texts(args, "fans")?;
         let (addr, status) = self.service()?;
-        let (path, mut cfg) = Server::service_config(&status)?;
+        let (path, mut cfg) = self.service_config(&status)?;
         assign(&mut cfg, &status, &curve, &fans)?;
         self.save(&addr, &path, &cfg, &curve, json!({}))
     }
@@ -274,10 +290,10 @@ fn tools() -> Value {
             "title": "Set a fan curve",
             "description": "Creates or replaces a graph curve: the duty in % as a temperature sensor moves, linear between \
                 points and flat beyond the ends. The fans listed then follow it; fans already on a curve of this name \
-                follow the new shape too. Rules: 2 to 16 points; temperatures rise from point to point, up to 90 °C; \
-                the duty never falls as the temperature rises; the last point's duty is at least failsafe_duty from \
-                get_cooling_state. The service applies the change within an interval. A curve on a Kraken's liquid \
-                temperature runs on the cooler itself.",
+                follow the new shape too. Rules: 2 to 16 points; temperatures rise from point to point, up to 50 °C for \
+                liquid sensors or 90 °C for others; the duty never falls as the temperature rises; the last point's duty \
+                is at least failsafe_duty from get_cooling_state. The service applies the change within an interval. A \
+                curve on a Kraken's liquid temperature runs on the cooler itself.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -414,10 +430,107 @@ impl CurveRequest {
     }
 }
 
+/// Resolves `path` for comparison: canonicalize directly if it exists, or canonicalize
+/// its parent directory plus its final file name if it does not exist yet. Refuses
+/// dangling symlinks and unresolved `..` components.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return Some(p);
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Some(std::fs::canonicalize(parent).ok()?.join(name))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn within_dir(path: &Path, dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p = path.to_string_lossy().to_lowercase();
+        let d = dir.to_string_lossy().to_lowercase();
+        let d = d.trim_end_matches(['\\', '/']);
+        !d.is_empty() && p.strip_prefix(d).is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        path != dir && path.starts_with(dir)
+    }
+}
+
+/// Verifies that the config path reported by the local API matches `configured` or
+/// lives inside one of `allowed_dirs` after resolving symlinks and `..` components.
+#[cfg(test)]
+fn check_config_path(reported: &Path, configured: &Path, allowed_dirs: &[PathBuf]) -> Result<PathBuf> {
+    check_config_path_allowed(reported, &[configured.to_path_buf()], allowed_dirs)
+}
+
+fn check_config_path_allowed(reported: &Path, allowed_files: &[PathBuf], allowed_dirs: &[PathBuf]) -> Result<PathBuf> {
+    if !reported.is_absolute() {
+        bail!("the service runs {}, a relative path, so it cannot be found from here", reported.display());
+    }
+    let Some(resolved) = resolve_path(reported) else {
+        bail!("refusing to use config {}: path could not be resolved", reported.display());
+    };
+    for file in allowed_files {
+        if resolve_path(file).is_some_and(|cfg| same_path(&resolved, &cfg)) {
+            return Ok(resolved);
+        }
+    }
+    for dir in allowed_dirs {
+        if let Ok(canon_dir) = std::fs::canonicalize(dir) {
+            if within_dir(&resolved, &canon_dir) {
+                return Ok(resolved);
+            }
+        }
+    }
+    bail!(
+        "refusing to use config {}: it does not match {} and is outside camless's config and program folders",
+        reported.display(),
+        allowed_files.first().map(|p| p.display().to_string()).unwrap_or_default()
+    );
+}
+
 /// The points speed the fans up as it gets hot, and reach `floor` by the last one.
+#[cfg(test)]
 fn check_points(points: &[Point], floor: u8) -> Result<()> {
+    check_points_for(points, floor, false)
+}
+
+fn check_points_for(points: &[Point], floor: u8, liquid: bool) -> Result<()> {
     if !(2..=MAX_POINTS).contains(&points.len()) {
         bail!("a curve has 2 to {MAX_POINTS} points");
+    }
+    let top_c = if liquid { LIQUID_TOP_C } else { TOP_C };
+    let zero_max_c = if liquid { LIQUID_ZERO_DUTY_MAX_C } else { ZERO_DUTY_MAX_C };
+    for &(t, d) in points {
+        if t > top_c {
+            if liquid {
+                bail!("a liquid temperature curve may not go above {LIQUID_TOP_C} °C (got {t} °C)");
+            }
+            bail!("temperatures may not go above {TOP_C} °C (got {t} °C)");
+        }
+        if d < 10 && t > zero_max_c {
+            bail!("a point at {t} °C may not hold under 10 % duty (near-zero duty is allowed up to {zero_max_c} °C)");
+        }
     }
     for w in points.windows(2) {
         let ((t0, d0), (t1, d1)) = (w[0], w[1]);
@@ -435,6 +548,40 @@ fn check_points(points: &[Point], floor: u8) -> Result<()> {
     Ok(())
 }
 
+/// Safe minimum duty for `channel` if it is a pump, or `None` for a non-pump fan.
+fn pump_min_duty(status: &Status, channel: &str) -> Option<u8> {
+    status.devices.iter().find_map(|d| {
+        d.fans.iter().find(|f| f.pump && format!("{}/{}", d.id, f.id) == channel).map(|f| f.min_duty.max(PUMP_MIN_FLOOR))
+    })
+}
+
+/// Minimum duty a curve can output, for checking pump assignments.
+fn curve_min_duty(cfg: &Config, spec: &CurveSpec, seen: &mut HashSet<String>) -> Option<u8> {
+    if !seen.insert(spec.name().to_string()) {
+        return None;
+    }
+    let out = match spec {
+        CurveSpec::Fixed(f) => Some(f.duty),
+        CurveSpec::Graph(g) => g.points.iter().map(|&(_, d)| d).min(),
+        CurveSpec::Trigger(t) => Some(t.idle_duty.min(t.load_duty)),
+        CurveSpec::Mix(m) => {
+            let mins: Vec<u8> = m.curves.iter().filter_map(|n| cfg.curve(n).and_then(|c| curve_min_duty(cfg, c, seen))).collect();
+            if mins.is_empty() {
+                None
+            } else {
+                match m.function {
+                    MixFunction::Max => mins.into_iter().max(),
+                    MixFunction::Min => mins.into_iter().min(),
+                    MixFunction::Average => Some((mins.iter().map(|&v| u32::from(v)).sum::<u32>() / mins.len() as u32) as u8),
+                    MixFunction::Sum => Some(mins.into_iter().fold(0u8, |a, b| a.saturating_add(b)).min(100)),
+                }
+            }
+        }
+    };
+    seen.remove(spec.name());
+    out
+}
+
 /// Adds or replaces the graph curve and puts the fans asked for on it.
 fn set_curve(cfg: &mut Config, status: &Status, req: &CurveRequest) -> Result<Graph> {
     let Some(sensor) = status.sensors.iter().find(|s| s.id == req.sensor) else {
@@ -444,12 +591,29 @@ fn set_curve(cfg: &mut Config, status: &Status, req: &CurveRequest) -> Result<Gr
     if sensor.unit != Unit::Celsius {
         bail!("{} is in {}; a curve set here follows a temperature", sensor.id, sensor.unit.symbol());
     }
-    check_points(&req.points, cfg.failsafe_duty)?;
+    let liquid = sensor.id.ends_with(".liquid");
+    check_points_for(&req.points, cfg.failsafe_duty, liquid)?;
     check_fans(status, &req.fans)?;
+    // Enforce pump minimums for channels listed in `fans` AND channels already on this curve.
+    for ch in req
+        .fans
+        .iter()
+        .map(String::as_str)
+        .chain(cfg.fans.iter().filter(|f| f.curve.as_deref() == Some(req.name.as_str())).map(|f| f.channel.as_str()))
+    {
+        if let Some(min_duty) = pump_min_duty(status, ch) {
+            if let Some(&(t, d)) = req.points.iter().find(|&&(_, d)| d < min_duty) {
+                bail!("pump {ch} needs at least {min_duty} % duty at every point (got {d} % at {t} °C)");
+            }
+        }
+    }
     let i = match cfg.curves.iter().position(|c| c.name() == req.name) {
         Some(i) if matches!(cfg.curves[i], CurveSpec::Graph(_)) => i,
         Some(_) => bail!("{:?} is a curve of another kind; pick another name, or assign_curve to use it", req.name),
         None => {
+            if cfg.curves.len() >= MAX_CURVES {
+                bail!("the config already has {MAX_CURVES} curves; replace an existing curve instead of adding another");
+            }
             let r = Response::default();
             cfg.curves.push(CurveSpec::Graph(Graph {
                 name: req.name.clone(),
@@ -471,20 +635,51 @@ fn set_curve(cfg: &mut Config, status: &Status, req: &CurveRequest) -> Result<Gr
     graph.hysteresis = req.hysteresis.unwrap_or(graph.hysteresis);
     let graph = graph.clone();
     put_on(cfg, &req.name, &req.fans);
+    // Check every pump in the modified config, including pumps on Mix curves that
+    // reference this graph indirectly.
+    let mut seen = HashSet::new();
+    for f in &cfg.fans {
+        if let (Some(min_duty), Some(cname)) = (pump_min_duty(status, &f.channel), f.curve.as_deref()) {
+            if let Some(spec) = cfg.curve(cname) {
+                if let Some(curve_min) = curve_min_duty(cfg, spec, &mut seen) {
+                    if curve_min < min_duty {
+                        bail!(
+                            "pump {} (via curve {cname:?}) needs at least {min_duty} % duty, but this change drops it to {curve_min} %",
+                            f.channel
+                        );
+                    }
+                }
+            }
+        }
+    }
     cfg.validate()?;
     Ok(graph)
 }
 
 /// Puts fans on a curve the config already has.
 fn assign(cfg: &mut Config, status: &Status, curve: &str, fans: &[String]) -> Result<()> {
-    if cfg.curve(curve).is_none() {
+    let Some(spec) = cfg.curve(curve) else {
         let names: Vec<&str> = cfg.curves.iter().map(|c| c.name()).collect();
         bail!("there is no curve {curve:?}; curves: {}", names.join(", "));
-    }
+    };
     if fans.is_empty() {
         bail!("fans lists at least one channel");
     }
     check_fans(status, fans)?;
+    let curve_min = curve_min_duty(cfg, spec, &mut HashSet::new());
+    for ch in fans {
+        if let Some(min_duty) = pump_min_duty(status, ch) {
+            if let CurveSpec::Fixed(f) = spec {
+                if f.duty < min_duty {
+                    bail!("pump {ch} needs at least {min_duty} % duty, but curve {curve:?} is fixed at {} %", f.duty);
+                }
+            } else if let Some(min_val) = curve_min {
+                if min_val < min_duty {
+                    bail!("pump {ch} needs at least {min_duty} % duty, but curve {curve:?} goes down to {min_val} %");
+                }
+            }
+        }
+    }
     put_on(cfg, curve, fans);
     cfg.validate()
 }
@@ -764,5 +959,157 @@ mod tests {
     #[test]
     fn ids_are_encoded_for_the_query() {
         assert_eq!(encode("kraken-elite-v2#2/pump.rpm"), "kraken-elite-v2%232/pump.rpm");
+    }
+
+    #[test]
+    fn config_path_must_match_server_or_allowed_folders() {
+        let root = std::env::temp_dir().join(format!("camless-mcp-cfgpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let own_dir = root.join("own");
+        let app_dir = root.join("appdata");
+        let other_dir = root.join("other");
+        std::fs::create_dir_all(&own_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let own_cfg = own_dir.join("camless.toml");
+        let app_cfg = app_dir.join("camless.toml");
+        let other_cfg = other_dir.join("evil.toml");
+        std::fs::write(&app_cfg, "").unwrap();
+        std::fs::write(&other_cfg, "").unwrap();
+
+        // Relative path is refused.
+        assert!(check_config_path(Path::new("camless.toml"), &own_cfg, &[app_dir.clone()]).is_err());
+
+        // Matching self.config works even before self.config exists (parent + filename match).
+        std::fs::write(&own_cfg, "").unwrap();
+        assert!(check_config_path(&own_cfg, &own_cfg, &[]).is_ok());
+        std::fs::remove_file(&own_cfg).unwrap();
+        let nonexist_match = own_dir.join("new.toml");
+        std::fs::write(&nonexist_match, "").unwrap();
+        assert!(check_config_path(&nonexist_match, &nonexist_match, &[]).is_ok());
+
+        // File inside allowed folder works.
+        assert!(check_config_path(&app_cfg, &own_cfg, &[app_dir.clone()]).is_ok());
+
+        // Arbitrary outside path is refused.
+        let err = check_config_path(&other_cfg, &own_cfg, &[app_dir.clone()]).unwrap_err().to_string();
+        assert!(err.contains("refusing"), "{err}");
+
+        // Traversal via .. out of allowed folder is refused.
+        let traversal = app_dir.join("..").join("other").join("evil.toml");
+        assert!(check_config_path(&traversal, &own_cfg, &[app_dir.clone()]).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = app_dir.join("escape.toml");
+            std::os::unix::fs::symlink(&other_cfg, &link).unwrap();
+            assert!(check_config_path(&link, &own_cfg, &[app_dir.clone()]).is_err());
+            let dangling = app_dir.join("dangling.toml");
+            std::os::unix::fs::symlink(other_dir.join("missing.toml"), &dangling).unwrap();
+            assert!(check_config_path(&dangling, &own_cfg, &[app_dir.clone()]).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thermal_safety_enforces_liquid_limits_zero_duty_and_pumps() {
+        let mut st = status();
+        st.sensors.push(Sensor { id: "kraken.liquid".into(), name: "Liquid".into(), unit: Unit::Celsius, value: Some(34.0) });
+        st.devices.push(Device {
+            id: "galahad".into(),
+            name: "Galahad".into(),
+            connected: true,
+            fans: vec![FanChannel { id: "pump".into(), name: "Pump".into(), pump: true, min_duty: 50, ..Default::default() }],
+            ..Default::default()
+        });
+
+        let make_req = |name: &str, sensor: &str, points: Vec<Point>, fans: &[&str]| CurveRequest {
+            name: name.into(),
+            sensor: sensor.into(),
+            points,
+            fans: fans.iter().map(|f| f.to_string()).collect(),
+            response_up: None,
+            response_down: None,
+            hysteresis: None,
+        };
+
+        // Liquid sensor: <= 50 C ok, > 50 C rejected.
+        let mut cfg = Config::default();
+        assert!(set_curve(&mut cfg, &st, &make_req("LiqOk", "kraken.liquid", vec![(30.0, 30), (50.0, 100)], &[])).is_ok());
+        let err = set_curve(&mut cfg.clone(), &st, &make_req("LiqHot", "kraken.liquid", vec![(30.0, 30), (55.0, 100)], &[]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("50"), "{err}");
+
+        // Cliff curve 0% duty caps: 40 C liquid ok, 41 C liquid rejected; 65 C CPU ok, 66 C CPU rejected.
+        assert!(set_curve(&mut cfg.clone(), &st, &make_req("LiqZeroOk", "kraken.liquid", vec![(40.0, 0), (50.0, 100)], &[])).is_ok());
+        assert!(set_curve(&mut cfg.clone(), &st, &make_req("LiqZeroBad", "kraken.liquid", vec![(41.0, 0), (50.0, 100)], &[])).is_err());
+        assert!(set_curve(&mut cfg.clone(), &st, &make_req("CpuZeroOk", "cpu.temp", vec![(65.0, 0), (85.0, 100)], &[])).is_ok());
+        assert!(set_curve(&mut cfg.clone(), &st, &make_req("CpuZeroBad", "cpu.temp", vec![(66.0, 0), (85.0, 100)], &[])).is_err());
+
+        // Pump minimum duty (min_duty.max(20)) enforced on listed fans.
+        let err = set_curve(&mut cfg.clone(), &st, &make_req("LowPump", "cpu.temp", vec![(30.0, 10), (75.0, 100)], &["kraken/pump"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least 20 %"), "{err}");
+        let err = set_curve(&mut cfg.clone(), &st, &make_req("LowGalahad", "cpu.temp", vec![(30.0, 40), (75.0, 100)], &["galahad/pump"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least 50 %"), "{err}");
+        assert!(set_curve(&mut cfg, &st, &make_req("GoodPump", "cpu.temp", vec![(30.0, 20), (75.0, 100)], &["kraken/pump"])).is_ok());
+
+        // Replacing a curve already assigned to a pump still enforces that pump's minimum even when `fans` is empty.
+        let err = set_curve(&mut cfg.clone(), &st, &make_req("GoodPump", "cpu.temp", vec![(30.0, 0), (75.0, 100)], &[]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("kraken/pump") && err.contains("20 %"), "{err}");
+
+        // assign_curve refuses putting a pump on Fixed or Graph below its minimum.
+        let mut cfg = Config::parse(
+            "[[curve]]\nkind = \"fixed\"\nname = \"Zero\"\nduty = 0\n\n\
+             [[curve]]\nkind = \"fixed\"\nname = \"Low\"\nduty = 15\n\n\
+             [[curve]]\nkind = \"fixed\"\nname = \"Safe\"\nduty = 50\n\n\
+             [[curve]]\nkind = \"graph\"\nname = \"QuietFan\"\nsensor = \"cpu.temp\"\npoints = [[30.0, 0], [80.0, 100]]\n",
+        )
+        .unwrap();
+        assert!(assign(&mut cfg.clone(), &st, "Zero", &["kraken/pump".into()]).is_err());
+        assert!(assign(&mut cfg.clone(), &st, "Low", &["kraken/pump".into()]).is_err());
+        assert!(assign(&mut cfg.clone(), &st, "QuietFan", &["kraken/pump".into()]).is_err());
+        // A regular fan can still be assigned to Low or Zero.
+        assert!(assign(&mut cfg.clone(), &st, "Low", &["kraken/fan".into()]).is_ok());
+        // A pump at or above its minimum is allowed.
+        assert!(assign(&mut cfg, &st, "Safe", &["kraken/pump".into(), "galahad/pump".into()]).is_ok());
+    }
+
+    #[test]
+    fn curve_count_is_capped_when_adding_new_curves() {
+        let st = status();
+        let mut cfg = Config::default();
+        for i in 0..MAX_CURVES {
+            cfg.curves.push(CurveSpec::Fixed(camless_core::config::Fixed { name: format!("C{i}"), duty: 50 }));
+        }
+        // Make the last one a Graph so we can verify replacing at the cap still works.
+        cfg.curves[MAX_CURVES - 1] = CurveSpec::Graph(Graph {
+            name: "Last".into(),
+            sensor: "cpu.temp".into(),
+            points: vec![(30.0, 30), (80.0, 100)],
+            hysteresis: 0.0,
+            response_up: 2.0,
+            response_down: 10.0,
+        });
+        let make = |name: &str| CurveRequest {
+            name: name.into(),
+            sensor: "cpu.temp".into(),
+            points: vec![(30.0, 30), (80.0, 100)],
+            fans: Vec::new(),
+            response_up: None,
+            response_down: None,
+            hysteresis: None,
+        };
+        let err = set_curve(&mut cfg.clone(), &st, &make("OneTooMany")).unwrap_err().to_string();
+        assert!(err.contains("64"), "{err}");
+        assert!(set_curve(&mut cfg, &st, &make("Last")).is_ok());
     }
 }

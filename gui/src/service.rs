@@ -119,7 +119,8 @@ fn start(addr: &str, config: &Path) -> Result<Option<String>> {
     let note = if config == config::default_path() && task::ready() && task::run().is_ok() {
         None
     } else {
-        match run_elevated(&exe, &run_args(config), false) {
+        let args = run_args(config)?;
+        match run_elevated(&exe, &args, false) {
             Ok(_) => None,
             Err(Elevate::Declined) => {
                 client::start_daemon(config)?;
@@ -222,20 +223,69 @@ pub fn run_elevated(exe: &Path, params: &str, wait: bool) -> std::result::Result
     }
 }
 
-/// The command line for `run`. Windows paths cannot hold `"`, and the config is a
-/// file, so its path never ends in a backslash that would escape the closing quote.
-#[cfg(windows)]
-fn run_args(config: &Path) -> String {
-    format!("run \"{}\"", config.display())
+/// One argument as the Windows C runtime splits a command line.
+#[cfg(any(windows, test))]
+fn quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                slashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(slashes));
+                slashes = 0;
+            }
+        }
+        if c != '\\' {
+            out.push(c);
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
 }
 
-#[cfg(all(test, windows))]
+/// The command line for `run`, quoted for the Windows C runtime.
+#[cfg(any(windows, test))]
+fn run_args(config: &Path) -> Result<String> {
+    let s = config.to_str().context("config path is not valid UTF-8")?;
+    if s.contains(['\r', '\n', '\0']) {
+        bail!("config path contains a control character");
+    }
+    Ok(format!("run {}", quote(s)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn run_args_quote_the_config() {
         let p = Path::new(r"C:\Users\A B\AppData\Roaming\camless\camless.toml");
-        assert_eq!(run_args(p), r#"run "C:\Users\A B\AppData\Roaming\camless\camless.toml""#);
+        assert_eq!(run_args(p).unwrap(), r#"run "C:\Users\A B\AppData\Roaming\camless\camless.toml""#);
+
+        // Plain path without spaces or quotes stays unquoted.
+        assert_eq!(run_args(Path::new(r"C:\camless\camless.toml")).unwrap(), r"run C:\camless\camless.toml");
+
+        // Trailing backslashes before the closing quote are doubled.
+        assert_eq!(run_args(Path::new(r"C:\My Dir\")).unwrap(), r#"run "C:\My Dir\\""#);
+        assert_eq!(run_args(Path::new(r"C:\My Dir\\")).unwrap(), r#"run "C:\My Dir\\\\""#);
+
+        // Embedded quotes and backslashes preceding them are escaped for the Windows CRT.
+        assert_eq!(run_args(Path::new(r#"C:\a\"b\c.toml"#)).unwrap(), r#"run "C:\a\\\"b\c.toml""#);
+        assert_eq!(run_args(Path::new(r#"a"b c"#)).unwrap(), r#"run "a\"b c""#);
+        assert_eq!(run_args(Path::new("")).unwrap(), r#"run """#);
+
+        // Control characters are refused.
+        assert!(run_args(Path::new("C:\\camless\ncamless.toml")).is_err());
+        assert!(run_args(Path::new("C:\\camless\rcamless.toml")).is_err());
+        assert!(run_args(Path::new("C:\\camless\0camless.toml")).is_err());
     }
 }

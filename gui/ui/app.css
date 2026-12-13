@@ -158,9 +158,9 @@ body.light { background: #f7f6fa; }
 .cam-status.off::before { background: var(--t4); }
 .cam-status.warn::before { background: var(--amber); }
 
-.cam-alert { position: sticky; top: 0; z-index: 5; display: flex; align-items: flex-start; gap: 10px; margin: 0 0 14px; padding: 9px 12px; border-radius: var(--radius); background: var(--alert-bg); border: 1px solid rgba(255, 2, 45, .45); color: var(--t1); font-size: 13px; backdrop-filter: blur(10px); }
+.cam-alert { position: sticky; top: 0; z-index: 5; display: flex; align-items: flex-start; gap: 10px; margin: 0 0 14px; padding: 9px 12px; border-radius: var(--radius); background: linear-gradient(var(--alert-bg), var(--alert-bg)), var(--bg); border: 1px solid rgba(255, 2, 45, .45); color: var(--t1); font-size: 13px; }
 .cam-alert svg.i { color: var(--alert); width: 18px; height: 18px; margin-top: 1px; }
-.cam-alert.warn { background: var(--warn-bg); border-color: rgba(245, 165, 36, .5); }
+.cam-alert.warn { background: linear-gradient(var(--warn-bg), var(--warn-bg)), var(--bg); border-color: rgba(245, 165, 36, .5); }
 .cam-alert.warn svg.i { color: var(--amber); }
 .cam-alert b { font-weight: 600; }
 .cam-alert .cam-link { align-self: center; flex: none; }
@@ -617,9 +617,9 @@ body.light { background: #f7f6fa; }
 .cam-cover.small { flex: none; width: 92px; }
 .cam-srow .cam-cover.small { width: 84px; }
 .cam-cover.big { width: 100%; }
-.cam-cover.icon { background: var(--panel-2); }
-.cam-cover.icon img { inset: 14%; width: 72%; height: 72%; object-fit: contain; filter: drop-shadow(0 6px 16px rgba(0, 0, 0, .55)); }
-.cam-cover.icon img.blur { inset: -20%; width: 140%; height: 140%; object-fit: cover; filter: blur(22px) saturate(1.4); opacity: .35; }
+.cam-cover.icon { background: radial-gradient(circle at 50% 45%, var(--ctl-hover), var(--panel-2)); }
+.cam-cover.icon img { inset: 14%; width: 72%; height: 72%; object-fit: contain; }
+.cam-cover.icon img.blur { inset: -10%; width: 120%; height: 120%; object-fit: cover; opacity: .18; }
 .cam-shero .cam-cover.icon { aspect-ratio: 460 / 215; }
 .cam-game.has-art { display: grid; grid-template-columns: 164px minmax(0, 1fr); column-gap: 16px; align-items: start; }
 .cam-game.has-art > .cam-cover { grid-row: span 3; width: 164px; }
@@ -714,7 +714,7 @@ body.light { background: #f7f6fa; }
 .cam-alert .txt { flex: 1; min-width: 0; }
 .cam-alert .txt.one { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .cam-alert .txt.one .cam-err { display: none; }
-.cam-alert.info { background: var(--accent-soft); border-color: var(--panel-line); }
+.cam-alert.info { background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg); border-color: var(--panel-line); }
 .cam-alert.info svg.i { color: var(--accent); }
 .cam-err { display: block; margin-top: 4px; font-size: 12px; line-height: 1.45; color: var(--t2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .cam-bad { color: var(--alert); }

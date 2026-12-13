@@ -4,7 +4,7 @@ Clickable mockups of a camless interface, as a replacement for NZXT CAM. They ar
 
 The three `cam-*` versions look and work like CAM 4, so people can move over without relearning: CAM's dark and light palettes, its 180 px left bar, and its names for everything (AIO Pump, Fan Connector, Temperatures source, Fixed, Silent, Performance, Custom). They differ only in layout. An earlier round of ten bolder concepts was dropped.
 
-Open `index.html` in a browser; `file://` works, no build step or server. Every layout runs on the same simulation in `shared/camless-sim.js`, which follows camless's real rules: liquid and fixed curves stored on the cooler, CPU and GPU curves set by camless every second, the 45–55 °C safety floor and the 70 % failsafe.
+Open `index.html` in a browser (`file://` works, no build step or server). Every layout runs on the same simulation in `shared/camless-sim.js`, which follows camless's real rules: liquid and fixed curves stored on the cooler, CPU and GPU curves set every second, the 45 to 55 °C safety floor and the 70% failsafe.
 
 The floating bar on each page drives the demo: load (idle, game, render), a missing CPU sensor, hot liquid, and moving between layouts. On screens wider than 1180 px camless opens as a 1024 × 640 window, as the app will; the bar switches it to 1280 × 800, 800 × 560 or the whole browser, and the window's corner resizes it. The bar is not part of any design.
 

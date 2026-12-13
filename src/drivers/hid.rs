@@ -150,9 +150,10 @@ pub fn reports(desc: &[u8]) -> Vec<(Kind, u8, usize)> {
             _ => None,
         };
         if let Some(k) = kind {
+            let add = size.saturating_mul(count);
             match bits.iter_mut().find(|b| b.0 == k && b.1 == id) {
-                Some(b) => b.2 += size * count,
-                None => bits.push((k, id, size * count)),
+                Some(b) => b.2 = b.2.saturating_add(add),
+                None => bits.push((k, id, add)),
             }
         }
         i += 1 + len;
@@ -176,5 +177,26 @@ impl Caps {
         let reports = reports(desc);
         let longest = |kind| reports.iter().filter(|r| r.0 == kind).map(|r| r.2 + 1).max().unwrap_or(0);
         Caps { input: longest(Kind::In), output: longest(Kind::Out) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_report_descriptor_sizes_saturate_without_overflow() {
+        // Report Size (0x77 = 4-byte) = u32::MAX, Report Count (0x97 = 4-byte) = u32::MAX,
+        // two Input (0x81 0x02) items on report id 0.
+        let desc = [
+            0x77, 0xff, 0xff, 0xff, 0xff,
+            0x97, 0xff, 0xff, 0xff, 0xff,
+            0x81, 0x02,
+            0x81, 0x02,
+        ];
+        let r = reports(&desc);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].1, 0);
+        assert_eq!(r[0].2, u32::MAX.div_ceil(8) as usize);
     }
 }

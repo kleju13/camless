@@ -369,7 +369,7 @@ fn render(f: &Facts) -> String {
                 parts.push(if sv.elevated { "as administrator" } else { "without administrator rights" }.into());
                 parts.push(match &sv.cpu_sensor_error {
                     None => "CPU temperature: yes".into(),
-                    Some(e) => format!("CPU temperature: no ({e})"),
+                    Some(e) => format!("CPU temperature: no ({})", scrub_cpu_error(e)),
                 });
                 let gpu = st.sensors.iter().any(|x| x.id == "gpu.temp");
                 parts.push(match (&sv.gpu_sensor_error, gpu) {
@@ -640,6 +640,7 @@ fn scrub_facts(f: &mut Facts) {
             for d in &mut st.devices {
                 clean(&mut d.name);
                 d.firmware.iter_mut().chain(d.error.iter_mut()).for_each(clean);
+                d.notes.iter_mut().for_each(clean);
                 d.fans.iter_mut().for_each(|c| clean(&mut c.id));
                 for l in &mut d.lights {
                     clean(&mut l.id);
@@ -648,7 +649,10 @@ fn scrub_facts(f: &mut Facts) {
             }
             if let Some(sv) = &mut st.service {
                 sv.cpu_sensor_error.iter_mut().chain(sv.gpu_sensor_error.iter_mut()).chain(sv.gpu_power_error.iter_mut()).for_each(clean);
-                sv.gpu_power_sources.iter_mut().flat_map(|p| p.error.iter_mut().chain(p.detail.iter_mut())).for_each(clean);
+                for p in &mut sv.gpu_power_sources {
+                    clean(&mut p.name);
+                    p.error.iter_mut().chain(p.detail.iter_mut()).for_each(clean);
+                }
                 sv.requirements.iter_mut().flat_map(|r| [&mut r.name, &mut r.used_for]).for_each(clean);
             }
         }
@@ -693,8 +697,67 @@ fn scrub(text: &str, secrets: &[String]) -> String {
     }
     // Windows user names cannot hold these, but can hold spaces.
     let out = mask(&out, r"\users\", true, |c| "\\/\"':;|,<>[]=+*?\n".contains(c), "<user>");
-    // Linux user names hold none of these.
+    let out = mask(&out, "/users/", true, |c| "\\/\"':;|,<>[]=+*?\n".contains(c), "<user>");
+    // Linux user names hold none of these; /var/home/ is used on immutable distros.
+    let out = mask(&out, "/var/home/", true, |c| c.is_whitespace() || "/\"':;,()".contains(c), "<user>");
     mask(&out, "/home/", true, |c| c.is_whitespace() || "/\"':;,()".contains(c), "<user>")
+}
+
+fn is_system_path(path: &str) -> bool {
+    let norm = path.to_ascii_lowercase().replace('/', "\\");
+    if norm.contains("\\..\\") || norm.ends_with("\\..") {
+        return false;
+    }
+    if [r"c:\program files\", r"c:\program files (x86)\", r"c:\windows\"].iter().any(|p| norm.starts_with(p)) {
+        return true;
+    }
+    ["/sys/", "/proc/", "/dev/", "/usr/", "/etc/", "/lib/"].iter().any(|p| path.starts_with(p))
+}
+
+fn looks_like_abs_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || s.starts_with(r"\\")
+        || s.starts_with('/')
+        || s.starts_with(r"<hidden>\")
+        || s.starts_with("<hidden>/")
+}
+
+fn strip_dir_if_custom(path: &str) -> String {
+    if !looks_like_abs_path(path) || is_system_path(path) {
+        return path.to_string();
+    }
+    let base = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    if base.is_empty() { "<path>".into() } else { base.to_string() }
+}
+
+/// Strips full directory paths outside standard system folders from `cpu_sensor_error`,
+/// so a custom `pawnio_module` folder is not leaked into a report.
+fn scrub_cpu_error(e: &str) -> String {
+    let (prefix, rest) = match e.split_once(": ") {
+        Some((p, r)) if looks_like_abs_path(p.trim()) => (Some(strip_dir_if_custom(p.trim())), r),
+        _ => (None, e),
+    };
+    let cleaned_rest = rest
+        .split_inclusive(char::is_whitespace)
+        .map(|chunk| {
+            let trimmed = chunk.trim_end_matches(char::is_whitespace);
+            let ws = &chunk[trimmed.len()..];
+            let without_lead = trimmed.trim_start_matches(|c: char| "(\"'".contains(c));
+            let lead = &trimmed[..trimmed.len() - without_lead.len()];
+            let core = without_lead.trim_end_matches(|c: char| ".,;:)\"'".contains(c));
+            let trail = &without_lead[core.len()..];
+            if looks_like_abs_path(core) {
+                format!("{lead}{}{trail}{ws}", strip_dir_if_custom(core))
+            } else {
+                chunk.to_string()
+            }
+        })
+        .collect::<String>();
+    match prefix {
+        Some(p) => format!("{p}: {cleaned_rest}"),
+        None => cleaned_rest,
+    }
 }
 
 /// `text` with every `needle` replaced, ignoring ASCII case.
@@ -1034,5 +1097,52 @@ about the table"
         let template = include_str!("../.github/ISSUE_TEMPLATE/hardware-report.yml");
         assert!(template.contains(READ_ONLY), "the template and the report must describe the same reads");
         assert!(template.contains("id: report"), "the app fills this field from the URL");
+    }
+
+    #[test]
+    fn scrub_masks_var_home_forward_slash_users_notes_power_names_and_custom_cpu_paths() {
+        let out = scrub(
+            "opening /var/home/alice/.config/camless/camless.toml\n\
+             reading C:/Users/Bob Smith/pawn/IntelMSR.bin: missing",
+            &[],
+        );
+        assert_eq!(
+            out,
+            "opening /var/home/<user>/.config/camless/camless.toml\n\
+             reading C:/Users/<user>/pawn/IntelMSR.bin: missing"
+        );
+
+        let mut f = facts();
+        let Ok(st) = &mut f.service else { unreachable!() };
+        st.devices[0].notes.push(r"found A1B2C3D4E5F6A7B8C9D0E1F2 in /var/home/alice/log and C:/Users/Bob/x".into());
+        let sv = st.service.as_mut().unwrap();
+        sv.cpu_sensor_error = Some(r"D:\Private Client\mods\IntelMSR.bin: The system cannot find the file specified. (os error 2)".into());
+        sv.gpu_power_sources.push(PowerSource {
+            name: "source-A1B2C3D4E5F6A7B8C9D0E1F2".into(),
+            ..Default::default()
+        });
+        scrub_facts(&mut f);
+        let text = render(&f);
+        assert!(!text.contains("A1B2C3D4E5F6A7B8C9D0E1F2"));
+        assert!(!text.contains("alice"));
+        assert!(!text.contains("Bob"));
+        assert!(!text.contains("Private Client"), "{text}");
+        assert!(text.contains("note: found <hidden> in /var/home/<user>/log and C:/Users/<user>/x"), "{text}");
+        assert!(text.contains("`source-<hidden>`"), "{text}");
+        assert!(text.contains("CPU temperature: no (IntelMSR.bin: The system cannot find the file specified. (os error 2))"), "{text}");
+
+        // System paths stay visible for diagnostics.
+        assert_eq!(
+            scrub_cpu_error(r"C:\Program Files\camless\IntelMSR.bin: missing"),
+            r"C:\Program Files\camless\IntelMSR.bin: missing"
+        );
+        assert_eq!(
+            scrub_cpu_error("cannot read /sys/class/hwmon/hwmon3/temp1_input"),
+            "cannot read /sys/class/hwmon/hwmon3/temp1_input"
+        );
+        assert_eq!(scrub_cpu_error("failed to load /opt/secret/AMDFamily17.bin"), "failed to load AMDFamily17.bin");
+        // Paths whose user prefix was already replaced with <hidden> still drop custom folders.
+        assert_eq!(scrub_cpu_error(r"<hidden>\Private Dir\IntelMSR.bin: missing"), "IntelMSR.bin: missing");
+        assert_eq!(scrub_cpu_error(r"C:\Program Files\..\Private\IntelMSR.bin: missing"), "IntelMSR.bin: missing");
     }
 }

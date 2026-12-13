@@ -225,6 +225,18 @@ impl KrakenEliteV2 {
             }
         }
     }
+    fn stream_frame(&mut self, q565: &[u8]) -> Result<()> {
+        if self.usb.is_none() {
+            self.usb = Some(open_lcd_interface(self.model)?);
+        }
+        if !self.streaming {
+            // A transfer left open by an earlier process makes the device refuse new ones.
+            let _ = self.command(&[0x36, 0x03]);
+        }
+        self.push_frame(q565)?;
+        self.streaming = true;
+        Ok(())
+    }
 }
 
 /// Interface 0 is bound to WinUSB and carries the LCD's bulk data.
@@ -266,8 +278,10 @@ impl Driver for KrakenEliteV2 {
     }
 
     fn poll(&mut self) -> Result<Reading> {
-        hid::drain(&self.hid);
-        let msg = hid::request(&self.hid, &[0x74, 0x01], &[0x75])?;
+        let msg = match hid::pending(&self.hid).into_iter().rev().find(|m| m.first() == Some(&0x75)) {
+            Some(m) => m,
+            None => hid::request(&self.hid, &[0x74, 0x01], &[0x75])?,
+        };
         let s = parse_status(&msg).context("the cooler reported an invalid liquid temperature")?;
         let fan = |rpm, duty| FanReading { rpm: Some(rpm), duty: Some(duty), connected: None };
         Ok(Reading {
@@ -337,16 +351,11 @@ impl Lcd for KrakenEliteV2 {
                 &turned
             }
         };
-        if self.usb.is_none() {
-            self.usb = Some(open_lcd_interface(self.model)?);
-        }
-        if !self.streaming {
-            // A transfer left open by an earlier process makes the device refuse new ones.
-            let _ = self.command(&[0x36, 0x03]);
-        }
-        self.push_frame(q565)?;
-        self.streaming = true;
-        Ok(())
+        self.stream_frame(q565)
+    }
+
+    fn frame_preturned(&mut self, q565: &[u8]) -> Result<()> {
+        self.stream_frame(q565)
     }
 
     fn is_streaming(&self) -> bool {

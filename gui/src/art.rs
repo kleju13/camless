@@ -3,6 +3,7 @@
 //! from Steam has one there. Nothing is downloaded: a game without one gets none.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 #[cfg(windows)]
@@ -23,6 +24,13 @@ pub fn steam(id: u32) -> Option<(&'static str, Vec<u8>)> {
     Some((if png { "image/png" } else { "image/jpeg" }, body))
 }
 
+/// Steam's folder, looked up once per run so loading a list of covers does not hit
+/// the registry or filesystem for every game.
+fn steam_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(find_steam_dir).as_deref()
+}
+
 /// Older Steam clients keep `<id>_header.jpg` in the cache folder itself; newer ones
 /// a folder for each app, `<id>\header.jpg`, with some pictures a folder further down.
 fn find(cache: &Path, id: u32) -> Option<PathBuf> {
@@ -41,7 +49,7 @@ fn find(cache: &Path, id: u32) -> Option<PathBuf> {
 
 /// Where Steam is: what the Steam client wrote down, or its usual folder.
 #[cfg(windows)]
-fn steam_dir() -> Option<PathBuf> {
+fn find_steam_dir() -> Option<PathBuf> {
     let found = string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
         .or_else(|| string(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"))
         .map(PathBuf::from);
@@ -52,7 +60,7 @@ fn steam_dir() -> Option<PathBuf> {
 /// Where Steam is on Linux: the link the Steam client keeps to its folder, then its
 /// usual folder, then the Flatpak's.
 #[cfg(not(windows))]
-fn steam_dir() -> Option<PathBuf> {
+fn find_steam_dir() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let data = camless_core::config::xdg_dir("XDG_DATA_HOME", ".local/share");
     [home.join(".steam").join("steam"), data.join("Steam"), home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam")]

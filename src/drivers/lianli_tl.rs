@@ -153,7 +153,7 @@ impl LianLiTl {
     fn flush(&self) {
         let mut buf = [0u8; PACKET_LEN];
         for _ in 0..8 {
-            if !matches!(self.dev.read_timeout(&mut buf, 1), Ok(n) if n > 0) {
+            if !matches!(self.dev.read_timeout(&mut buf, 0), Ok(n) if n > 0) {
                 break;
             }
         }

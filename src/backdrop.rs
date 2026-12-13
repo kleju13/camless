@@ -75,23 +75,162 @@ struct Loop {
     fps: f64,
     /// Q565 at the screen's size, deflated: about 40 % smaller, and 0.6 ms to inflate.
     frames: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+/// Pre-compiled page overlay: transparent pixels are skipped, opaque runs copy
+/// pre-converted RGB565 directly, and only semi-transparent pixels blend.
+enum Overlay {
+    Empty,
+    Sparse(SparseOverlay),
+}
+
+struct SparseOverlay {
+    /// `(dst_start, src_start, len)` spans copied from `opaque_px` into `under`.
+    opaque_runs: Vec<(usize, usize, usize)>,
+    opaque_px: Vec<u16>,
+    /// Semi-transparent pixels: `(pixel_index, premul_r, premul_g, premul_b, 255 - a)`.
+    blend: Vec<(u32, u8, u8, u8, u8)>,
+}
+
+impl Overlay {
+    fn from_premultiplied(rgba: &[u8]) -> Overlay {
+        let mut opaque_runs = Vec::new();
+        let mut opaque_px = Vec::new();
+        let mut blend = Vec::new();
+        let mut run_dst: Option<usize> = None;
+        let mut run_src = 0usize;
+
+        for (i, o) in rgba.chunks_exact(4).enumerate() {
+            let a = o[3];
+            if a == 255 {
+                if run_dst.is_none() {
+                    run_dst = Some(i);
+                    run_src = opaque_px.len();
+                }
+                opaque_px.push(q565::rgb565(o[0], o[1], o[2]));
+            } else {
+                if let Some(dst) = run_dst.take() {
+                    opaque_runs.push((dst, run_src, opaque_px.len() - run_src));
+                }
+                if a > 0 {
+                    blend.push((i as u32, o[0], o[1], o[2], 255 - a));
+                }
+            }
+        }
+        if let Some(dst) = run_dst {
+            opaque_runs.push((dst, run_src, opaque_px.len() - run_src));
+        }
+
+        if opaque_runs.is_empty() && blend.is_empty() {
+            Overlay::Empty
+        } else {
+            Overlay::Sparse(SparseOverlay { opaque_runs, opaque_px, blend })
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Overlay::Empty)
+    }
+
+    fn apply(&self, under: &mut [u16]) {
+        let Overlay::Sparse(sparse) = self else { return };
+        for &(dst, src, len) in &sparse.opaque_runs {
+            if let Some(slice) = under.get_mut(dst..dst + len) {
+                slice.copy_from_slice(&sparse.opaque_px[src..src + len]);
+            }
+        }
+        for &(idx, or, og, ob, inv_a) in &sparse.blend {
+            let Some(u) = under.get_mut(idx as usize) else { continue };
+            *u = blend_pixel(*u, or, og, ob, inv_a);
+        }
+    }
+}
+
+/// Exact `(x + 127) / 255` for `x` in `0..=65025` without division.
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline(always)]
+fn blend_pixel(under: u16, or: u8, og: u8, ob: u8, inv_a: u8) -> u16 {
+    let inv = u32::from(inv_a);
+    let (r, g, b) = (u32::from(under >> 11), u32::from((under >> 5) & 63), u32::from(under & 31));
+    let (lr, lg, lb) = (r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2);
+    let r = (u32::from(or) + div255(lr * inv)).min(255);
+    let g = (u32::from(og) + div255(lg * inv)).min(255);
+    let b = (u32::from(ob) + div255(lb * inv)).min(255);
+    ((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3)) as u16
+}
+
+fn inflate_into(
+    inflater: &mut Option<Box<miniz_oxide::inflate::core::DecompressorOxide>>,
+    mut input: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+
+    let decomp = inflater.get_or_insert_with(|| Box::new(DecompressorOxide::new()));
+    decomp.init();
+    let initial = out.capacity().max(input.len().saturating_mul(2)).max(64);
+    out.resize(initial, 0);
+    let mut out_pos = 0;
+    loop {
+        let (status, in_consumed, out_consumed) =
+            decompress(decomp, input, out, out_pos, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        out_pos += out_consumed;
+        match status {
+            TINFLStatus::Done => {
+                out.truncate(out_pos);
+                return true;
+            }
+            TINFLStatus::HasMoreOutput => {
+                if in_consumed > input.len() {
+                    return false;
+                }
+                input = &input[in_consumed..];
+                let new_len = out.len().saturating_mul(2).max(64);
+                out.resize(new_len, 0);
+            }
+            _ => return false,
+        }
+    }
 }
 
 pub struct Backdrop {
     loading: Option<Loading>,
     playing: Option<Loop>,
     rate: f64,
-    /// The page's latest frame as premultiplied RGBA, laid over the loop.
-    over: Option<Vec<u8>>,
+    /// The page's latest frame compiled into opaque runs and semi-transparent pixels.
+    over: Overlay,
     over_changed: bool,
-    /// Where in the loop, in frames, and which frame went out last.
+    /// Where in the loop, in frames, and which (frame, turns) went out last.
     pos: f64,
-    shown: Option<usize>,
+    shown: Option<(usize, u8)>,
+    inflater: Option<Box<miniz_oxide::inflate::core::DecompressorOxide>>,
+    scratch_q565: Vec<u8>,
+    scratch_px: Vec<u16>,
+    scratch_rot: Vec<u16>,
 }
 
 impl Default for Backdrop {
     fn default() -> Self {
-        Backdrop { loading: None, playing: None, rate: 1.0, over: None, over_changed: false, pos: 0.0, shown: None }
+        Backdrop {
+            loading: None,
+            playing: None,
+            rate: 1.0,
+            over: Overlay::Empty,
+            over_changed: false,
+            pos: 0.0,
+            shown: None,
+            inflater: None,
+            scratch_q565: Vec::new(),
+            scratch_px: Vec::new(),
+            scratch_rot: Vec::new(),
+        }
     }
 }
 
@@ -118,15 +257,18 @@ impl Backdrop {
                 Ok(Change::None)
             }
             "frame" => {
+                let playing_bytes = self.playing.as_ref().map_or(0, |l| l.bytes);
                 let loading = self.loading.as_mut().context("a frame before begin")?;
                 let i = msg["index"].as_u64().map(|i| i as usize).filter(|&i| i < loading.frames.len()).context("no frame with that index")?;
                 let data = msg["png"].as_str().unwrap_or_default();
                 let png = cdp::base64_decode(data.strip_prefix("data:image/png;base64,").context("the frame is not a PNG data URL")?)?;
-                let mut frame = miniz_oxide::deflate::compress_to_vec(&q565::encode(w, h, &web::rgb565_from_png(&png, w, h)?), 6);
+                web::rgb565_from_png_into(&png, w, h, &mut self.scratch_px)?;
+                q565::encode_into(w, h, &self.scratch_px, &mut self.scratch_q565);
+                let mut frame = miniz_oxide::deflate::compress_to_vec(&self.scratch_q565, 3);
                 frame.shrink_to_fit();
                 loading.bytes += frame.len();
                 loading.bytes -= loading.frames[i].replace(frame).map_or(0, |old| old.len());
-                if loading.bytes > MAX_BYTES {
+                if loading.bytes + playing_bytes > MAX_BYTES {
                     self.loading = None;
                     bail!("the background takes over {} MB", MAX_BYTES >> 20);
                 }
@@ -136,7 +278,7 @@ impl Backdrop {
                 let loading = self.loading.take().context("end before begin")?;
                 let frames = loading.frames.into_iter().collect::<Option<Vec<_>>>().context("frames are missing")?;
                 let started = self.playing.is_none();
-                self.playing = Some(Loop { fps: loading.fps, frames });
+                self.playing = Some(Loop { fps: loading.fps, frames, bytes: loading.bytes });
                 (self.pos, self.shown) = (0.0, None);
                 Ok(if started { Change::Started } else { Change::None })
             }
@@ -152,33 +294,67 @@ impl Backdrop {
     /// Back to the page drawing everything; true if a loop was playing.
     pub fn clear(&mut self) -> bool {
         self.loading = None;
-        (self.over, self.shown, self.rate) = (None, None, 1.0);
+        self.over = Overlay::Empty;
+        self.over_changed = false;
+        (self.shown, self.rate) = (None, 1.0);
+        self.inflater = None;
+        self.scratch_q565 = Vec::new();
+        self.scratch_px = Vec::new();
+        self.scratch_rot = Vec::new();
         self.playing.take().is_some()
     }
 
     /// The page's latest frame, a PNG from the screencast.
     pub fn page_frame(&mut self, png: &[u8], w: u16, h: u16) -> Result<()> {
-        self.over = Some(premultiplied_from_png(png, w, h)?);
+        self.over = Overlay::from_premultiplied(&premultiplied_from_png(png, w, h)?);
         self.over_changed = true;
         Ok(())
     }
 
     /// The frame for the screen `elapsed` after the last one, or None if it would be
     /// the same as the last.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn next(&mut self, elapsed: Duration) -> Option<Vec<u8>> {
-        let l = self.playing.as_ref()?;
+        let mut out = Vec::new();
+        self.next_turned_into(elapsed, 0, &mut out).then_some(out)
+    }
+
+    /// Writes the frame for the screen `elapsed` after the last one, rotated clockwise
+    /// by `turns` quarter turns, into `out`. Returns false if the frame did not change.
+    pub fn next_turned_into(&mut self, elapsed: Duration, turns: u8, out: &mut Vec<u8>) -> bool {
+        let turns = turns & 3;
+        let Some(l) = self.playing.as_ref() else { return false };
         let n = l.frames.len();
         self.pos = (self.pos + elapsed.as_secs_f64() * l.fps * self.rate) % n as f64;
         let i = (self.pos as usize).min(n - 1);
-        if self.shown == Some(i) && !self.over_changed {
-            return None;
+        if self.shown == Some((i, turns)) && !self.over_changed {
+            return false;
         }
-        let (w, h, mut pixels) = q565::decode(&miniz_oxide::inflate::decompress_to_vec(&l.frames[i]).ok()?)?;
-        if let Some(over) = &self.over {
-            compose(&mut pixels, over);
+        let compressed = &l.frames[i];
+        // With no visible overlay and no rotation, the stored Q565 goes straight out
+        // without decoding, compositing or re-encoding.
+        if self.over.is_empty() && turns == 0 {
+            if !inflate_into(&mut self.inflater, compressed, out) {
+                return false;
+            }
+            (self.shown, self.over_changed) = (Some((i, turns)), false);
+            return true;
         }
-        (self.shown, self.over_changed) = (Some(i), false);
-        Some(q565::encode(w, h, &pixels))
+        if !inflate_into(&mut self.inflater, compressed, &mut self.scratch_q565) {
+            return false;
+        }
+        let Some((w, h)) = q565::decode_into(&self.scratch_q565, &mut self.scratch_px) else {
+            return false;
+        };
+        self.over.apply(&mut self.scratch_px);
+        if turns == 0 {
+            q565::encode_into(w, h, &self.scratch_px, out);
+        } else {
+            let (tw, th) = q565::turn_pixels(w, h, &self.scratch_px, turns, &mut self.scratch_rot);
+            q565::encode_into(tw, th, &self.scratch_rot, out);
+        }
+        (self.shown, self.over_changed) = (Some((i, turns)), false);
+        true
     }
 }
 
@@ -188,26 +364,51 @@ impl Backdrop {
 /// straight alpha has a colour far above its alpha somewhere, and is premultiplied here.
 pub fn premultiplied_from_png(png_bytes: &[u8], w: u16, h: u16) -> Result<Vec<u8>> {
     const ROUNDING: u8 = 32;
-    let (buf, fw, fh, channels) = web::decode_png(png_bytes)?;
+    let (mut buf, fw, fh, channels) = web::decode_png(png_bytes)?;
     let (w, h) = (w as usize, h as usize);
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..fh.min(h) {
-        for x in 0..fw.min(w) {
-            let px = &buf[(y * fw + x) * channels..][..channels];
-            let out = match channels {
-                4 => [px[0], px[1], px[2], px[3]],
-                3 => [px[0], px[1], px[2], 255],
-                2 => [px[0], px[0], px[0], px[1]],
-                _ => [px[0], px[0], px[0], 255],
-            };
-            rgba[(y * w + x) * 4..][..4].copy_from_slice(&out);
+    let mut rgba = if channels == 4 && fw == w && fh == h && buf.len() >= w * h * 4 {
+        buf.truncate(w * h * 4);
+        buf
+    } else {
+        let mut rgba = vec![0u8; w * h * 4];
+        let rows = fh.min(h);
+        let shown = fw.min(w);
+        match channels {
+            4 => {
+                for y in 0..rows {
+                    let src = &buf[y * fw * 4..][..shown * 4];
+                    rgba[y * w * 4..][..shown * 4].copy_from_slice(src);
+                }
+            }
+            3 => {
+                for y in 0..rows {
+                    for (dst, px) in rgba[y * w * 4..][..shown * 4].chunks_exact_mut(4).zip(buf[y * fw * 3..][..shown * 3].chunks_exact(3)) {
+                        dst.copy_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
+                }
+            }
+            2 => {
+                for y in 0..rows {
+                    for (dst, px) in rgba[y * w * 4..][..shown * 4].chunks_exact_mut(4).zip(buf[y * fw * 2..][..shown * 2].chunks_exact(2)) {
+                        dst.copy_from_slice(&[px[0], px[0], px[0], px[1]]);
+                    }
+                }
+            }
+            _ => {
+                for y in 0..rows {
+                    for (dst, &v) in rgba[y * w * 4..][..shown * 4].chunks_exact_mut(4).zip(&buf[y * fw..][..shown]) {
+                        dst.copy_from_slice(&[v, v, v, 255]);
+                    }
+                }
+            }
         }
-    }
+        rgba
+    };
     if rgba.chunks_exact(4).any(|p| p[0].max(p[1]).max(p[2]) > p[3].saturating_add(ROUNDING)) {
         for p in rgba.chunks_exact_mut(4) {
-            let a = u16::from(p[3]);
+            let a = u32::from(p[3]);
             for c in &mut p[..3] {
-                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+                *c = div255(u32::from(*c) * a) as u8;
             }
         }
     }
@@ -215,16 +416,18 @@ pub fn premultiplied_from_png(png_bytes: &[u8], w: u16, h: u16) -> Result<Vec<u8
 }
 
 /// Premultiplied RGBA over RGB565.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compose(under: &mut [u16], over: &[u8]) {
     for (u, o) in under.iter_mut().zip(over.chunks_exact(4)) {
-        let a = u32::from(o[3]);
+        let a = o[3];
         if a == 0 {
             continue;
         }
-        let (r, g, b) = (u32::from(*u >> 11), u32::from(*u >> 5 & 63), u32::from(*u & 31));
-        let low = [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2];
-        let [r, g, b] = [0, 1, 2].map(|c| (u32::from(o[c]) + (low[c] * (255 - a) + 127) / 255).min(255));
-        *u = ((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3)) as u16;
+        if a == 255 {
+            *u = q565::rgb565(o[0], o[1], o[2]);
+            continue;
+        }
+        *u = blend_pixel(*u, o[0], o[1], o[2], 255 - a);
     }
 }
 
@@ -340,5 +543,78 @@ mod tests {
         compose(&mut under, &straight[..4]);
         let (r, g, b) = (under[0] >> 11, under[0] >> 5 & 63, under[0] & 31);
         assert_eq!((r, g, b), (16, 0, 15));
+    }
+
+    #[test]
+    fn sparse_overlay_matches_reference_pixel_by_pixel() {
+        // Test every alpha 0..=255 (transparent, semi-transparent, and opaque runs)
+        // over varied RGB565 under-pixels against the exact / 255 reference formula.
+        let n = 512usize;
+        let mut under_ref: Vec<u16> = (0..n).map(|i| ((i * 197 + 13) & 0xffff) as u16).collect();
+        let mut under_sparse = under_ref.clone();
+        let mut over = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let a = match i % 16 {
+                0..=3 => 0,
+                4..=7 => 255,
+                _ => ((i * 29) & 0xff) as u8,
+            };
+            let premul = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+            over.extend_from_slice(&[premul((i * 7) as u8), premul((i * 13) as u8), premul((i * 23) as u8), a]);
+        }
+
+        for (u, o) in under_ref.iter_mut().zip(over.chunks_exact(4)) {
+            let a = u32::from(o[3]);
+            if a == 0 {
+                continue;
+            }
+            let (r, g, b) = (u32::from(*u >> 11), u32::from(*u >> 5 & 63), u32::from(*u & 31));
+            let low = [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2];
+            let [r, g, b] = [0, 1, 2].map(|c| (u32::from(o[c]) + (low[c] * (255 - a) + 127) / 255).min(255));
+            *u = ((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3)) as u16;
+        }
+
+        let overlay = Overlay::from_premultiplied(&over);
+        assert!(!overlay.is_empty());
+        overlay.apply(&mut under_sparse);
+        assert_eq!(under_sparse, under_ref);
+
+        let mut under_dense = (0..n).map(|i| ((i * 197 + 13) & 0xffff) as u16).collect::<Vec<_>>();
+        compose(&mut under_dense, &over);
+        assert_eq!(under_dense, under_ref);
+    }
+
+    #[test]
+    fn empty_overlay_bypasses_decode_and_still_rotates_when_turned() {
+        let mut b = Backdrop::default();
+        two_frames(&mut b);
+        // Fully transparent overlay compiles to Overlay::Empty.
+        b.page_frame(&png(2, 1, png::ColorType::Rgba, &[0; 8]), 2, 1).unwrap();
+        assert!(b.over.is_empty());
+
+        let mut out = Vec::new();
+        b.scratch_px.clear();
+        assert!(b.next_turned_into(Duration::ZERO, 0, &mut out));
+        let expected_q565 = q565::encode(2, 1, &[0xf800, 0xf800]);
+        assert_eq!(out, expected_q565);
+        // Bypass did not decode into scratch_px.
+        assert!(b.scratch_px.is_empty());
+
+        // Rotating with an empty overlay still decodes and produces the rotated dimensions.
+        assert!(b.next_turned_into(Duration::ZERO, 1, &mut out));
+        assert_eq!(b.scratch_px.len(), 2);
+        assert_eq!(q565::decode(&out), Some((1, 2, vec![0xf800, 0xf800])));
+    }
+
+    #[test]
+    fn memory_cap_applies_across_playing_and_loading_combined() {
+        let mut b = Backdrop::default();
+        b.playing = Some(Loop { fps: 10.0, frames: vec![vec![0; 4]], bytes: MAX_BYTES - 4 });
+        b.message(&json!({ "op": "begin", "fps": 10, "frames": 1 }), 2, 1).unwrap();
+        let red = png(2, 1, png::ColorType::Rgb, &[255, 0, 0, 255, 0, 0]);
+        let err = b.message(&json!({ "op": "frame", "index": 0, "png": data_url(&red) }), 2, 1).unwrap_err();
+        assert!(err.to_string().contains("over 64 MB"), "{err}");
+        assert!(b.loading.is_none());
+        assert!(b.active());
     }
 }

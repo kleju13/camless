@@ -12,7 +12,8 @@ use super::hid;
 use anyhow::{bail, Result};
 use camless_core::lighting::{Effect, Lighting, Rgb, Speed};
 use hidapi::HidDevice;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Up to six accessories are chained on one LED channel.
 const ACCESSORIES_PER_CHANNEL: usize = 6;
@@ -298,12 +299,29 @@ pub fn write(dev: &HidDevice, channel: u8, lighting: &Lighting, leds: u16) -> Re
     send(dev, packets(channel, lighting, leds))
 }
 
+/// The minimum spacing between Hue 2 lighting packets (liquidctl#882).
+const PACKET_GAP: Duration = Duration::from_millis(150);
+static LAST_SEND: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn pace(last: &Mutex<Option<Instant>>) {
+    let prev = *last.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = prev {
+        let wait = PACKET_GAP.saturating_sub(prev.elapsed());
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
 /// The devices throttle lighting: more than about four packets in half a second are
-/// dropped, not queued (camera measurements in liquidctl#882). Space them out.
+/// dropped, not queued (camera measurements in liquidctl#882). Space them out before
+/// each packet instead of sleeping after the final one.
 pub fn send(dev: &HidDevice, packets: Vec<Vec<u8>>) -> Result<()> {
     for p in packets {
-        hid::write(dev, &p)?;
-        std::thread::sleep(Duration::from_millis(150));
+        pace(&LAST_SEND);
+        let res = hid::write(dev, &p);
+        *LAST_SEND.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        res?;
     }
     Ok(())
 }

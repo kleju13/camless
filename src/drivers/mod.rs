@@ -48,6 +48,8 @@ use camless_core::config::Devices;
 use camless_core::lighting::Lighting;
 use camless_core::status::{Device, Unit, Unsupported};
 use hidapi::HidApi;
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::CString;
 pub use vendor::Vendor;
 
@@ -251,8 +253,20 @@ pub struct Found {
 impl Found {
     /// Opens the device, unless it is another brand's and that brand's app runs.
     pub fn open(&self, api: &HidApi) -> Result<Box<dyn Driver>> {
-        if let Some(why) = self.model.vendor.and_then(|v| v.busy(&vendor::running_processes())) {
-            anyhow::bail!(why);
+        self.open_with_running(api, None)
+    }
+
+    /// Opens the device, reusing `running` when checking whether another brand's app
+    /// is active so opening several slots does not rescan processes for each one.
+    pub fn open_with_running(&self, api: &HidApi, running: Option<&HashSet<String>>) -> Result<Box<dyn Driver>> {
+        if let Some(vendor) = self.model.vendor {
+            let why = match running {
+                Some(procs) => vendor.busy(procs),
+                None => vendor.busy(&vendor::running_processes()),
+            };
+            if let Some(why) = why {
+                anyhow::bail!(why);
+            }
         }
         (self.model.open)(api, self)
     }
@@ -331,6 +345,10 @@ pub trait Lcd {
     fn show_builtin(&mut self) -> Result<()>;
     /// One Q565-encoded frame of `size()`.
     fn frame(&mut self, q565: &[u8]) -> Result<()>;
+    /// One Q565-encoded frame of `size()`, already turned to the screen's orientation.
+    fn frame_preturned(&mut self, q565: &[u8]) -> Result<()> {
+        self.frame(q565)
+    }
     fn is_streaming(&self) -> bool;
     fn size(&self) -> (u16, u16);
 }
@@ -421,29 +439,49 @@ fn next_id(found: &[Found], m: &Model) -> String {
 /// Supported devices with their ids, and NZXT devices without a driver. Other
 /// brands' devices are looked for only with `other_brands` on.
 pub fn scan(api: &HidApi, other_brands: bool) -> (Vec<Found>, Vec<Unsupported>) {
+    scan_with_usb(api, other_brands, true)
+}
+
+/// Like [`scan`], optionally skipping `nusb::list_devices()` when healthy periodic
+/// rescans have no USB-bus devices to look for.
+pub fn scan_with_usb(api: &HidApi, other_brands: bool, scan_usb: bool) -> (Vec<Found>, Vec<Unsupported>) {
     let mut entries: Vec<_> = api
         .device_list()
         .map(|d| {
             let usage = (d.usage_page(), d.usage());
-            (d, hid_model(d.vendor_id(), d.product_id(), usage, other_brands, &|| caps(d.path())))
+            let cached_caps = Cell::new(None);
+            let get_caps = || {
+                if let Some(c) = cached_caps.get() {
+                    return c;
+                }
+                let c = caps(d.path());
+                cached_caps.set(Some(c));
+                c
+            };
+            let model = hid_model(d.vendor_id(), d.product_id(), usage, other_brands, &get_caps);
+            (d, model, cached_caps.get())
         })
-        .filter(|(d, m)| d.vendor_id() == NZXT_VID || m.is_some())
+        .filter(|(d, m, _)| d.vendor_id() == NZXT_VID || m.is_some())
         .collect();
-    entries.sort_by_key(|(d, _)| d.path().to_owned());
+    entries.sort_by_key(|(d, _, _)| d.path().to_owned());
     let (mut found, mut unsupported, mut keys) = (Vec::<Found>::new(), Vec::<Unsupported>::new(), Vec::new());
     // Of the collections of one device that fit a model by their report lengths, the
     // one with the shortest output reports, as Nexus picks them: the key, the index
     // in `found`, and that length.
     let mut shortest: Vec<(String, usize, usize)> = Vec::new();
-    let output = |d: &hidapi::DeviceInfo| caps(d.path()).map_or(usize::MAX, |c| c.output);
-    for (d, model) in entries {
+    let output = |d: &hidapi::DeviceInfo, cached: Option<Option<hid::Caps>>| {
+        cached.unwrap_or_else(|| caps(d.path())).map_or(usize::MAX, |c| c.output)
+    };
+    for (d, model, cached_caps) in entries {
         let key = device_key(d);
         if keys.contains(&key) {
             if let Some((_, i, len)) = shortest.iter_mut().find(|(k, _, _)| *k == key) {
-                let this = output(d);
-                if this < *len && model.is_some_and(|m| std::ptr::eq(m, found[*i].model)) {
-                    found[*i].path = d.path().to_owned();
-                    *len = this;
+                if model.is_some_and(|m| std::ptr::eq(m, found[*i].model)) {
+                    let this = output(d, cached_caps);
+                    if this < *len {
+                        found[*i].path = d.path().to_owned();
+                        *len = this;
+                    }
                 }
             }
             continue;
@@ -452,7 +490,7 @@ pub fn scan(api: &HidApi, other_brands: bool) -> (Vec<Found>, Vec<Unsupported>) 
             Some(m) if m.interface.is_some_and(|i| i != d.interface_number()) => continue,
             Some(m) => {
                 if matches!(m.usage, Some(Usage::Vendor { .. })) {
-                    shortest.push((key.clone(), found.len(), output(d)));
+                    shortest.push((key.clone(), found.len(), output(d, cached_caps)));
                 }
                 let id = next_id(&found, m);
                 found.push(Found { model: m, id, path: d.path().to_owned() });
@@ -466,13 +504,15 @@ pub fn scan(api: &HidApi, other_brands: bool) -> (Vec<Found>, Vec<Unsupported>) 
         }
         keys.push(key);
     }
-    let usb: Vec<_> = MODELS.iter().filter(|m| m.bus == Bus::Usb && (m.vendor.is_none() || other_brands)).collect();
-    if !usb.is_empty() {
-        for d in nusb::list_devices().into_iter().flatten() {
-            let Some(m) = usb.iter().find(|m| m.vid == d.vendor_id() && m.pid == d.product_id()) else { continue };
-            let id = next_id(&found, m);
-            let path = CString::new(usb::location(&d)).unwrap_or_default();
-            found.push(Found { model: m, id, path });
+    if scan_usb {
+        let usb: Vec<_> = MODELS.iter().filter(|m| m.bus == Bus::Usb && (m.vendor.is_none() || other_brands)).collect();
+        if !usb.is_empty() {
+            for d in nusb::list_devices().into_iter().flatten() {
+                let Some(m) = usb.iter().find(|m| m.vid == d.vendor_id() && m.pid == d.product_id()) else { continue };
+                let id = next_id(&found, m);
+                let path = CString::new(usb::location(&d)).unwrap_or_default();
+                found.push(Found { model: m, id, path });
+            }
         }
     }
     let serial: Vec<_> = MODELS.iter().filter(|m| m.bus == Bus::Serial && other_brands).collect();
