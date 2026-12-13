@@ -14,16 +14,150 @@ use crate::daemon::{Event, Snapshot};
 use crate::games::Session;
 use crate::history::{self, History};
 use crate::q565;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tiny_http::{Header, Method, Request, Response, Server};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+// Kept in Cargo.toml for now to avoid manifest conflicts with sibling PRs.
+use tiny_http as _;
+
+/// Maximum concurrent client connections served at once.
+const MAX_CONNECTIONS: usize = 32;
+/// Maximum wait for the first byte of a new connection, so idle sockets free slots fast.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Per-socket and total header read timeout once bytes start arriving.
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Per-socket write timeout and total request body read deadline.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum lingering drain after an error reply so clients read the status cleanly on Windows.
+const LINGER_TIMEOUT: Duration = Duration::from_millis(250);
+const LINGER_LIMIT: usize = 2 << 20;
+/// Maximum total bytes for the request line, headers and `\r\n\r\n`.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum number of HTTP headers accepted per request.
+const MAX_HEADERS: usize = 64;
+/// Maximum body size `api::get` will read from a loopback service reply.
+const MAX_CLIENT_REPLY: u64 = 16 << 20;
+
+const BUSY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 21\r\nConnection: close\r\n\r\ntoo many connections\n";
+
+struct ApiContext {
+    hosts: [String; 3],
+    shared: Arc<Mutex<Snapshot>>,
+    history: Arc<Mutex<History>>,
+    games: Arc<Mutex<Vec<Session>>>,
+    frames: SyncSender<Event>,
+    stop: &'static AtomicBool,
+}
+
+struct Pool {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+    ctx: Arc<ApiContext>,
+}
+
+struct PoolState {
+    pending: VecDeque<TcpStream>,
+    busy: usize,
+    workers: usize,
+}
+
+impl Pool {
+    fn new(ctx: Arc<ApiContext>) -> Arc<Pool> {
+        Arc::new(Pool {
+            state: Mutex::new(PoolState { pending: VecDeque::new(), busy: 0, workers: 0 }),
+            ready: Condvar::new(),
+            ctx,
+        })
+    }
+
+    fn dispatch(self: &Arc<Pool>, stream: TcpStream) {
+        let spawn_worker = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.busy + st.pending.len() >= MAX_CONNECTIONS {
+                drop(st);
+                reject_busy(stream);
+                return;
+            }
+            st.pending.push_back(stream);
+            let need = st.busy + st.pending.len() > st.workers && st.workers < MAX_CONNECTIONS;
+            if need {
+                st.workers += 1;
+            }
+            self.ready.notify_one();
+            need
+        };
+        if spawn_worker {
+            let pool = Arc::clone(self);
+            if std::thread::Builder::new().name("api-worker".into()).spawn(move || pool.worker()).is_err() {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.workers = st.workers.saturating_sub(1);
+                if st.workers == 0 {
+                    if let Some(s) = st.pending.pop_back() {
+                        drop(st);
+                        reject_busy(s);
+                    }
+                }
+            }
+        }
+    }
+
+    fn worker(self: Arc<Pool>) {
+        struct BusyGuard<'a>(&'a Pool);
+        impl Drop for BusyGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.busy = st.busy.saturating_sub(1);
+            }
+        }
+        loop {
+            let stream = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while st.pending.is_empty() {
+                    st = self.ready.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                let s = st.pending.pop_front().unwrap();
+                st.busy += 1;
+                s
+            };
+            let _guard = BusyGuard(&self);
+            if let Err(e) = handle_connection(stream, &self.ctx) {
+                if !e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| matches!(io.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe))
+                {
+                    eprintln!("api: {e:#}");
+                }
+            }
+        }
+    }
+}
+
+fn drain_nonblocking(stream: &mut TcpStream, limit: usize) {
+    let _ = stream.set_nonblocking(true);
+    let mut sink = [0u8; 2048];
+    let mut total = 0;
+    while total < limit {
+        match stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+}
+
+fn reject_busy(mut stream: TcpStream) {
+    drain_nonblocking(&mut stream, 4096);
+    let _ = stream.write(BUSY_RESPONSE);
+    let _ = stream.shutdown(Shutdown::Write);
+    drain_nonblocking(&mut stream, 4096);
+}
 
 pub fn spawn(
     listen: &str,
@@ -33,105 +167,436 @@ pub fn spawn(
     frames: SyncSender<Event>,
     stop: &'static AtomicBool,
 ) -> Result<()> {
+    spawn_on(listen, shared, history, games, frames, stop)?;
+    Ok(())
+}
+
+fn spawn_on(
+    listen: &str,
+    shared: Arc<Mutex<Snapshot>>,
+    history: Arc<Mutex<History>>,
+    games: Arc<Mutex<Vec<Session>>>,
+    frames: SyncSender<Event>,
+    stop: &'static AtomicBool,
+) -> Result<SocketAddr> {
     let addr: SocketAddr = listen.parse().with_context(|| format!("api listen {listen:?} is not ip:port"))?;
     if !addr.ip().is_loopback() {
         bail!("api listen must be a loopback address; {listen} would expose the devices to the network");
     }
-    let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {listen}: {e}"))?;
-    let hosts = [format!("127.0.0.1:{}", addr.port()), format!("localhost:{}", addr.port()), format!("[::1]:{}", addr.port())];
+    let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {listen}"))?;
+    let bound = listener.local_addr().unwrap_or(addr);
+    let ctx = Arc::new(ApiContext {
+        hosts: [
+            format!("127.0.0.1:{}", bound.port()),
+            format!("localhost:{}", bound.port()),
+            format!("[::1]:{}", bound.port()),
+        ],
+        shared,
+        history,
+        games,
+        frames,
+        stop,
+    });
+    let pool = Pool::new(ctx);
     std::thread::Builder::new().name("api".into()).spawn(move || {
-        for req in server.incoming_requests() {
-            if let Err(e) = handle(req, &hosts, &shared, &history, &games, &frames, stop) {
-                eprintln!("api: {e:#}");
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(stream) => pool.dispatch(stream),
+                Err(e) => {
+                    eprintln!("api: accept: {e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     })?;
+    Ok(bound)
+}
+
+struct RawRequest {
+    method: String,
+    target: String,
+    version: String,
+    headers: Vec<(String, String)>,
+    body_prefix: Vec<u8>,
+}
+
+impl RawRequest {
+    fn headers<'a>(&'a self, name: &'static str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+enum ReadHead {
+    Ok(RawRequest),
+    Empty,
+    Timeout,
+    TooLarge,
+    BadRequest(&'static str),
+    UnsupportedVersion,
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+}
+
+fn is_token_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn linger_drain(stream: &mut TcpStream) {
+    let deadline = Instant::now() + LINGER_TIMEOUT;
+    let mut sink = [0u8; 8192];
+    let mut total = 0;
+    while total < LINGER_LIMIT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn read_head(stream: &mut TcpStream) -> std::io::Result<ReadHead> {
+    let first_deadline = Instant::now() + FIRST_BYTE_TIMEOUT;
+    let mut deadline = Instant::now() + READ_TIMEOUT;
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        let target = if buf.is_empty() { first_deadline } else { deadline };
+        let remaining = target.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(ReadHead::Timeout);
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let cap = (MAX_HEADER_BYTES - buf.len()).min(tmp.len());
+        if cap == 0 {
+            return Ok(ReadHead::TooLarge);
+        }
+        let prev_len = buf.len();
+        let n = match stream.read(&mut tmp[..cap]) {
+            Ok(0) => return Ok(if buf.is_empty() { ReadHead::Empty } else { ReadHead::BadRequest("truncated request") }),
+            Ok(n) => n,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if is_timeout(e) => return Ok(ReadHead::Timeout),
+            Err(e) => return Err(e),
+        };
+        if prev_len == 0 {
+            deadline = Instant::now() + READ_TIMEOUT;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        let start = prev_len.saturating_sub(3);
+        if let Some(rel) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break start + rel;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Ok(ReadHead::TooLarge);
+        }
+    };
+
+    let head = match std::str::from_utf8(&buf[..header_end]) {
+        Ok(s) => s,
+        Err(_) => return Ok(ReadHead::BadRequest("request headers are not UTF-8")),
+    };
+    let mut lines = head.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return Ok(ReadHead::BadRequest("missing request line"));
+    };
+    if req_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Ok(ReadHead::BadRequest("invalid request line"));
+    }
+    let mut parts = req_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Ok(ReadHead::BadRequest("malformed request line"));
+    };
+    if method.is_empty() || !method.bytes().all(is_token_byte) || !target.starts_with('/') {
+        return Ok(ReadHead::BadRequest("invalid method or target"));
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Ok(ReadHead::UnsupportedVersion);
+    }
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if headers.len() >= MAX_HEADERS {
+            return Ok(ReadHead::TooLarge);
+        }
+        if line.starts_with([' ', '\t']) {
+            return Ok(ReadHead::BadRequest("folded headers are not supported"));
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Ok(ReadHead::BadRequest("malformed header"));
+        };
+        if name.is_empty() || !name.bytes().all(is_token_byte) {
+            return Ok(ReadHead::BadRequest("invalid header name"));
+        }
+        if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Ok(ReadHead::BadRequest("invalid header value"));
+        }
+        headers.push((name.to_string(), value.trim_matches([' ', '\t']).to_string()));
+    }
+
+    let body_prefix = buf[header_end + 4..].to_vec();
+    Ok(ReadHead::Ok(RawRequest {
+        method: method.to_string(),
+        target: target.to_string(),
+        version: version.to_string(),
+        headers,
+        body_prefix,
+    }))
+}
+
+fn read_exact_body(stream: &mut TcpStream, prefix: &[u8], expected: usize) -> std::io::Result<std::result::Result<Vec<u8>, &'static str>> {
+    let mut body = Vec::with_capacity(expected);
+    let take_prefix = prefix.len().min(expected);
+    body.extend_from_slice(&prefix[..take_prefix]);
+    if body.len() == expected {
+        return Ok(Ok(body));
+    }
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let mut chunk = [0u8; 8192];
+    while body.len() < expected {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Err("timeout"));
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(READ_TIMEOUT)));
+        let want = (expected - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => return Ok(Err("eof")),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if is_timeout(e) => return Ok(Err("timeout")),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Ok(body))
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        421 => "Misdirected Request",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Error",
+    }
+}
+
+fn write_response(stream: &mut TcpStream, status: u16, content_type: Option<&str>, body: &[u8], no_store: bool) -> Result<()> {
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", reason_phrase(status));
+    if let Some(ct) = content_type {
+        head.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if no_store {
+        head.push_str("Cache-Control: no-store\r\n");
+    }
+    head.push_str("X-Content-Type-Options: nosniff\r\n");
+    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    stream.write_all(head.as_bytes())?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    let _ = stream.shutdown(Shutdown::Write);
+    if status >= 400 {
+        // Linger briefly so clients still uploading a body (e.g. a 1.6 MB LCD frame
+        // rejected with 409/415) finish or close cleanly instead of hitting a Windows
+        // TCP RST before reading the error status.
+        linger_drain(stream);
+    }
     Ok(())
 }
 
-fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
-    req.headers().iter().find(|h| h.field.equiv(name)).map(|h| h.value.as_str())
+fn write_empty(stream: &mut TcpStream, status: u16) -> Result<()> {
+    write_response(stream, status, None, &[], false)
 }
 
-fn handle(
-    mut req: Request,
-    hosts: &[String],
-    shared: &Mutex<Snapshot>,
-    history: &Mutex<History>,
-    games: &Mutex<Vec<Session>>,
-    frames: &SyncSender<Event>,
-    stop: &AtomicBool,
-) -> Result<()> {
+fn write_text(stream: &mut TcpStream, status: u16, msg: &str) -> Result<()> {
+    write_response(stream, status, Some("text/plain; charset=utf-8"), msg.as_bytes(), false)
+}
+
+fn respond_json<T: Serialize>(stream: &mut TcpStream, v: &T) -> Result<()> {
+    let body = serde_json::to_vec(v)?;
+    write_response(stream, 200, Some("application/json"), &body, true)
+}
+
+fn handle_connection(mut stream: TcpStream, ctx: &ApiContext) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+
+    let req = match read_head(&mut stream) {
+        Ok(ReadHead::Ok(req)) => req,
+        Ok(ReadHead::Empty) => return Ok(()),
+        Ok(ReadHead::Timeout) => {
+            let _ = write_empty(&mut stream, 408);
+            return Ok(());
+        }
+        Ok(ReadHead::TooLarge) => return write_empty(&mut stream, 431),
+        Ok(ReadHead::BadRequest(msg)) => return write_text(&mut stream, 400, msg),
+        Ok(ReadHead::UnsupportedVersion) => return write_empty(&mut stream, 505),
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    handle_request(&mut stream, &req, ctx)
+}
+
+fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) -> Result<()> {
+    let hosts = &ctx.hosts;
     // A Host check stops DNS rebinding: a web page cannot reach this server under its
-    // own domain name.
-    if !header(&req, "Host").is_some_and(|h| hosts.iter().any(|ok| ok.eq_ignore_ascii_case(h))) {
-        return Ok(req.respond(Response::empty(421))?);
+    // own domain name. Reject duplicate Host headers outright.
+    let mut host_headers = req.headers("Host");
+    let host = host_headers.next();
+    if host_headers.next().is_some() {
+        return write_text(stream, 400, "duplicate Host header");
+    }
+    if !host.is_some_and(|h| hosts.iter().any(|ok| ok.eq_ignore_ascii_case(h))) {
+        return write_empty(stream, 421);
     }
     // Nor does a page on the web get to ask at all: a browser says where a request
-    // comes from, and programs on this PC say nothing.
-    if from_another_site(header(&req, "Origin"), header(&req, "Sec-Fetch-Site"), hosts) {
+    // comes from, and programs on this PC say nothing. Check every header, not only the first.
+    let bad_origin = req.headers("Origin").any(|o| from_another_site(Some(o), None, hosts));
+    let bad_fetch = req.headers("Sec-Fetch-Site").any(|s| from_another_site(None, Some(s), hosts));
+    if bad_origin || bad_fetch {
         // Someone who followed a link here reads this in their browser.
         let msg = "camless's local API does not answer web pages. To see this address, type it into the address bar.";
-        return Ok(req.respond(Response::from_string(msg).with_status_code(403))?);
+        return write_text(stream, 403, msg);
     }
-    let snapshot = || shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let url = req.url().to_string();
-    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    match (req.method(), path) {
-        (Method::Get, "/v1/monitoring") => respond_json(req, &monitoring(&snapshot())),
-        (Method::Get, "/v1/status") => respond_json(req, &snapshot().status),
-        (Method::Get, "/v1/history") => {
+
+    let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
+    match (req.method.as_str(), path) {
+        ("GET", "/v1/monitoring") => {
+            let snap = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            respond_json(stream, &monitoring(&snap))
+        }
+        ("GET", "/v1/status") => {
+            let status = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).status.clone();
+            respond_json(stream, &status)
+        }
+        ("GET", "/v1/history") => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             let (from, to, ids) = match history_query(query, now) {
                 Ok(q) => q,
-                Err(msg) => return Ok(req.respond(Response::from_string(msg).with_status_code(400))?),
+                Err(msg) => return write_text(stream, 400, &msg),
             };
-            let range = history::query(history, now, from, to, ids.as_deref());
-            respond_json(req, &range)
+            let range = history::query(&ctx.history, now, from, to, ids.as_deref());
+            respond_json(stream, &range)
         }
-        (Method::Get, "/v1/games") => {
-            let sessions: Vec<Session> = games.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().cloned().collect();
-            respond_json(req, &json!({ "sessions": sessions }))
+        ("GET", "/v1/games") => {
+            let sessions: Vec<Session> = ctx.games.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().cloned().collect();
+            respond_json(stream, &json!({ "sessions": sessions }))
         }
-        (Method::Post, "/v1/stop") => {
+        ("POST", "/v1/stop") => {
             // A web page cannot send JSON here without a preflight, which this server
             // never approves, so only programs on this PC can stop the service.
-            if header(&req, "Content-Type").and_then(|c| c.split(';').next()).map(str::trim) != Some("application/json") {
-                return Ok(req.respond(Response::from_string("Content-Type must be application/json").with_status_code(415))?);
+            let mut cts = req.headers("Content-Type");
+            let ct = cts.next();
+            if cts.next().is_some()
+                || !ct.and_then(|c| c.split(';').next()).map(str::trim).is_some_and(|m| m.eq_ignore_ascii_case("application/json"))
+            {
+                return write_text(stream, 415, "Content-Type must be application/json");
             }
-            stop.store(true, Ordering::SeqCst);
-            Ok(req.respond(Response::empty(202))?)
+            if let Some(len) = req.headers("Content-Length").next().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n <= 4096) {
+                if let Ok(Err("timeout")) = read_exact_body(stream, &req.body_prefix, len) {
+                    let _ = write_empty(stream, 408);
+                    return Ok(());
+                }
+            }
+            ctx.stop.store(true, Ordering::SeqCst);
+            write_empty(stream, 202)
         }
-        (Method::Post, "/v1/lcd/frame") => {
+        ("POST", "/v1/lcd/frame") => {
             // Browsers cannot send this content type cross-site without a preflight,
             // which this server never approves.
-            if header(&req, "Content-Type") != Some("application/octet-stream") {
-                return Ok(req.respond(Response::from_string("Content-Type must be application/octet-stream").with_status_code(415))?);
+            let mut cts = req.headers("Content-Type");
+            let ct = cts.next();
+            if cts.next().is_some() || ct != Some("application/octet-stream") {
+                return write_text(stream, 415, "Content-Type must be application/octet-stream");
             }
-            let Some((device, width, height)) = snapshot().frame_target else {
-                return Ok(req.respond(Response::from_string("no connected LCD is in frames mode").with_status_code(409))?);
+            let Some((device, width, height)) = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).frame_target.clone() else {
+                return write_text(stream, 409, "no connected LCD is in frames mode");
             };
-            let pixels = usize::from(width) * usize::from(height);
-            let mut body = Vec::with_capacity(pixels * 4);
-            req.as_reader().take(pixels as u64 * 4 + 1).read_to_end(&mut body)?;
+            if req.headers("Transfer-Encoding").next().is_some() {
+                return write_text(stream, 400, "Transfer-Encoding is not supported");
+            }
+            let mut cl_headers = req.headers("Content-Length");
+            let Some(cl_raw) = cl_headers.next() else {
+                return write_text(stream, 411, "Content-Length is required");
+            };
+            if cl_headers.next().is_some() {
+                return write_text(stream, 400, "duplicate Content-Length header");
+            }
+            let Ok(content_len) = cl_raw.parse::<usize>().ok().filter(|_| cl_raw.bytes().all(|b| b.is_ascii_digit())).ok_or(()) else {
+                return write_text(stream, 400, "invalid Content-Length");
+            };
+            let pixels = usize::from(width).saturating_mul(usize::from(height));
+            let max_bytes = pixels.saturating_mul(4);
+            if content_len > max_bytes {
+                let msg = format!("{content_len} bytes; a {width}×{height} frame is at most {max_bytes} bytes");
+                return write_text(stream, 413, &msg);
+            }
+            if content_len != pixels * 4 && content_len != pixels * 2 {
+                let msg = format!("{content_len} bytes; a {width}×{height} frame is {} (RGBA) or {} (RGB565 BE)", pixels * 4, pixels * 2);
+                return write_text(stream, 400, &msg);
+            }
+            if req.version == "HTTP/1.1"
+                && req.body_prefix.is_empty()
+                && req.headers("Expect").any(|v| v.eq_ignore_ascii_case("100-continue"))
+            {
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = stream.flush();
+            }
+            let body = match read_exact_body(stream, &req.body_prefix, content_len)? {
+                Ok(b) => b,
+                Err("timeout") => {
+                    let _ = write_empty(stream, 408);
+                    return Ok(());
+                }
+                Err(_) => {
+                    let msg = format!("truncated frame; a {width}×{height} frame is {} (RGBA) or {} (RGB565 BE)", pixels * 4, pixels * 2);
+                    return write_text(stream, 400, &msg);
+                }
+            };
             let pixels = match body.len() {
                 n if n == pixels * 4 => q565::rgb565_from_rgba(&body),
                 n if n == pixels * 2 => body.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])).collect(),
                 n => {
                     let msg = format!("{n} bytes; a {width}×{height} frame is {} (RGBA) or {} (RGB565 BE)", pixels * 4, pixels * 2);
-                    return Ok(req.respond(Response::from_string(msg).with_status_code(400))?);
+                    return write_text(stream, 400, &msg);
                 }
             };
             // Encoded here, so the cooling loop only has to send it.
-            let code = match frames.try_send(Event::Frame { device, q565: q565::encode(width, height, &pixels) }) {
+            let code = match ctx.frames.try_send(Event::Frame { device, q565: q565::encode(width, height, &pixels) }) {
                 Ok(()) => 202,
                 // The device is still busy with earlier frames; the client should slow down.
                 Err(TrySendError::Full(_)) => 429,
                 Err(TrySendError::Disconnected(_)) => 503,
             };
-            Ok(req.respond(Response::empty(code))?)
+            write_empty(stream, code)
         }
-        _ => Ok(req.respond(Response::empty(404))?),
+        _ => write_empty(stream, 404),
     }
 }
 
@@ -149,11 +614,21 @@ fn from_another_site(origin: Option<&str>, fetch_site: Option<&str>, hosts: &[St
 /// running service, the way the app asks it.
 pub fn get(addr: &str, path: &str) -> Result<String> {
     let sock: SocketAddr = addr.parse().with_context(|| format!("{addr:?} is not ip:port"))?;
+    if !sock.ip().is_loopback() {
+        bail!("api address {addr} is not a loopback address");
+    }
+    if path.contains(['\r', '\n']) {
+        bail!("invalid api path");
+    }
     let mut s = TcpStream::connect_timeout(&sock, Duration::from_millis(500)).context("nothing answers")?;
     s.set_read_timeout(Some(Duration::from_secs(3)))?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(s, "GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf)?;
+    s.take(MAX_CLIENT_REPLY + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_CLIENT_REPLY {
+        bail!("reply is larger than {} MB", MAX_CLIENT_REPLY >> 20);
+    }
     let text = String::from_utf8(buf).context("reply is not UTF-8")?;
     let (head, body) = text.split_once("\r\n\r\n").context("malformed reply")?;
     let code = head.split_whitespace().nth(1).unwrap_or_default();
@@ -213,13 +688,6 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn respond_json<T: Serialize>(req: Request, v: &T) -> Result<()> {
-    let res = Response::from_string(serde_json::to_string(v)?)
-        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
-    Ok(req.respond(res)?)
 }
 
 /// f32 readings, rounded so they serialize as 59.1 rather than 59.099998474.
@@ -307,5 +775,222 @@ mod tests {
         assert!(other(Some("http://localhost:8080"), None));
         assert!(other(Some("https://127.0.0.1:30641"), None));
         assert!(other(Some("null"), None));
+    }
+
+    fn start_test_api(
+        frame_target: Option<(&str, u16, u16)>,
+    ) -> (SocketAddr, std::sync::mpsc::Receiver<Event>, &'static AtomicBool) {
+        let mut snap = Snapshot::default();
+        snap.status.version = "test".into();
+        snap.frame_target = frame_target.map(|(d, w, h)| (d.to_string(), w, h));
+        let shared = Arc::new(Mutex::new(snap));
+        let history = Arc::new(Mutex::new(History::new(None)));
+        let games = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let addr = spawn_on("127.0.0.1:0", shared, history, games, tx, stop).unwrap();
+        (addr, rx, stop)
+    }
+
+    fn raw_exchange(addr: SocketAddr, req: &[u8]) -> (u16, String, String) {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        if !req.is_empty() {
+            if let Err(e) = s.write_all(req) {
+                if !matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe) {
+                    panic!("write failed: {e:?}");
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) && !buf.is_empty() => break,
+                Err(e) => panic!("read failed: {e:?}"),
+            }
+        }
+        let text = String::from_utf8(buf).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").expect("HTTP response with headers");
+        let code: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (code, head.to_string(), body.to_string())
+    }
+
+    #[test]
+    fn host_origin_and_security_headers_are_enforced() {
+        let (addr, _rx, _stop) = start_test_api(None);
+        let host = addr.to_string();
+
+        // Valid GET /v1/status includes nosniff, no-store, and Connection: close.
+        let (code, head, body) = raw_exchange(addr, format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes());
+        assert_eq!(code, 200);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert!(head.contains("Cache-Control: no-store"), "{head}");
+        assert!(head.contains("Connection: close"), "{head}");
+        assert!(body.contains("\"version\":\"test\""), "{body}");
+
+        // Valid GET /v1/history returns JSON with security headers.
+        let (code, head, body) = raw_exchange(addr, format!("GET /v1/history?span=600 HTTP/1.1\r\nHost: LOCALHOST:{}\r\n\r\n", addr.port()).as_bytes());
+        assert_eq!(code, 200);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert!(head.contains("Cache-Control: no-store"), "{head}");
+        assert!(body.contains("\"series\""), "{body}");
+
+        // Foreign or missing Host gets 421.
+        let (code, head, _) = raw_exchange(addr, b"GET /v1/status HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        assert_eq!(code, 421);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        let (code, _, _) = raw_exchange(addr, b"GET /v1/status HTTP/1.1\r\n\r\n");
+        assert_eq!(code, 421);
+
+        // Duplicate Host headers are rejected even when the first matches.
+        let (code, head, _) = raw_exchange(addr, format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\nHost: evil.example\r\n\r\n").as_bytes());
+        assert_eq!(code, 400);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+
+        // Second Origin or Sec-Fetch-Site header from another site is still rejected with 403.
+        let (code, head, _) = raw_exchange(
+            addr,
+            format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nOrigin: https://evil.example\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(code, 403);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+
+        let (code, _, _) = raw_exchange(
+            addr,
+            format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(code, 403);
+    }
+
+    #[test]
+    fn stalled_clients_do_not_block_status_or_stop() {
+        let (addr, _rx, stop) = start_test_api(Some(("kraken", 4, 4)));
+        let host = addr.to_string();
+
+        // Open two slowloris connections: one partial header, one POST withholding its frame body.
+        let mut partial = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        partial.write_all(b"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1").unwrap();
+
+        let mut withheld = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        withheld
+            .write_all(
+                format!(
+                    "POST /v1/lcd/frame HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nContent-Length: 64\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+        // A concurrent GET /v1/status and POST /v1/stop still answer right away.
+        let started = Instant::now();
+        let body = get(&host, "/v1/status").unwrap();
+        assert!(body.contains("\"version\":\"test\""));
+        assert!(started.elapsed() < Duration::from_secs(1), "status was stalled: {:?}", started.elapsed());
+
+        let (code, head, _) = raw_exchange(
+            addr,
+            format!("POST /v1/stop HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes(),
+        );
+        assert_eq!(code, 202);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        assert!(stop.load(Ordering::SeqCst));
+
+        drop(partial);
+        drop(withheld);
+    }
+
+    #[test]
+    fn lcd_frame_validates_length_encoding_and_accepts_frames() {
+        let (addr, rx, _stop) = start_test_api(Some(("kraken", 2, 2)));
+        let host = addr.to_string();
+
+        // Missing Content-Length -> 411.
+        let (code, _, _) = raw_exchange(
+            addr,
+            format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(code, 411);
+
+        // Chunked Transfer-Encoding -> 400.
+        let (code, _, _) = raw_exchange(
+            addr,
+            format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .as_bytes(),
+        );
+        assert_eq!(code, 400);
+
+        // Oversized Content-Length -> 413.
+        let (code, _, _) = raw_exchange(
+            addr,
+            format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(code, 413);
+
+        // Wrong content type -> 415.
+        let (code, _, _) = raw_exchange(
+            addr,
+            format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(code, 415);
+
+        // Valid RGBA frame (2x2x4 = 16 bytes) -> 202 and queues Event::Frame.
+        let mut req = format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nContent-Length: 16\r\n\r\n").into_bytes();
+        req.extend_from_slice(&[0xff; 16]);
+        let (code, head, _) = raw_exchange(addr, &req);
+        assert_eq!(code, 202);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        let Event::Frame { device, q565 } = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(device, "kraken");
+        assert!(!q565.is_empty());
+
+        // Valid RGB565 BE frame (2x2x2 = 8 bytes) -> 202.
+        let mut req565 = format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nContent-Length: 8\r\n\r\n").into_bytes();
+        req565.extend_from_slice(&[0x12; 8]);
+        let (code, _, _) = raw_exchange(addr, &req565);
+        assert_eq!(code, 202);
+        let (code, _, _) = raw_exchange(addr, &req565);
+        assert_eq!(code, 202);
+        // Third queued frame before receiver drains -> 429 Too Many Requests.
+        let (code, _, _) = raw_exchange(addr, &req565);
+        assert_eq!(code, 429);
+        let _ = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn oversized_headers_and_pool_saturation_are_rejected() {
+        let (addr, _rx, _stop) = start_test_api(None);
+        let host = addr.to_string();
+
+        // Headers past MAX_HEADER_BYTES get 431.
+        let big = format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\nX-Pad: {}\r\n\r\n", "a".repeat(MAX_HEADER_BYTES + 64));
+        let (code, head, _) = raw_exchange(addr, big.as_bytes());
+        assert_eq!(code, 431);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+
+        // Saturate all MAX_CONNECTIONS slots with stalled clients; the next gets 503 immediately.
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            s.write_all(b"GET /v1/status HTTP/1.1\r\n").unwrap();
+            held.push(s);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        // reject_busy answers immediately on accept; do not race a client write
+        // against the server's close, which turns into a TCP RST on Windows.
+        let (code, head, _) = raw_exchange(addr, &[]);
+        assert_eq!(code, 503);
+        assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
+        drop(held);
+    }
+
+    #[test]
+    fn client_get_refuses_non_loopback() {
+        let err = get("8.8.8.8:80", "/v1/status").unwrap_err().to_string();
+        assert!(err.contains("loopback"), "{err}");
     }
 }

@@ -86,7 +86,7 @@ pub mod os {
     use std::ffi::CString;
     use std::fs::{self, File, TryLockError};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::sync::Mutex;
 
     /// The `name` of the hwmon drivers for Super I/O chips, by prefix: Nuvoton and
@@ -286,18 +286,62 @@ pub mod os {
         enable.with_file_name(name.trim_end_matches("_enable"))
     }
 
+    /// Verifies `enable` loaded from `taken-fans` is under `sysfs_root` (`/sys` in
+    /// production), contains no `..` components, and names a `pwm<N>_enable` file.
+    fn is_safe_sysfs_enable(enable: &Path, sysfs_root: &Path) -> bool {
+        if !enable.is_absolute() || enable.components().any(|c| matches!(c, Component::ParentDir)) {
+            return false;
+        }
+        if enable == sysfs_root || !enable.starts_with(sysfs_root) {
+            return false;
+        }
+        let valid_name = enable
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("pwm")?.strip_suffix("_enable"))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_name {
+            return false;
+        }
+        if let Ok(canon_root) = fs::canonicalize(sysfs_root) {
+            if let Ok(canon_enable) = fs::canonicalize(enable) {
+                if canon_enable == canon_root || !canon_enable.starts_with(&canon_root) {
+                    return false;
+                }
+            } else {
+                if fs::symlink_metadata(enable).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return false;
+                }
+                if let Some(parent) = enable.parent() {
+                    if let Ok(canon_parent) = fs::canonicalize(parent) {
+                        if canon_parent != canon_root && !canon_parent.starts_with(&canon_root) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Gives back the headers nobody has: a crashed camless's, and this one's that a
     /// chip it closed did not take back. Whatever the settings say now: a header
     /// left at a duty does not speed up when it gets hot.
     pub fn hand_back_abandoned() {
-        hand_back_abandoned_in(&taken_file());
+        hand_back_abandoned_in(&taken_file(), Path::new("/sys"));
     }
 
-    fn hand_back_abandoned_in(file: &Path) {
+    fn hand_back_abandoned_in(file: &Path, sysfs_root: &Path) {
+        if !file.exists() {
+            return;
+        }
         let _ = with_taken(file, |all| {
             all.retain(|enable, b| {
                 if held(enable) {
                     return true;
+                }
+                if !is_safe_sysfs_enable(enable, sysfs_root) {
+                    return false;
                 }
                 // The same chip still: `hwmonN` can name another device after the
                 // driver is loaded again.
@@ -386,10 +430,10 @@ pub mod os {
 
     impl Board {
         pub fn open(found: &Found, name: String) -> Result<Board> {
-            Board::open_at(found, name, taken_file())
+            Board::open_at(found, name, taken_file(), Path::new("/sys"))
         }
 
-        fn open_at(found: &Found, name: String, taken: PathBuf) -> Result<Board> {
+        fn open_at(found: &Found, name: String, taken: PathBuf, sysfs_root: &Path) -> Result<Board> {
             let dir = dir(found);
             let mut headers: Vec<Header> = Vec::new();
             let mut locked = None;
@@ -425,7 +469,7 @@ pub mod os {
             }
             // Headers a camless that stopped without handing them back had taken go
             // back; one that does not stays this one's, to try again.
-            hand_back_abandoned_in(&taken);
+            hand_back_abandoned_in(&taken, sysfs_root);
             let adopted = with_taken(&taken, |all| {
                 for h in &mut headers {
                     h.before = all.get(&h.enable).cloned();
@@ -616,7 +660,7 @@ pub mod os {
                 ]
             );
             assert_eq!(headers(&a), [1, 2, 7]);
-            let f71 = Board::open_at(&found[0], "Motherboard".into(), root.join("taken-fans")).unwrap();
+            let f71 = Board::open_at(&found[0], "Motherboard".into(), root.join("taken-fans"), &root).unwrap();
             assert_eq!(f71.describe().fans.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["fan1", "fan3"]);
             drop(f71);
             // The graphics card's fans are gpu.rs's, found the same way.
@@ -631,7 +675,7 @@ pub mod os {
             let dir = chip(&root, "hwmon2", "nct6798", "nct6775.656", "platform", &[1, 2]);
             fs::write(dir.join("fan2_label"), "CPU_FAN\n").unwrap();
             let taken = root.join("taken-fans");
-            let mut b = Board::open_at(&found_at(&dir), "Motherboard (nct6798)".into(), taken.clone()).unwrap();
+            let mut b = Board::open_at(&found_at(&dir), "Motherboard (nct6798)".into(), taken.clone(), &root).unwrap();
             let names: Vec<_> = b.describe().fans.iter().map(|f| (f.id.clone(), f.name.clone())).collect();
             assert_eq!(names, [("fan1".to_string(), "Fan 1".to_string()), ("fan2".to_string(), "CPU_FAN".to_string())]);
             let r = b.poll().unwrap();
@@ -659,7 +703,7 @@ pub mod os {
         fn a_header_without_a_curve_goes_back_to_the_bios() {
             let root = tmp("unused");
             let dir = chip(&root, "hwmon2", "nct6798", "nct6775.656", "platform", &[1, 2]);
-            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans")).unwrap();
+            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans"), &root).unwrap();
             b.set_duties(&[("fan1", 60), ("fan2", 60)]).unwrap();
             b.release_unused(&["fan2"]).unwrap();
             assert_eq!(read(&dir.join("pwm1_enable")).unwrap(), "5");
@@ -681,7 +725,7 @@ pub mod os {
             let root = tmp("crash");
             let dir = chip(&root, "hwmon2", "nct6798", "nct6775.656", "platform", &[1, 2]);
             let taken = root.join("state").join("taken-fans");
-            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone()).unwrap();
+            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone(), &root).unwrap();
             b.set_duties(&[("fan2", 30)]).unwrap();
             // Killed: no Drop, the header stays manual, and the camless that took it
             // is gone.
@@ -691,14 +735,14 @@ pub mod os {
             // The process ends: its lock and its open chips go with it.
             hold(&dir.join("pwm2_enable"), false);
             TAKEN.lock().unwrap().as_mut().unwrap().remove(&taken);
-            let b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone()).unwrap();
+            let b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone(), &root).unwrap();
             assert_eq!(read(&dir.join("pwm2_enable")).unwrap(), "5");
             assert!(!taken.exists());
             drop(b);
             // From another boot, the file says nothing: the BIOS set the chip again.
             fs::create_dir_all(taken.parent().unwrap()).unwrap();
             fs::write(&taken, format!("another boot\n{}\t2\t0\tnct6798\n", dir.join("pwm1_enable").display())).unwrap();
-            let _b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone()).unwrap();
+            let _b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone(), &root).unwrap();
             assert_eq!(read(&dir.join("pwm1_enable")).unwrap(), "5");
             fs::remove_dir_all(&root).unwrap();
         }
@@ -708,7 +752,7 @@ pub mod os {
             let root = tmp("closed");
             let dir = chip(&root, "hwmon2", "nct6798", "nct6775.656", "platform", &[1]);
             let taken = root.join("taken-fans");
-            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone()).unwrap();
+            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone(), &root).unwrap();
             b.set_duties(&[("fan1", 20)]).unwrap();
             fs::remove_file(dir.join("pwm1_enable")).unwrap();
             fs::create_dir(dir.join("pwm1_enable")).unwrap();
@@ -718,7 +762,7 @@ pub mod os {
             assert!(taken.exists());
             fs::remove_dir(dir.join("pwm1_enable")).unwrap();
             fs::write(dir.join("pwm1_enable"), "1\n").unwrap();
-            hand_back_abandoned_in(&taken);
+            hand_back_abandoned_in(&taken, &root);
             assert_eq!(read(&dir.join("pwm1_enable")).unwrap(), "5");
             assert!(!taken.exists());
             fs::remove_dir_all(&root).unwrap();
@@ -731,14 +775,14 @@ pub mod os {
             // Reads back empty, whatever camless writes.
             fs::remove_file(dir.join("pwm1_enable")).unwrap();
             symlink("/dev/null", dir.join("pwm1_enable")).unwrap();
-            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans")).unwrap();
+            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans"), &root).unwrap();
             let e = b.set_duties(&[("fan1", 50)]).unwrap_err();
             assert!(format!("{e:#}").contains("left out"), "{e:#}");
             // Until it opens again, the board skips the header and sets the others.
             b.set_duties(&[("fan1", 50), ("fan2", 60)]).unwrap();
             assert_eq!(read(&dir.join("pwm2")), Some(raw(60).to_string()));
             drop(b);
-            let b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans")).unwrap();
+            let b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans"), &root).unwrap();
             assert_eq!(b.describe().fans.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["fan2"]);
             drop(b);
             fs::remove_dir_all(&root).unwrap();
@@ -748,7 +792,7 @@ pub mod os {
         fn a_chip_that_went_back_to_its_own_mode_is_set_manual_again() {
             let root = tmp("resume");
             let dir = chip(&root, "hwmon2", "nct6798", "nct6775.656", "platform", &[1]);
-            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans")).unwrap();
+            let mut b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans"), &root).unwrap();
             b.set_duties(&[("fan1", 50)]).unwrap();
             fs::write(dir.join("pwm1_enable"), "5\n").unwrap();
             b.set_duties(&[("fan1", 60)]).unwrap();
@@ -770,12 +814,12 @@ pub mod os {
             // Another camless holds the lock: its headers stay as they are.
             let other = File::options().create(true).truncate(false).write(true).open(taken.with_extension("lock")).unwrap();
             other.try_lock().unwrap();
-            hand_back_abandoned_in(&taken);
+            hand_back_abandoned_in(&taken, &root);
             assert_eq!(read(&dir.join("pwm1_enable")).unwrap(), "1");
-            assert!(Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone()).is_err());
+            assert!(Board::open_at(&found_at(&dir), "Motherboard".into(), taken.clone(), &root).is_err());
             // It ends.
             drop(other);
-            hand_back_abandoned_in(&taken);
+            hand_back_abandoned_in(&taken, &root);
             assert_eq!(read(&dir.join("pwm1_enable")).unwrap(), "5");
             assert!(!taken.exists());
             fs::remove_dir_all(&root).unwrap();
@@ -787,11 +831,11 @@ pub mod os {
             let dir = chip(&root, "hwmon2", "amdgpu", "0000:03:00.0", "pci", &[1]);
             let taken = root.join("taken-fans");
             fs::write(&taken, format!("{}\n{}\t5\t128\tnct6798\n", boot(), dir.join("pwm1_enable").display())).unwrap();
-            hand_back_abandoned_in(&taken);
+            hand_back_abandoned_in(&taken, &root);
             assert_eq!(read(&dir.join("pwm1_enable")).unwrap(), "5");
             assert_eq!(read(&dir.join("pwm1")).unwrap(), "128");
             fs::write(dir.join("pwm1_enable"), "2\n").unwrap();
-            hand_back_abandoned_in(&taken);
+            hand_back_abandoned_in(&taken, &root);
             assert_eq!(read(&dir.join("pwm1_enable")).unwrap(), "2", "the line is gone");
             fs::remove_dir_all(&root).unwrap();
         }
@@ -813,9 +857,38 @@ pub mod os {
             let root = tmp("refused");
             let dir = chip(&root, "hwmon2", "nct6798", "nct6775.656", "platform", &[1, 2]);
             REFUSED.lock().unwrap().get_or_insert_with(HashSet::new).insert(dir.join("pwm1_enable"));
-            let b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans")).unwrap();
+            let b = Board::open_at(&found_at(&dir), "Motherboard".into(), root.join("taken-fans"), &root).unwrap();
             assert_eq!(b.describe().fans.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["fan2"]);
             drop(b);
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
+        fn hand_back_abandoned_skips_lock_when_taken_file_is_absent() {
+            let root = tmp("nolock");
+            let state = root.join("state");
+            let taken = state.join("taken-fans");
+            hand_back_abandoned_in(&taken, Path::new("/sys"));
+            assert!(!state.exists(), "must not create state dir when no taken-fans exists");
+            assert!(!taken.with_extension("lock").exists(), "must not create lock file");
+        }
+
+        #[test]
+        fn hand_back_abandoned_refuses_paths_outside_sysfs_or_with_parent_dir() {
+            let root = tmp("unsafepath");
+            let dir = chip(&root, "hwmon2", "nct6798", "nct6775.656", "platform", &[1]);
+            fs::write(dir.join("pwm1_enable"), "1\n").unwrap();
+            let taken = root.join("taken-fans");
+            let outside = dir.join("pwm1_enable");
+            let traversal = PathBuf::from("/sys/..").join(outside.strip_prefix("/").unwrap());
+            fs::write(
+                &taken,
+                format!("{}\n{}\t5\t128\tnct6798\n{}\t5\t128\tnct6798\n", boot(), outside.display(), traversal.display()),
+            )
+            .unwrap();
+            hand_back_abandoned_in(&taken, Path::new("/sys"));
+            assert_eq!(read(&outside).unwrap(), "1", "must not write outside /sys");
+            assert!(!taken.exists(), "invalid entries should be dropped");
             fs::remove_dir_all(&root).unwrap();
         }
     }
@@ -831,21 +904,27 @@ mod tests {
     fn the_fan_rule_names_the_chips_and_two_files_per_header() {
         let rules = include_str!("../../linux/72-camless-fans.rules");
         let lines: Vec<&str> = rules.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
-        // The chip's own files, and its platform device's on hwmon's old interface.
-        assert_eq!(lines.len(), 2);
+        // Super I/O on platform, amdgpu on pci, and Super I/O on hwmon's old interface.
+        assert_eq!(lines.len(), 3);
         let chips = "nct6*|w83*|it8*|f71*|f8*";
-        // The graphics card's driver (gpu.rs) has its files on the new interface.
-        let first = format!("{chips}|amdgpu");
-        for (line, attr, dir, names_are) in [(lines[0], "ATTR{name}", "/sys%p/", first.as_str()), (lines[1], "ATTRS{name}", "/sys%p/device/", chips)] {
-            assert!(line.starts_with(r#"ACTION=="add|change", SUBSYSTEM=="hwmon", "#), "{line}");
-            assert_eq!(line.contains(r#"SUBSYSTEMS=="platform""#), attr == "ATTRS{name}");
+        let expected = [
+            (lines[0], "platform", "ATTR{name}", chips, r#"\"/sys$$1\"/"#),
+            (lines[1], "pci", "ATTR{name}", "amdgpu", r#"\"/sys$$1\"/"#),
+            (lines[2], "platform", "ATTRS{name}", chips, r#"\"/sys$$1\"/device/"#),
+        ];
+        for (line, bus, attr, names_are, dir) in expected {
+            assert!(line.starts_with(&format!(r#"ACTION=="add|change", SUBSYSTEM=="hwmon", SUBSYSTEMS=="{bus}", "#)), "{line}");
             let names = line.split(&format!("{attr}==\"")).nth(1).unwrap().split('"').next().unwrap();
             assert_eq!(names, names_are);
             #[cfg(target_os = "linux")]
-            assert_eq!(names.split('|').map(|n| n.trim_end_matches('*')).collect::<Vec<_>>()[..5], os::CHIPS);
-            let files: Vec<&str> = line.split_whitespace().filter(|w| w.starts_with("/sys%p/")).collect();
+            if names_are == chips {
+                assert_eq!(names.split('|').map(|n| n.trim_end_matches('*')).collect::<Vec<_>>(), os::CHIPS);
+            }
+            let files: Vec<&str> = line.split_whitespace().filter(|w| w.starts_with(r#"\"/sys$$1\"/"#)).collect();
             assert_eq!(files, [format!("{dir}pwm[1-9]"), format!("{dir}pwm[1-9]_enable;")]);
-            assert!(line.contains("chown @USER@ $$f"));
+            assert!(line.contains(r#"chown -- @USER@ \"$$f\""#), "{line}");
+            assert!(line.ends_with(r#"_ '%p'""#), "{line}");
+            assert!(!line.contains("/sys%p"), "must pass %p as a positional arg: {line}");
         }
     }
 
