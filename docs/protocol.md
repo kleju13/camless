@@ -8,6 +8,7 @@ Wire-level notes for every device camless drives, including sources and failed e
 - **Linux drivers:** `nzxt-kraken3`, `nzxt-kraken2`, `nzxt-smart2`, liquidtux `nzxt-grid3`, `corsair-cpro`.
 - **OpenRGB / OpenLinkHub:** `NZXTHue2Controller`, `LianLiStrimerLConnectController`, `NollieController`, Corsair iCUE LINK dimming limits.
 - **[Nexus](https://github.com/hello-nexus/nexus):** `KrakenModel.cs`, `KrakenProtocol.cs`, `KrakenHub.cs`, plus `Peripherals`, `Cooling`, `Lighting` and `Conflicts` handlers for Lian Li, Asiahorse, Nollie, Corsair LINK, HYTE and iBUYPOWER.
+- **[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor)** (at `920c782`) and **[PawnIO.Modules](https://github.com/namazso/PawnIO.Modules)** 0.2.12 (`LpcIO.p`): Super I/O detection and fan tachometer registers for the motherboard fan speeds on Windows.
 - **NZXT CAM 4.76.6:** static inspection of `@nzxt/cam-core` 71.9.3 (`index.node`), `service.exe` and Electron bundles with [rea](https://github.com/morluto/rea), live Frida captures (`tools/capture/`) and CAM profile files.
 
 ## Common transport notes
@@ -303,6 +304,24 @@ All three are CDC ACM USB serial (`115200 8N1`, DTR+RTS on, exclusive open) and 
 - **Duties:** `FF DD 04 00 <port1> 00 <port2>` (`10..100`; unassigned port held at 70%).
 - **Speeds:** `FF DD 06` → `FF DD 06 01 _ <p1> 02 _ <p2>`, `rpm = 60000 / (period * 0.4)`. Valid only while LED frames stream; median-filtered (5 of last 20 readings in 200..4000 RPM within 2%).
 - **LEDs:** `FF EE 03 <port> 01 68 00` + GRB, padded to 50 LEDs (157 B) on ports 1..3 and 100 LEDs (307 B) on port 4. All 4 ports sent every poll when configured.
+
+## Motherboard fan speeds on Windows
+
+Experimental and read only (`src/drivers/superio.rs`). The board's own fan headers are on its Super I/O chip, reached through I/O ports with PawnIO's signed `LpcIO.bin`. camless reads the tachometers and sets nothing: no duty, no fan mode. It happens only when `LpcIO.bin` is next to `camless.exe`, and only when `camless report` or `camless sensors` asks.
+
+Every byte follows LibreHardwareMonitor (`LpcIO.cs`, `Nct677X.cs`, `IT87XX.cs`, `KernelDriver/PawnIo/LpcPort.cs`, `RawSuperIoRegister.cs`):
+
+- **`LpcIO` module:** `ioctl_select_slot` (0 = ports `2E/2F`, 1 = `4E/4F`), `ioctl_find_bars`, `ioctl_pio_inb`, `ioctl_pio_outb` for the keys and the monitor's ports, and `ioctl_superio_inb`, `_inw`, `_outb` for configuration registers, which do the index and the data port in one call. It allows the two configuration ports and the 8 ports of each base address the chip reports, nothing else, and keeps one chip per loaded module, so each slot loads its own copy.
+- **Once per run:** the chips are found once for as long as the service runs, as LibreHardwareMonitor does at its start. Later reads touch only the monitor's index and data ports, at most once in 10 s whoever asks. A chip is found again only when its monitor stops answering, as a Nuvoton's does when the BIOS locks it again after sleep.
+- **Always left:** a chip that was entered gets its way out even when a step in between fails.
+- **Bus lock:** every port access is inside the mutex `Global\Access_ISABUS.HTP.Method`, which LibreHardwareMonitor, FanControl and other monitoring programs take for the same ports.
+- **Nuvoton (NCT6779D, NCT6791D to NCT6799D):** enter with `87 87`, id at `20`, revision at `21`, monitor is logical device `0B` (`07`), base address at `60/61` read twice 1 ms apart, leave with `AA`. From NCT6791D on, bit `10` of register `28` locks the monitor's ports; camless clears it as LibreHardwareMonitor and Linux's `nct6775` do, the only bit it changes. Monitor index port base + 5, data base + 6, bank at register `4E`, vendor id `5CA3` (`4F` in banks `80` and `00`). Fan counts at `4B0`, `4B2`, `4B4`, `4B6`, `4B8`, `4BA`, `4CC`: `count = high << 5 | low & 1F`, `rpm = 1350000 / count`. Bank 0 is selected again after each pass.
+- **ITE (IT8613E to IT8790E):** enter with `87 01 55 55`, id word at `20`, monitor is logical device `04`, leave with `02` to both ports. Vendor id `90` or `7F` at `58`. 16-bit counts, low `0D 0E 0F 80 82 4C`, high `18 19 1A 81 83 4D`, `rpm = 1350000 / (count * 2)`; register `0C` bits 4, 5 and 2 say whether fans 4 to 6 have one.
+- **SMSC:** ITE's key ends with `55`, an SMSC chip's whole key. After an unknown id and ITE's way out camless sends `55` once more and leaves what still answers with `AA`, as LibreHardwareMonitor's `DetectSmsc` does. It reads no SMSC chip.
+- **Run on hardware:** Gigabyte B450 AORUS ELITE, IT8686E revision `02`, monitor at `0A40`. fan1 read 2273 rpm while the Kraken Elite on that header reported its pump at 2297 to 2305 rpm over USB; the empty headers read 0.
+- **Not run on hardware:** any Nuvoton chip. The N7 Z790 from #105 is expected to have one; its report will say which.
+- **Did not work:** the first run named the same board's second chip "8733, a Winbond, Nuvoton or Fintek chip". It is the IT8792E at `4E`, which the BIOS leaves in configuration mode, so it answers the id read after Nuvoton's key and then got Nuvoton's `AA`. Now an id byte of `86` or `87` after Nuvoton's key means an ITE chip already in configuration mode: at `4E` it is named and sent nothing more, at `2E` it is read as an ITE.
+- **Not read yet:** NCT668x and NCT6701D (reached another way), the second ITE chip at `4E`, IT8655E and IT8665E (need a bank write first), Fintek and older Winbond chips. camless names the chip it found and leaves it.
 
 ## Graphics card fans on Windows
 

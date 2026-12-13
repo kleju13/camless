@@ -205,7 +205,25 @@ fn sensors() -> Result<()> {
         let value = x.value.map_or("-".into(), |v| format!("{v:.1} {}", x.unit.symbol()));
         println!("  {:<10} {value:<10} {}", x.id, x.name);
     }
+    #[cfg(windows)]
+    board_fans();
     Ok(())
+}
+
+/// The motherboard's fan headers, read from its Super I/O chip. Read only.
+#[cfg(windows)]
+fn board_fans() {
+    let b = drivers::superio::snapshot();
+    println!("motherboard: {}", b.board.as_deref().unwrap_or("unnamed"));
+    for chip in &b.chips {
+        println!("  {}", chip.name);
+        for (i, rpm) in chip.fans.iter().enumerate() {
+            println!("  fan{:<7} {}", i + 1, rpm.map_or("-".into(), |r| format!("{r} rpm")));
+        }
+    }
+    for why in b.notes.iter().chain(&b.error) {
+        println!("  not read: {why}");
+    }
 }
 
 /// The config only says where the service listens and whether other brands are

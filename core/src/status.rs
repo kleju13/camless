@@ -49,6 +49,33 @@ pub struct ServiceInfo {
     pub requirements: Vec<Requirement>,
 }
 
+/// The motherboard's own fan headers as its Super I/O chip counts them, which the
+/// service reads on Windows when asked: `GET /v1/board`. Read only.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct BoardFans {
+    /// The board's maker and model, as its firmware names them.
+    #[serde(default)]
+    pub board: Option<String>,
+    /// The chips read.
+    #[serde(default)]
+    pub chips: Vec<BoardChip>,
+    /// Chips that answered and are not read, and why.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Why nothing was read, when nothing was.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One Super I/O chip's fan tachometers, in the chip's order.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct BoardChip {
+    /// The chip, its revision and where its monitor is: `NCT6798D (revision 0x2b, monitor at 0x0290)`.
+    pub name: String,
+    /// Each tachometer's rpm: 0 with nothing turning on it, none without a reading.
+    pub fans: Vec<Option<u32>>,
+}
+
 /// A program or file camless needs from elsewhere for one thing it does.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Requirement {

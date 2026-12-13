@@ -37,6 +37,7 @@ pub mod serial;
 pub mod smart_device;
 pub mod smart_device2;
 pub mod strimer;
+pub mod superio;
 pub mod umbra;
 pub mod usb;
 pub mod vendor;

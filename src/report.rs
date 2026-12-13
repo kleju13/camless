@@ -14,7 +14,7 @@ use crate::drivers::{Model, MODELS, NZXT_VID};
 #[cfg(windows)]
 use crate::sensors::{reg_dword, reg_string};
 use anyhow::Result;
-use camless_core::status::Status;
+use camless_core::status::{BoardFans, Status};
 use hidapi::HidApi;
 use nusb::transfer::EndpointType;
 use serde::Serialize;
@@ -26,6 +26,10 @@ pub const ASETEK_VID: u16 = 0x2433;
 /// What the report does to the devices. The app's dialog and the issue template say
 /// the same.
 pub const READ_ONLY: &str = "read only: standard USB descriptor reads, no commands sent to the devices";
+
+/// What the report says of its one other read, which happens only on a PC where
+/// someone put `LpcIO.bin` next to camless.exe to ask for it.
+const BOARD_READ: &str = "read only: fan speeds from the board's Super I/O chip, read because LpcIO.bin is next to camless.exe";
 
 #[derive(Serialize)]
 pub struct Report {
@@ -41,6 +45,9 @@ struct Facts {
     cpu: Option<String>,
     /// The running service's status, or why there is none.
     service: std::result::Result<Status, String>,
+    /// The motherboard's fan speeds from the service; none when it has none to
+    /// give, as on Linux, where the kernel's drivers read the chip.
+    board: Option<BoardFans>,
     /// Supported devices on the bus, for when the service does not answer.
     found: Vec<(String, &'static Model)>,
     usb: std::result::Result<Vec<Usb>, String>,
@@ -104,7 +111,10 @@ pub fn collect(api_addr: Option<&str>, other_brands: bool) -> Report {
         Some(addr) => fetch_status(addr),
         None => Err("Local API is off in the config, so the report cannot ask the service".into()),
     };
-    let mut facts = Facts { os: os_version(), cpu: crate::sensors::cpu_name(), service, found, usb, hid, secrets };
+    // 404 without `LpcIO.bin` next to the service's camless.exe, from an older service
+    // and on Linux.
+    let board = api_addr.filter(|_| service.is_ok()).and_then(|addr| serde_json::from_str(&api::get(addr, "/v1/board").ok()?).ok());
+    let mut facts = Facts { os: os_version(), cpu: crate::sensors::cpu_name(), service, board, found, usb, hid, secrets };
     scrub_facts(&mut facts);
     Report { title: title(&facts), works_title: works_title(&facts), text: render(&facts) }
 }
@@ -519,6 +529,24 @@ fn render(f: &Facts) -> String {
         }
     }
 
+    if let Some(b) = &f.board {
+        let _ = writeln!(s, "\n**Motherboard fan headers** ({BOARD_READ})");
+        if let Some(name) = &b.board {
+            let _ = writeln!(s, "- board: {name}");
+        }
+        for chip in &b.chips {
+            let fans: Vec<String> =
+                chip.fans.iter().enumerate().map(|(i, rpm)| format!("fan{} {}", i + 1, rpm.map_or("no reading".into(), |r| format!("{r} rpm")))).collect();
+            let _ = writeln!(s, "- {}: {}", chip.name, fans.join(", "));
+        }
+        for note in &b.notes {
+            let _ = writeln!(s, "- not read: {note}");
+        }
+        if let Some(e) = &b.error {
+            let _ = writeln!(s, "- not read: {e}");
+        }
+    }
+
     let _ = writeln!(s, "\n**USB descriptors** ({READ_ONLY})\n```text");
     if let Err(e) = &f.usb {
         let _ = writeln!(s, "USB devices could not be listed: {e}");
@@ -669,6 +697,10 @@ fn scrub_facts(f: &mut Facts) {
         }
         Err(e) => clean(e),
     }
+    if let Some(b) = &mut f.board {
+        b.board.iter_mut().chain(b.error.iter_mut()).chain(b.notes.iter_mut()).for_each(clean);
+        b.chips.iter_mut().for_each(|c| clean(&mut c.name));
+    }
     match &mut f.usb {
         Ok(list) => {
             for u in list {
@@ -807,7 +839,7 @@ fn mask(text: &str, marker: &str, keep_marker: bool, end: fn(char) -> bool, with
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camless_core::status::{Device, FanChannel, LcdInfo, LightChannel, PowerSource, PowerStats, Sensor, ServiceInfo, Unit};
+    use camless_core::status::{BoardChip, Device, FanChannel, LcdInfo, LightChannel, PowerSource, PowerStats, Sensor, ServiceInfo, Unit};
 
     // Rebuilt by Windows from a Kraken Elite 2024 (firmware 1.2.0) and a Control Hub,
     // read with `get_report_descriptor`.
@@ -957,6 +989,7 @@ about the table"
             os: Some("Windows 11 25H2, build 26200.9711".into()),
             cpu: Some("Example CPU".into()),
             service: Ok(status),
+            board: None,
             found: Vec::new(),
             usb: Ok(vec![
                 Usb {
@@ -1021,6 +1054,43 @@ about the table"
         assert!(text.ends_with("```\n"));
         assert_eq!(title(&f), "Hardware: NZXT H1 V2 (1e71:2015), Asetek cooler (2433:b201)");
         assert_eq!(works_title(&f), "Works: Kraken Elite (2024)");
+    }
+
+    #[test]
+    fn lists_the_motherboard_fan_speeds_the_service_read() {
+        let mut f = facts();
+        assert!(!render(&f).contains("Motherboard"), "nothing of the board without a reading from the service");
+        f.board = Some(BoardFans {
+            board: Some("NZXT N7 Z790".into()),
+            chips: vec![BoardChip {
+                name: "NCT6798D (revision 0x2b, monitor at 0x0290)".into(),
+                fans: vec![Some(1180), Some(0), None],
+            }],
+            notes: vec!["IT8792E (8733) at 4e: the board's second ITE chip, which camless does not read yet".into()],
+            error: None,
+        });
+        scrub_facts(&mut f);
+        let text = render(&f);
+        assert!(text.contains(&format!(
+            "**NZXT devices without a driver**\n- NZXT H1 V2 `1e71:2015`\n\n\
+             **Asetek devices (Asetek made the older Krakens: X31, X41, X61, X40, X60)**\n- Asetek cooler `2433:b201`\n\n\
+             **Motherboard fan headers** ({BOARD_READ})\n\
+             - board: NZXT N7 Z790\n\
+             - NCT6798D (revision 0x2b, monitor at 0x0290): fan1 1180 rpm, fan2 0 rpm, fan3 no reading\n\
+             - not read: IT8792E (8733) at 4e: the board's second ITE chip, which camless does not read yet\n\n\
+             **USB descriptors**"
+        )), "{text}");
+
+        f.board = Some(BoardFans {
+            board: Some("Example B450".into()),
+            error: Some(r"C:\Users\Bob\x: another program holds the ISA bus".into()),
+            ..BoardFans::default()
+        });
+        scrub_facts(&mut f);
+        let text = render(&f);
+        assert!(text.contains(r"- board: Example B450
+- not read: C:\Users\<user>\x: another program holds the ISA bus
+"), "{text}");
     }
 
     #[test]
