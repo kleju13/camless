@@ -10,7 +10,7 @@
 //! - NZXT Motherboard (`201d`, reported on an N7 Z790 in #105): four NZXT RGB channels,
 //!   no fans (the board's fan headers are on its Super I/O chip). Its HID descriptor
 //!   has the RGB Controller's output reports (`10 12 20 22 24 26 2a f2 fe e2 f4`, no
-//!   `28` and no fan reports), so it gets `2A 04`. Not verified on hardware yet.
+//!   `28` and no fan reports), so it gets `2A 04`.
 //!
 //! The fans and accessories work as on the Control Hub: the same `67 02` fan report,
 //! `62 01` duties and `21 03` accessory report, which `control_hub.rs` and `hue2.rs`
@@ -37,7 +37,10 @@
 //! so they are experimental. Verified on hardware only for that `2020`'s fans and
 //! lights and that `2021`'s lights, by their owner, on Reddit (camless 0.5.1-beta.1
 //! and beta.2), and for a HUE 2 Ambient's lights on firmware 2.6.0 and another
-//! `2020`'s, by their owner (camless #68, 0.5.1). The rest is not verified.
+//! `2020`'s, by their owner (camless #68, 0.5.1), and for the `201d`'s lights on an
+//! N7 Z790 with firmware 1.1.0: all four channels, colors and effects, each on the
+//! header CAM gives the same number (camless #105, 0.6.2-beta.2). The rest is not
+//! verified.
 
 use super::control_hub::{self, duties_report, Status};
 use super::{hid, hue2, Driver, Found, Model, Reading, NZXT_VID};
