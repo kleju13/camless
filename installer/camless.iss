@@ -482,7 +482,9 @@ begin
         if (BytesRead >= MAX_MODULE_BYTES) or (Total + BytesRead >= MAX_MODULE_BYTES) then
           Exit;
         BytesWritten := 0;
-        if not WriteFile(Dst, Buf, BytesRead, BytesWritten, 0) or (BytesWritten <> BytesRead) then
+        if not WriteFile(Dst, Buf, BytesRead, BytesWritten, 0) then
+          Exit;
+        if BytesWritten <> BytesRead then
           Exit;
         Total := Total + BytesRead;
       end;
