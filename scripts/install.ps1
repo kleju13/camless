@@ -14,11 +14,13 @@ if ($release.tag_name -isnot [string] -or $release.tag_name -notmatch '^v?[0-9A-
 $asset = $release.assets | Where-Object { $_.name -eq 'camless-setup.exe' } | Select-Object -First 1
 $sum = $release.assets | Where-Object { $_.name -eq 'camless-setup.exe.sha256' } | Select-Object -First 1
 if (-not $asset -or -not $sum) { throw "release $($release.tag_name) has no camless-setup.exe" }
-$allowedPrefix = "https://github.com/$github/"
+$allowedPrefix = "https://github.com/$github/releases/download/"
 if ($asset.browser_download_url -isnot [string] -or
     $sum.browser_download_url -isnot [string] -or
     -not $asset.browser_download_url.StartsWith($allowedPrefix, [System.StringComparison]::Ordinal) -or
-    -not $sum.browser_download_url.StartsWith($allowedPrefix, [System.StringComparison]::Ordinal)) {
+    -not $sum.browser_download_url.StartsWith($allowedPrefix, [System.StringComparison]::Ordinal) -or
+    $asset.browser_download_url -match '\.\.|[%\\?#\s]' -or
+    $sum.browser_download_url -match '\.\.|[%\\?#\s]') {
   throw "release $($release.tag_name) has a download URL outside $allowedPrefix"
 }
 

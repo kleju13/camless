@@ -138,15 +138,16 @@ impl Server {
     }
 
     /// The config the service runs, to read or change. Refuses any path outside this
-    /// server's own config, camless's config folder or its program folder.
+    /// server's own config, camless's config folder or `camless.toml` beside the exe.
     fn service_config(&self, status: &Status) -> Result<(PathBuf, Config)> {
-        let mut allowed = vec![camless_core::config::app_config_dir().join("camless")];
+        let allowed_dirs = [camless_core::config::app_config_dir().join("camless")];
+        let mut allowed_files = vec![self.config.clone()];
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                allowed.push(dir.to_path_buf());
+                allowed_files.push(dir.join("camless.toml"));
             }
         }
-        let path = check_config_path(Path::new(&status.config_path), &self.config, &allowed)?;
+        let path = check_config_path_allowed(Path::new(&status.config_path), &allowed_files, &allowed_dirs)?;
         let cfg = Config::load(&path).context("the config on disk does not load")?;
         Ok((path, cfg))
     }
@@ -477,27 +478,34 @@ fn within_dir(path: &Path, dir: &Path) -> bool {
 
 /// Verifies that the config path reported by the local API matches `configured` or
 /// lives inside one of `allowed_dirs` after resolving symlinks and `..` components.
+#[cfg(test)]
 fn check_config_path(reported: &Path, configured: &Path, allowed_dirs: &[PathBuf]) -> Result<PathBuf> {
+    check_config_path_allowed(reported, &[configured.to_path_buf()], allowed_dirs)
+}
+
+fn check_config_path_allowed(reported: &Path, allowed_files: &[PathBuf], allowed_dirs: &[PathBuf]) -> Result<PathBuf> {
     if !reported.is_absolute() {
         bail!("the service runs {}, a relative path, so it cannot be found from here", reported.display());
     }
     let Some(resolved) = resolve_path(reported) else {
         bail!("refusing to use config {}: path could not be resolved", reported.display());
     };
-    if resolve_path(configured).is_some_and(|cfg| same_path(&resolved, &cfg)) {
-        return Ok(reported.to_path_buf());
+    for file in allowed_files {
+        if resolve_path(file).is_some_and(|cfg| same_path(&resolved, &cfg)) {
+            return Ok(resolved);
+        }
     }
     for dir in allowed_dirs {
         if let Ok(canon_dir) = std::fs::canonicalize(dir) {
             if within_dir(&resolved, &canon_dir) {
-                return Ok(reported.to_path_buf());
+                return Ok(resolved);
             }
         }
     }
     bail!(
         "refusing to use config {}: it does not match {} and is outside camless's config and program folders",
         reported.display(),
-        configured.display()
+        allowed_files.first().map(|p| p.display().to_string()).unwrap_or_default()
     );
 }
 
@@ -520,8 +528,8 @@ fn check_points_for(points: &[Point], floor: u8, liquid: bool) -> Result<()> {
             }
             bail!("temperatures may not go above {TOP_C} °C (got {t} °C)");
         }
-        if d == 0 && t > zero_max_c {
-            bail!("a point at {t} °C may not hold 0 % duty (0 % is allowed up to {zero_max_c} °C)");
+        if d < 10 && t > zero_max_c {
+            bail!("a point at {t} °C may not hold under 10 % duty (near-zero duty is allowed up to {zero_max_c} °C)");
         }
     }
     for w in points.windows(2) {
@@ -627,6 +635,23 @@ fn set_curve(cfg: &mut Config, status: &Status, req: &CurveRequest) -> Result<Gr
     graph.hysteresis = req.hysteresis.unwrap_or(graph.hysteresis);
     let graph = graph.clone();
     put_on(cfg, &req.name, &req.fans);
+    // Check every pump in the modified config, including pumps on Mix curves that
+    // reference this graph indirectly.
+    let mut seen = HashSet::new();
+    for f in &cfg.fans {
+        if let (Some(min_duty), Some(cname)) = (pump_min_duty(status, &f.channel), f.curve.as_deref()) {
+            if let Some(spec) = cfg.curve(cname) {
+                if let Some(curve_min) = curve_min_duty(cfg, spec, &mut seen) {
+                    if curve_min < min_duty {
+                        bail!(
+                            "pump {} (via curve {cname:?}) needs at least {min_duty} % duty, but this change drops it to {curve_min} %",
+                            f.channel
+                        );
+                    }
+                }
+            }
+        }
+    }
     cfg.validate()?;
     Ok(graph)
 }

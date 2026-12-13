@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-const REPO_URL_PREFIX: &str = "https://github.com/kleju13/camless/";
+const RELEASES_URL_PREFIX: &str = "https://github.com/kleju13/camless/releases/";
 const LATEST: &str = "https://api.github.com/repos/kleju13/camless/releases/latest";
 /// The newest releases and betas, for the beta channel.
 const RELEASES: &str = "https://api.github.com/repos/kleju13/camless/releases?per_page=30";
@@ -101,7 +101,9 @@ static QUIT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
 
 fn trusted_url(url: &str) -> bool {
-    url.starts_with(REPO_URL_PREFIX) && !url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    url.starts_with(RELEASES_URL_PREFIX)
+        && !url.contains("..")
+        && !url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'%' | b'\\' | b'?' | b'#'))
 }
 
 fn lock() -> MutexGuard<'static, State> {
@@ -197,7 +199,7 @@ fn release_from(found: Found) -> Result<Option<Release>> {
     let (Some(setup), Some(sum)) = (url(SETUP), url(&format!("{SETUP}.sha256"))) else { return Ok(None) };
     let page = found.html_url.clone();
     if !trusted_url(&setup) || !trusted_url(&sum) || !trusted_url(&page) {
-        bail!("release {} points outside {REPO_URL_PREFIX}", found.version());
+        bail!("release {} points outside {RELEASES_URL_PREFIX}", found.version());
     }
     Ok(Some(Release { version: found.version().to_string(), beta: found.prerelease, page, setup, sum }))
 }
@@ -233,7 +235,7 @@ pub fn install() -> Result<()> {
 
 fn download(r: &Release) -> Result<Ready> {
     if !trusted_url(&r.setup) || !trusted_url(&r.sum) {
-        bail!("refusing to download update outside {REPO_URL_PREFIX}");
+        bail!("refusing to download update outside {RELEASES_URL_PREFIX}");
     }
     let setup = http::get(&r.setup).with_context(|| format!("downloading {SETUP}"))?;
     let sum = http::get(&r.sum).with_context(|| format!("downloading {SETUP}.sha256"))?;
@@ -257,6 +259,14 @@ fn save(setup: &[u8]) -> Result<PathBuf> {
 #[cfg(any(windows, test))]
 fn save_in(root: &Path, setup: &[u8]) -> Result<PathBuf> {
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    // Best-effort cleanup of leftover temp dirs from earlier updates.
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with("camless-update-")) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let pid = std::process::id();
     let mut dir = root.join(format!("camless-update-{pid}-{nanos}"));
@@ -319,8 +329,12 @@ fn unpack_in(dir: &std::path::Path, tarball: &[u8]) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let file = dir.join(SETUP);
     std::fs::write(&file, tarball).with_context(|| format!("writing {}", file.display()))?;
-    let out = std::process::Command::new("tar")
-        .args(["--force-local", "-xzf"])
+    let mut tar = std::process::Command::new("tar");
+    if file.to_string_lossy().contains(':') {
+        tar.arg("--force-local");
+    }
+    let out = tar
+        .arg("-xzf")
         .arg(&file)
         .args(["--no-same-owner", "-C"])
         .arg(&dir)
@@ -470,6 +484,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const REPO_URL_PREFIX: &str = "https://github.com/kleju13/camless/";
 
     #[test]
     fn versions_compare_as_numbers() {
@@ -586,6 +601,8 @@ mod tests {
             ],
         };
         assert!(release_from(bad_page).is_err());
+        assert!(!trusted_url("https://github.com/kleju13/camless/releases/download/../../other/repo/setup.exe"));
+        assert!(!trusted_url("https://github.com/kleju13/camless/releases/download/v1%2f..%2f/setup.exe"));
     }
 
     #[test]
@@ -595,12 +612,14 @@ mod tests {
         let payload = b"setup binary bytes";
         let expected = hex(&sha256(payload).unwrap());
         let a = save_in(&root, payload).unwrap();
+        verify_file(&a, &expected).unwrap();
         let b = save_in(&root, payload).unwrap();
         assert_ne!(a.parent(), b.parent());
-        assert!(a.parent().unwrap().file_name().unwrap().to_str().unwrap().starts_with("camless-update-"));
-        verify_file(&a, &expected).unwrap();
-        std::fs::write(&a, b"tampered").unwrap();
-        assert!(verify_file(&a, &expected).is_err());
+        assert!(!a.exists(), "stale update folder should be cleaned up");
+        assert!(b.parent().unwrap().file_name().unwrap().to_str().unwrap().starts_with("camless-update-"));
+        verify_file(&b, &expected).unwrap();
+        std::fs::write(&b, b"tampered").unwrap();
+        assert!(verify_file(&b, &expected).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

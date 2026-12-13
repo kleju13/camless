@@ -28,11 +28,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http as _;
 
 /// Maximum concurrent client connections served at once.
-const MAX_CONNECTIONS: usize = 8;
-/// Per-socket and total header read timeout.
+const MAX_CONNECTIONS: usize = 32;
+/// Maximum wait for the first byte of a new connection, so idle sockets free slots fast.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Per-socket and total header read timeout once bytes start arriving.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Per-socket write timeout and total request body read deadline.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum lingering drain after an error reply so clients read the status cleanly on Windows.
+const LINGER_TIMEOUT: Duration = Duration::from_millis(250);
+const LINGER_LIMIT: usize = 2 << 20;
 /// Maximum total bytes for the request line, headers and `\r\n\r\n`.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum number of HTTP headers accepted per request.
@@ -242,12 +247,33 @@ fn is_token_byte(b: u8) -> bool {
     )
 }
 
+fn linger_drain(stream: &mut TcpStream) {
+    let deadline = Instant::now() + LINGER_TIMEOUT;
+    let mut sink = [0u8; 8192];
+    let mut total = 0;
+    while total < LINGER_LIMIT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn read_head(stream: &mut TcpStream) -> std::io::Result<ReadHead> {
-    let deadline = Instant::now() + READ_TIMEOUT;
+    let first_deadline = Instant::now() + FIRST_BYTE_TIMEOUT;
+    let mut deadline = Instant::now() + READ_TIMEOUT;
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let target = if buf.is_empty() { first_deadline } else { deadline };
+        let remaining = target.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(ReadHead::Timeout);
         }
@@ -264,6 +290,9 @@ fn read_head(stream: &mut TcpStream) -> std::io::Result<ReadHead> {
             Err(ref e) if is_timeout(e) => return Ok(ReadHead::Timeout),
             Err(e) => return Err(e),
         };
+        if prev_len == 0 {
+            deadline = Instant::now() + READ_TIMEOUT;
+        }
         buf.extend_from_slice(&tmp[..n]);
         let start = prev_len.saturating_sub(3);
         if let Some(rel) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -391,10 +420,10 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: Option<&str
     stream.flush()?;
     let _ = stream.shutdown(Shutdown::Write);
     if status >= 400 {
-        // On Windows, closing a socket while unread request bytes sit in the
-        // receive buffer sends a TCP RST that can wipe the error reply before
-        // the client reads it. Drain already-buffered bytes without blocking.
-        drain_nonblocking(stream, 65_536);
+        // Linger briefly so clients still uploading a body (e.g. a 1.6 MB LCD frame
+        // rejected with 409/415) finish or close cleanly instead of hitting a Windows
+        // TCP RST before reading the error status.
+        linger_drain(stream);
     }
     Ok(())
 }
