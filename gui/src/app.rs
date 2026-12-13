@@ -7,7 +7,7 @@ use crate::tray::{self, Action, Launches, Tray};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tray_icon::menu::MenuEvent;
 use tray_icon::TrayIconEvent;
@@ -18,7 +18,10 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::platform::windows::{Color, IconExtWindows, WindowAttributesExtWindows, WindowExtWindows};
 use winit::window::{Icon, Theme, Window, WindowId};
 use wry::http::{Request, Response};
-use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{RequestAsyncResponder, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+
+/// Worker threads serving custom protocol requests off the UI event loop.
+const PROTOCOL_WORKERS: usize = 4;
 
 /// The page's address; WebView2 serves `camless://` as this.
 const ORIGIN: &str = "https://camless.localhost/";
@@ -99,6 +102,7 @@ struct Open {
     // Dropped in this order: the page before its window.
     webview: WebView,
     window: Window,
+    backend: Arc<Backend>,
     /// Closing, waiting for the page to save; the number tells timeouts apart.
     closing: Option<u64>,
 }
@@ -165,6 +169,7 @@ impl App {
         if let Some(o) = &mut self.open {
             // Coming back while it was closing keeps the same page.
             o.closing = None;
+            o.backend.set_paused(false);
             o.window.set_visible(true);
             o.window.set_minimized(false);
             o.window.focus_window();
@@ -198,22 +203,29 @@ impl App {
         });
         let options = Options { config: None, ui_dir: self.ui_dir.clone(), sandbox: false };
         let backend = Arc::new(Backend::new(options, Some(saved)));
+        let workers = spawn_workers(backend.clone(), PROTOCOL_WORKERS);
+        let fallback_backend = backend.clone();
         let proxy = self.proxy.clone();
         // The window's background until the page draws: the bar's, which is the page's.
         let (r, g, b) = self.bar.bg;
         let webview = WebViewBuilder::new_with_web_context(&mut self.context)
-            .with_custom_protocol("camless".into(), move |_, req| {
+            .with_asynchronous_custom_protocol("camless".into(), move |_, req, responder| {
                 // The one request for the window itself, not for the service.
                 if req.method() == "POST" && req.uri().path() == "/api/window/theme" {
                     if let Some(bar) = Bar::parse(req.body()) {
                         let _ = proxy.send_event(UserEvent::Bar(bar));
                     }
-                    return Response::builder()
-                        .status(204)
-                        .body(Cow::Borrowed(&[][..]))
-                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])));
+                    responder.respond(
+                        Response::builder()
+                            .status(204)
+                            .body(Cow::Borrowed(&[][..]))
+                            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..]))),
+                    );
+                    return;
                 }
-                respond(&backend, req)
+                if let Err(mpsc::SendError(job)) = workers.lock().unwrap_or_else(|e| e.into_inner()).send(Job { req, responder }) {
+                    job.responder.respond(respond(&fallback_backend, job.req));
+                }
             })
             .with_url("camless://localhost/")
             .with_https_scheme(true)
@@ -227,7 +239,7 @@ impl App {
             .build(&window)?;
         window.set_visible(true);
         window.focus_window();
-        Ok(Open { webview, window, closing: None })
+        Ok(Open { webview, window, backend, closing: None })
     }
 
     /// Hides the window, lets the page save, then drops it; `exit` then ends the app.
@@ -259,7 +271,9 @@ impl App {
     }
 
     fn closed(&mut self, el: &ActiveEventLoop) {
-        self.open = None;
+        if let Some(o) = self.open.take() {
+            o.backend.set_paused(true);
+        }
         if self.exiting {
             // The icon goes at once, not when the process has wound down.
             self.tray = None;
@@ -326,16 +340,21 @@ impl ApplicationHandler<UserEvent> for App {
                 let exit = self.tray.is_none();
                 self.close(el, exit);
             }
-            // Minimized: the page stops drawing until it is back.
+            // Minimized: the page stops drawing and polling until it is back.
             WindowEvent::Resized(size) => {
                 if let Some(o) = &self.open {
-                    let _ = o.webview.set_visible(size.width > 0 && size.height > 0);
+                    let visible = size.width > 0 && size.height > 0;
+                    let _ = o.webview.set_visible(visible);
+                    o.backend.set_paused(!visible);
                 }
             }
             WindowEvent::Focused(true) => {
-                // Start with Windows may have changed in the page.
+                // Start with Windows may have changed in the page or elsewhere.
                 if let Some(t) = &self.tray {
                     t.sync();
+                }
+                if let Some(o) = &self.open {
+                    o.backend.invalidate_system_cache();
                 }
             }
             _ => {}
@@ -343,15 +362,41 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+struct Job {
+    req: Request<Vec<u8>>,
+    responder: RequestAsyncResponder,
+}
+
+/// Runs protocol requests on a small fixed pool so slow disk or loopback calls never
+/// block the main event loop. Workers exit once the webview drops its sender.
+fn spawn_workers(backend: Arc<Backend>, count: usize) -> Mutex<mpsc::Sender<Job>> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..count {
+        let rx = rx.clone();
+        let backend = backend.clone();
+        let _ = std::thread::Builder::new().name(format!("ui-worker-{i}")).spawn(move || loop {
+            let job = {
+                let Ok(guard) = rx.lock() else { return };
+                guard.recv()
+            };
+            let Ok(job) = job else { return };
+            job.responder.respond(respond(&backend, job.req));
+        });
+    }
+    Mutex::new(tx)
+}
+
 fn respond(backend: &Backend, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let content_type = req.headers().get("Content-Type").and_then(|v| v.to_str().ok());
     let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
     let r = backend.handle(req.method().as_str(), target, content_type, req.body());
+    let cache = backend.cache_control(target, r.status);
     let body: Cow<'static, [u8]> = Cow::Owned(r.body);
     Response::builder()
         .status(r.status)
         .header("Content-Type", r.content_type)
-        .header("Cache-Control", "no-store")
+        .header("Cache-Control", cache)
         .body(body)
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
 }

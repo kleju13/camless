@@ -60,23 +60,27 @@
   };
 
   let polling = 0;
+  let saveSeq = 0;
   async function poll() {
     clearTimeout(polling);
+    polling = 0;
+    const seq = saveSeq;
     try {
       const s = await api('GET', 'state');
-      take(s);
+      take(s, seq !== saveSeq);
       st.linkDown = 0;
     } catch (e) {
       st.linkDown++;
       emit('state');
     }
-    polling = setTimeout(poll, document.hidden ? 4000 : 1000);
+    if (!document.hidden) { clearTimeout(polling); polling = setTimeout(poll, 1000); }
   }
 
-  function take(s) {
+  function take(s, skipConfig = false) {
     const first = !st.server;
     st.server = s;
     st.status = s.status;
+    if (skipConfig) { emit('state'); return; }
     if (s.config) {
       const disk = JSON.stringify(s.config);
       // Edits made elsewhere, e.g. by hand, are taken unless there are edits here.
@@ -119,6 +123,7 @@
     const sent = JSON.stringify(st.config);
     if (sent === st.failed) return;
     st.dirty = false;
+    saveSeq++;
     const run = (async () => {
       try {
         const r = await api('PUT', 'config', JSON.parse(sent));
@@ -132,6 +137,7 @@
         st.failed = sent;
         st.saveError = e.message;
       }
+      saveSeq++;
       emit('saved');
     })();
     st.saving = run;
@@ -730,7 +736,16 @@
   for (const evt of ['click', 'input', 'change']) addEventListener(evt, changed, { passive: true, capture: true });
   // The motion setting lives with the page's other prefs, in kit.js, loaded later.
   addEventListener('DOMContentLoaded', () => K.on('prefs', (k) => { if (k === 'motion') { lastFrame = due = 0; schedule(); } else changed(); }));
-  document.addEventListener('visibilitychange', () => { lastFrame = due = 0; if (!document.hidden) { poll(); schedule(); } });
+  document.addEventListener('visibilitychange', () => {
+    lastFrame = due = 0;
+    if (document.hidden) {
+      clearTimeout(polling); polling = 0;
+      if (timer) { clearTimeout(timer); timer = 0; }
+    } else {
+      poll();
+      schedule();
+    }
+  });
 
   window.S = {
     get st() { return st; },
