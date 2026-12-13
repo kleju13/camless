@@ -204,6 +204,9 @@ impl Job {
         // is the page's, wait.
         let screencast = json!({ "format": "png", "maxWidth": w, "maxHeight": h, "everyNthFrame": 1 });
         let mut early = VecDeque::new();
+        let mut early_bindings: usize = 0;
+        let mut early_bytes: usize = 0;
+        const MAX_EARLY_BYTES: usize = 16 << 20;
         let deadline = Instant::now() + Duration::from_secs(15);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             if self.stopped() {
@@ -213,10 +216,18 @@ impl Job {
             match cdp.next_event(left.min(Duration::from_millis(200)))? {
                 Some(ev) if ev["method"] == "Page.loadEventFired" => break,
                 Some(ev) if is_early_runtime_event(&ev) => {
-                    if early.len() >= MAX_EARLY_EVENTS {
-                        early.pop_front();
+                    if ev["method"] == "Runtime.bindingCalled" {
+                        let payload_len = ev["params"]["payload"].as_str().map_or(0, str::len);
+                        // Never evict lifecycle events or earlier binding calls (`begin`);
+                        // drop overflowing newest binding calls instead.
+                        if early_bindings < MAX_EARLY_EVENTS && early_bytes.saturating_add(payload_len) <= MAX_EARLY_BYTES {
+                            early_bindings += 1;
+                            early_bytes += payload_len;
+                            early.push_back(ev);
+                        }
+                    } else {
+                        early.push_back(ev);
                     }
-                    early.push_back(ev);
                 }
                 _ => {}
             }

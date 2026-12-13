@@ -20,8 +20,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// How much of the browser's output is read at once.
 const CHUNK: usize = 256 << 10;
 /// Bounds events queued while waiting for a command reply so a noisy page cannot
-/// grow memory without limit.
+/// grow memory without limit (by count or total byte size).
 const MAX_QUEUED_EVENTS: usize = 256;
+const MAX_QUEUED_BYTES: usize = 16 << 20;
 
 pub struct Cdp {
     /// The pipe the browser reads commands from.
@@ -29,7 +30,8 @@ pub struct Cdp {
     from: Replies,
     /// Bytes read but not yet split into messages.
     buf: Vec<u8>,
-    events: VecDeque<Value>,
+    events: VecDeque<(Value, usize)>,
+    events_bytes: usize,
     next_id: u64,
 }
 
@@ -37,7 +39,7 @@ impl Cdp {
     /// Talks to a browser started with `--remote-debugging-pipe` over its two pipes:
     /// `to` is the one it reads, `from` the one it writes.
     pub fn pipe(to: File, from: File) -> Result<Cdp> {
-        Ok(Cdp { to, from: Replies::new(from, CHUNK)?, buf: Vec::new(), events: VecDeque::new(), next_id: 1 })
+        Ok(Cdp { to, from: Replies::new(from, CHUNK)?, buf: Vec::new(), events: VecDeque::new(), events_bytes: 0, next_id: 1 })
     }
 
     /// Sends a command and returns its id without waiting for the reply.
@@ -54,11 +56,25 @@ impl Cdp {
         Ok(id)
     }
 
-    fn push_event(&mut self, msg: Value) {
-        if self.events.len() >= MAX_QUEUED_EVENTS {
-            self.events.pop_front();
+    fn push_event(&mut self, msg: Value, raw_len: usize) {
+        if raw_len > MAX_QUEUED_BYTES {
+            return;
         }
-        self.events.push_back(msg);
+        while self.events.len() >= MAX_QUEUED_EVENTS || self.events_bytes.saturating_add(raw_len) > MAX_QUEUED_BYTES {
+            // Preserve Runtime lifecycle events if possible; otherwise drop oldest.
+            let drop_ix = self
+                .events
+                .iter()
+                .position(|(ev, _)| !matches!(ev["method"].as_str(), Some("Runtime.executionContextCreated" | "Runtime.executionContextsCleared")))
+                .unwrap_or(0);
+            if let Some((_, sz)) = self.events.remove(drop_ix) {
+                self.events_bytes = self.events_bytes.saturating_sub(sz);
+            } else {
+                break;
+            }
+        }
+        self.events_bytes += raw_len;
+        self.events.push_back((msg, raw_len));
     }
 
     /// Sends a command and waits for its result. Events that arrive meanwhile are
@@ -79,8 +95,8 @@ impl Cdp {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match read_message(&mut self.from, &mut self.buf, left)? {
-                Some(msg) if msg["id"].as_u64() == Some(id) => return Ok(Some(msg)),
-                Some(msg) if msg.get("method").is_some() => self.push_event(msg),
+                Some((msg, _)) if msg["id"].as_u64() == Some(id) => return Ok(Some(msg)),
+                Some((msg, len)) if msg.get("method").is_some() => self.push_event(msg, len),
                 Some(_) => {}
                 None => return Ok(None),
             }
@@ -89,14 +105,15 @@ impl Cdp {
 
     /// The next event, waiting at most `timeout`. Replies to `send` are dropped.
     pub fn next_event(&mut self, timeout: Duration) -> Result<Option<Value>> {
-        if let Some(e) = self.events.pop_front() {
+        if let Some((e, sz)) = self.events.pop_front() {
+            self.events_bytes = self.events_bytes.saturating_sub(sz);
             return Ok(Some(e));
         }
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match read_message(&mut self.from, &mut self.buf, left)? {
-                Some(msg) if msg.get("method").is_some() => return Ok(Some(msg)),
+                Some((msg, _)) if msg.get("method").is_some() => return Ok(Some(msg)),
                 Some(_) => {}
                 None => return Ok(None),
             }
@@ -104,8 +121,9 @@ impl Cdp {
     }
 }
 
-/// One whole message from the browser, or None if none arrived within `timeout`.
-fn read_message(from: &mut Replies, buf: &mut Vec<u8>, timeout: Duration) -> Result<Option<Value>> {
+/// One whole message from the browser (with its raw JSON byte length), or None if
+/// none arrived within `timeout`.
+fn read_message(from: &mut Replies, buf: &mut Vec<u8>, timeout: Duration) -> Result<Option<(Value, usize)>> {
     let deadline = Instant::now() + timeout;
     // A frame arrives over many reads: each looks for the end in what it added.
     let mut searched = 0;
@@ -114,7 +132,7 @@ fn read_message(from: &mut Replies, buf: &mut Vec<u8>, timeout: Duration) -> Res
             let end = searched + i;
             let parsed = serde_json::from_slice(&buf[..end]).context("a DevTools message that is not JSON");
             buf.drain(..=end);
-            return Ok(Some(parsed?));
+            return Ok(Some((parsed?, end)));
         }
         searched = buf.len();
         if buf.len() > MAX_MESSAGE {
@@ -312,12 +330,14 @@ mod tests {
     fn event_queue_is_capped() {
         let (from, to) = pipe();
         let mut cdp = Cdp::pipe(to, from).unwrap();
+        cdp.push_event(json!({ "method": "Runtime.executionContextCreated", "seq": -1 }), 64);
         for i in 0..(MAX_QUEUED_EVENTS + 10) {
-            cdp.push_event(json!({ "method": "Runtime.consoleAPICalled", "seq": i }));
+            cdp.push_event(json!({ "method": "Runtime.consoleAPICalled", "seq": i }), 64);
         }
         assert_eq!(cdp.events.len(), MAX_QUEUED_EVENTS);
-        assert_eq!(cdp.events.front().unwrap()["seq"], 10);
-        assert_eq!(cdp.events.back().unwrap()["seq"], MAX_QUEUED_EVENTS + 9);
+        // Lifecycle event is preserved while noisy console events are evicted.
+        assert_eq!(cdp.events.front().unwrap().0["method"], "Runtime.executionContextCreated");
+        assert_eq!(cdp.events.back().unwrap().0["seq"], MAX_QUEUED_EVENTS + 9);
     }
 
     /// A pipe as (read end, write end).
@@ -344,12 +364,12 @@ mod tests {
         let mut from = Replies::new(from, 7).unwrap();
         let mut buf = Vec::new();
         to.write_all(b"{\"id\":1,\"a\":\"long enough for many reads\"}\0{\"id\":2}\0{\"id\"").unwrap();
-        let first = read_message(&mut from, &mut buf, Duration::from_secs(5)).unwrap().unwrap();
+        let (first, _) = read_message(&mut from, &mut buf, Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(first["id"], 1);
-        assert_eq!(read_message(&mut from, &mut buf, Duration::from_secs(5)).unwrap().unwrap()["id"], 2);
+        assert_eq!(read_message(&mut from, &mut buf, Duration::from_secs(5)).unwrap().unwrap().0["id"], 2);
         assert_eq!(read_message(&mut from, &mut buf, Duration::from_millis(50)).unwrap(), None);
         to.write_all(b":3}\0").unwrap();
-        assert_eq!(read_message(&mut from, &mut buf, Duration::from_secs(5)).unwrap().unwrap()["id"], 3);
+        assert_eq!(read_message(&mut from, &mut buf, Duration::from_secs(5)).unwrap().unwrap().0["id"], 3);
         assert!(buf.is_empty());
     }
 

@@ -472,10 +472,9 @@ impl Daemon {
                 } else {
                     let _ = api.refresh_devices();
                 }
-                let scan_usb = self.cfg.devices.other_brands
-                    || self.slots.is_empty()
-                    || self.slots.iter().any(|s| s.dev.is_none() || s.found.model.bus == drivers::Bus::Usb);
-                let (mut found, unsupported) = drivers::scan_with_usb(api, self.cfg.devices.other_brands, scan_usb);
+                // Keep Bus::Usb discovery enabled (Asetek Kraken X31/X41/X61 is always
+                // eligible even without other_brands); healthy scans already back off to 30 s.
+                let (mut found, unsupported) = drivers::scan_with_usb(api, self.cfg.devices.other_brands, true);
                 found.extend(drivers::scan_host(&self.cfg.devices));
                 (found, unsupported)
             }
