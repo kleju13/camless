@@ -207,42 +207,52 @@ mod nvidia {
         }
     }
 
-    /// Cached NVIDIA cards with fans: `(id, nvml index)`. Probed once so the 5 s
-    /// scan does not load, initialize and shut down `nvml.dll` over and over;
-    /// cleared if a live card stops answering so a driver reset re-probes.
-    static PROBED: Mutex<Option<Vec<(String, CString)>>> = Mutex::new(None);
+    /// Cached NVIDIA cards with fans: `(probed_at, [(id, nvml index)])`. Cached for
+    /// [`PROBE_TTL`] so 5 s scans do not load, initialize and shut down `nvml.dll` on
+    /// every tick, while still picking up newly added cards periodically and re-probing
+    /// immediately if a live card stops answering.
+    const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    static PROBED: Mutex<Option<(std::time::Instant, Vec<(String, CString)>)>> = Mutex::new(None);
 
     /// Every NVIDIA card with a fan, by NVML's index.
     pub fn found() -> Vec<Found> {
-        if let Some(cached) = PROBED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return cached.iter().map(|(id, path)| Found { model: &MODEL, id: id.clone(), path: path.clone() }).collect();
+        if let Some((at, cached)) = PROBED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if at.elapsed() < PROBE_TTL {
+                return cached.iter().map(|(id, path)| Found { model: &MODEL, id: id.clone(), path: path.clone() }).collect();
+            }
         }
         // Only cache a complete, successful probe so a transient NVML startup
-        // failure is retried on the next scan instead of sticking until restart.
-        let Some(probed) = probe() else {
+        // failure or partial device lookup is retried on the next scan.
+        let Some((probed, complete)) = probe() else {
             return Vec::new();
         };
         let out = probed.iter().map(|(id, path)| Found { model: &MODEL, id: id.clone(), path: path.clone() }).collect();
-        *PROBED.lock().unwrap_or_else(|e| e.into_inner()) = Some(probed);
+        if complete {
+            *PROBED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), probed));
+        }
         out
     }
 
-    fn probe() -> Option<Vec<(String, CString)>> {
+    fn probe() -> Option<(Vec<(String, CString)>, bool)> {
         let api = Api::open().ok()?;
         let mut count = 0;
         if unsafe { (api.count)(&mut count) } != 0 {
             return None;
         }
         let mut out = Vec::new();
+        let mut complete = true;
         for i in 0..count {
-            let dev = api.device(i).ok()?;
+            let Ok(dev) = api.device(i) else {
+                complete = false;
+                continue;
+            };
             if api.fans(dev) == 0 {
                 continue;
             }
             let id = if out.is_empty() { MODEL.slug.to_string() } else { format!("{}#{}", MODEL.slug, out.len() + 1) };
             out.push((id, CString::new(i.to_string()).unwrap_or_default()));
         }
-        Some(out)
+        Some((out, complete))
     }
 
     /// Fans NVML would not let camless set, by card and fan, with why: left out when
@@ -354,6 +364,7 @@ mod nvidia {
                 let i = self.fan(id).with_context(|| format!("no fan {id:?} on the {}", self.name))?;
                 let duty = duty.clamp(self.min, self.max);
                 let newly_taken = !self.taken[i];
+                let had_marker = newly_taken && marker().exists();
                 if newly_taken {
                     // Written down before the call so a crash mid-call still hands
                     // the fan back on the next start.
@@ -367,7 +378,9 @@ mod nvidia {
                 }
                 let code = unsafe { (self.api.set_speed)(self.dev, self.fans[i].0, u32::from(duty)) };
                 if code != 0 {
-                    if newly_taken {
+                    // Only roll back ownership and clear the marker if no pre-existing
+                    // crash marker was present or we confirmed restoration to default.
+                    if newly_taken && (!had_marker || unsafe { (self.api.set_default)(self.dev, self.fans[i].0) } == 0) {
                         self.taken[i] = false;
                         if TAKEN.fetch_sub(1, Ordering::SeqCst) == 1 {
                             let _ = std::fs::remove_file(marker());

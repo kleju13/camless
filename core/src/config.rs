@@ -505,6 +505,13 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
     }
 }
 
+/// Whether a `\\?\`-stripped DOS path points to a UNC share (`UNC\...`), without
+/// slicing at a byte index that could fall inside a multibyte UTF-8 character.
+#[cfg(any(windows, test))]
+fn is_unc_dos_path(actual: &str) -> bool {
+    actual.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(br"UNC\"))
+}
+
 /// Whether `path` starts with a UNC or Win32 device prefix (`\\...`, `//...`, etc.).
 pub fn is_unc_or_device_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
@@ -593,9 +600,13 @@ mod win_path {
             if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
                 continue;
             }
-            let meta = std::fs::symlink_metadata(ancestor)?;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                bail!("refusing to read through a link in {}", ancestor.display());
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                    bail!("refusing to read through a link in {}", ancestor.display());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(full)
@@ -612,7 +623,7 @@ mod win_path {
         let Some(actual) = final_raw.strip_prefix(r"\\?\") else {
             bail!("refusing to read a non-local path");
         };
-        if actual.len() >= 4 && actual[..4].eq_ignore_ascii_case(r"UNC\") {
+        if super::is_unc_dos_path(actual) {
             bail!("network and device paths are not allowed");
         }
         let expected = long_path(&full)?;
@@ -870,6 +881,7 @@ fn check_config_size(text: &str) -> Result<()> {
 /// modification time only moves when something did change.
 fn write_file(path: &Path, text: &str) -> Result<()> {
     check_config_size(text)?;
+    check_no_link_ancestors(path)?;
     if read_config_file(path).is_ok_and(|old| old == text) {
         return Ok(());
     }
@@ -1387,6 +1399,15 @@ url = "http://127.0.0.1:30640/lcd"
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
+    #[test]
+    fn unc_dos_prefix_check_handles_multibyte_paths() {
+        assert!(is_unc_dos_path(r"UNC\server\share\camless.toml"));
+        assert!(is_unc_dos_path(r"unc\server\share"));
+        assert!(!is_unc_dos_path(r"D:\游戏\camless\camless.toml"));
+        assert!(!is_unc_dos_path(r"D:\Łódź\camless.toml"));
+        assert!(!is_unc_dos_path("UN"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn config_and_profile_reject_junction_ancestors() {
@@ -1408,7 +1429,15 @@ url = "http://127.0.0.1:30640/lcd"
 
         assert!(Config::load(&link_dir.join("camless.toml")).is_err());
         assert!(load_profile(&link_dir.join("camless.toml"), "Work").is_err());
+        assert!(save_profile(&link_dir.join("camless.toml"), "New", &Setup::default()).is_err());
         assert!(Config::load(&real_dir.join("camless.toml")).is_ok());
+
+        // Multibyte UTF-8 directory names near byte 4 must not panic on the UNC prefix check.
+        let utf8_dir = root.join("游戏").join("Łódź");
+        std::fs::create_dir_all(&utf8_dir).unwrap();
+        let utf8_cfg = utf8_dir.join("camless.toml");
+        std::fs::write(&utf8_cfg, "interval_ms = 1000\n").unwrap();
+        assert!(Config::load(&utf8_cfg).is_ok());
 
         let _ = std::fs::remove_dir(&link_dir);
         let _ = std::fs::remove_dir_all(&root);
