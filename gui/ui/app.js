@@ -1835,17 +1835,17 @@
   }
 
   function drawLight(cv, id, time, angles, fanId) {
-    if (!D.visible(cv)) return;
+    if (!D.visible(cv)) return false;
     if (isRing(id)) {
       const o = headOpts(S.devOf(id), time, { leds: S.renderLight(S.lightOf(id), time, 24), shadowColor: 'rgba(0,0,0,.45)' });
       D.paint(cv, o, (ctx, w, hh) => D.head(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 10, o));
-      return;
+      return true;
     }
     const f = fanSpec(id);
     if (f.model === 'strip') {
       const leds = fanLeds(id, f, time), strips = Array.from({ length: f.count }, (_, i) => leds(i));
       D.paint(cv, ['strip', strips], (ctx, w, hh) => drawStrips(ctx, w, hh, strips));
-      return;
+      return true;
     }
     const resolvedFanId = fanId !== undefined ? fanId : ((S.fans().find((x) => lightForFan(x.id) === id) || {}).id || null);
     const rpm = resolvedFanId ? rpmOf(resolvedFanId) : 0;
@@ -1861,6 +1861,7 @@
         drawFan(ctx, w / 2, hh / 2, Math.min(w, hh) / 2.6, at[0] || 0, leds[0], f, rpm / 1500);
       }
     });
+    return true;
   }
 
   function lightEditor(host, id) {
@@ -1961,8 +1962,7 @@
       } else if (drewOnce && dt > 0) {
         return;
       }
-      drewOnce = true;
-      drawLight(cv, id, time, angles, fanId);
+      if (drawLight(cv, id, time, angles, fanId)) drewOnce = true;
     }));
     host.appendChild(el);
   }

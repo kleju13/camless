@@ -69,6 +69,9 @@ pub struct Options {
 
 pub struct Backend {
     inner: Mutex<Inner>,
+    /// Serializes config and profile writes across the async protocol worker pool
+    /// so concurrent mutations cannot collide on `camless.toml.tmp`.
+    write_lock: Mutex<()>,
     ui_dir: Option<PathBuf>,
     sandbox: bool,
     /// Called when the page has saved its last edits before the window closes.
@@ -94,6 +97,8 @@ struct SystemCache {
 struct Inner {
     path: PathBuf,
     follow_service: bool,
+    /// Set when the running service reports a config path outside camless's allowed folders.
+    external_service_config: Option<String>,
     link: Option<Arc<client::Link>>,
     paused: bool,
     /// Start with Windows, in a sandbox.
@@ -129,6 +134,7 @@ impl Backend {
             inner: Mutex::new(Inner {
                 path,
                 follow_service,
+                external_service_config: None,
                 link,
                 paused: false,
                 autostart: false,
@@ -137,6 +143,7 @@ impl Backend {
                 disk_gen: 0,
                 system_cache: None,
             }),
+            write_lock: Mutex::new(()),
             ui_dir: o.ui_dir,
             sandbox: o.sandbox,
             on_closed,
@@ -213,14 +220,38 @@ impl Backend {
             ("GET", "history") => self.history(query),
             ("GET", "games") => self.from_service("/v1/games", "game sessions"),
             ("GET", "game-art") => return game_art(query),
-            ("PUT", "config") => self.put_config(body),
-            ("POST", "profiles/switch") => self.switch_profile(body),
-            ("POST", "profiles/save-current") => self.save_current(body),
-            ("POST", "profiles/create") => self.create_profile(body),
-            ("POST", "profiles/rename") => self.rename_profile(body),
-            ("POST", "profiles/delete") => self.delete_profile(body),
-            ("POST", "import/cam") => self.import_cam(),
-            ("POST", "import/file") => self.import_file(body),
+            ("PUT", "config") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.put_config(body)
+            }
+            ("POST", "profiles/switch") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.switch_profile(body)
+            }
+            ("POST", "profiles/save-current") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.save_current(body)
+            }
+            ("POST", "profiles/create") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.create_profile(body)
+            }
+            ("POST", "profiles/rename") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.rename_profile(body)
+            }
+            ("POST", "profiles/delete") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.delete_profile(body)
+            }
+            ("POST", "import/cam") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.import_cam()
+            }
+            ("POST", "import/file") => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.import_file(body)
+            }
             ("POST", "service/start") => self.service(Action::Start),
             ("POST", "service/stop") => self.service(Action::Stop),
             ("POST", "service/restart") => self.service(Action::Restart),
@@ -261,7 +292,12 @@ impl Backend {
             if let Some(s) = status.as_ref().filter(|_| inner.follow_service) {
                 if let Some(p) = safe_service_config_path(&s.config_path) {
                     inner.path = p;
+                    inner.external_service_config = None;
+                } else {
+                    inner.external_service_config = Some(s.config_path.clone());
                 }
+            } else {
+                inner.external_service_config = None;
             }
             let path = inner.path.clone();
             let hit = inner.disk_cache.as_ref().filter(|c| {
@@ -275,7 +311,8 @@ impl Backend {
         let (config, load_error, profiles) = match cached_disk {
             Some((cfg, profiles)) => (Some(cfg), None, profiles),
             None => {
-                let pm = profiles_mtime(&path);
+                let pre_pm = profiles_mtime(&path);
+                let pre_main = config::stamp(&path, None);
                 let (config, load_error) = match read_config(&path) {
                     Ok(c) => (Some(c), None),
                     Err(e) => (None, Some(format!("{e:#}"))),
@@ -283,15 +320,20 @@ impl Backend {
                 let profiles = read_profiles(&path);
                 if let Some(cfg) = &config {
                     let cs = config::stamp(&path, cfg.profile.as_deref());
-                    let mut inner = self.lock();
-                    if inner.disk_gen == disk_gen && inner.path == path {
-                        inner.disk_cache = Some(DiskCache {
-                            path: path.clone(),
-                            config_stamp: cs,
-                            profiles_mtime: pm,
-                            config: cfg.clone(),
-                            profiles: profiles.clone(),
-                        });
+                    let post_pm = profiles_mtime(&path);
+                    let post_main = config::stamp(&path, None);
+                    // Cache only if the files did not change while we were reading them.
+                    if post_pm == pre_pm && post_main == pre_main {
+                        let mut inner = self.lock();
+                        if inner.disk_gen == disk_gen && inner.path == path {
+                            inner.disk_cache = Some(DiskCache {
+                                path: path.clone(),
+                                config_stamp: cs,
+                                profiles_mtime: post_pm,
+                                config: cfg.clone(),
+                                profiles: profiles.clone(),
+                            });
+                        }
                     }
                 }
                 (config, load_error, profiles)
@@ -581,6 +623,13 @@ impl Backend {
     fn service(&self, action: Action) -> Answer {
         if self.sandbox {
             bail_refused("the sandbox does not start or stop the service")?;
+        }
+        if matches!(action, Action::Restart) {
+            if let Some(ext) = self.lock().external_service_config.clone() {
+                bail_refused(format!(
+                    "the running service uses {ext}, outside camless's config folders; start camless-gui with --config to manage or restart it"
+                ))?;
+            }
         }
         // The file the service runs from, so a restart does not switch it to another.
         service::spawn(action, self.path())?;

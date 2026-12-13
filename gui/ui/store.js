@@ -60,12 +60,14 @@
   };
 
   let polling = 0;
+  let saveSeq = 0;
   async function poll() {
     clearTimeout(polling);
     polling = 0;
+    const seq = saveSeq;
     try {
       const s = await api('GET', 'state');
-      take(s);
+      take(s, seq !== saveSeq);
       st.linkDown = 0;
     } catch (e) {
       st.linkDown++;
@@ -74,10 +76,11 @@
     if (!document.hidden) { clearTimeout(polling); polling = setTimeout(poll, 1000); }
   }
 
-  function take(s) {
+  function take(s, skipConfig = false) {
     const first = !st.server;
     st.server = s;
     st.status = s.status;
+    if (skipConfig) { emit('state'); return; }
     if (s.config) {
       const disk = JSON.stringify(s.config);
       // Edits made elsewhere, e.g. by hand, are taken unless there are edits here.
@@ -120,6 +123,7 @@
     const sent = JSON.stringify(st.config);
     if (sent === st.failed) return;
     st.dirty = false;
+    saveSeq++;
     const run = (async () => {
       try {
         const r = await api('PUT', 'config', JSON.parse(sent));
@@ -133,6 +137,7 @@
         st.failed = sent;
         st.saveError = e.message;
       }
+      saveSeq++;
       emit('saved');
     })();
     st.saving = run;

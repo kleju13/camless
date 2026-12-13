@@ -53,11 +53,13 @@ impl Link {
         }
     }
 
-    /// Pauses or resumes background polling; resuming wakes the thread immediately.
+    /// Pauses or resumes background polling; resuming wakes the thread immediately
+    /// and clears `polled` so the first `/api/state` after restore waits briefly for fresh data.
     pub fn set_paused(&self, paused: bool) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.paused.swap(paused, Ordering::AcqRel);
         if prev && !paused {
+            s.polled = false;
             s.refresh = true;
             self.wake.notify_all();
         }
