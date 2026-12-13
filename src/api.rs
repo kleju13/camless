@@ -943,7 +943,9 @@ mod tests {
         let (code, head, _) = raw_exchange(addr, &req);
         assert_eq!(code, 202);
         assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
-        let Event::Frame { device, q565 } = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let Event::Frame { device, q565 } = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+            panic!("expected Event::Frame");
+        };
         assert_eq!(device, "kraken");
         assert!(!q565.is_empty());
 

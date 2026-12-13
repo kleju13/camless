@@ -80,6 +80,135 @@ const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   { Where the setup listed camless for one user, until 0.6.0-beta.6. }
   OldUninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{7D97C062-B088-4D5D-A5BE-24FFC0DC4483}_is1';
+  GENERIC_READ = $80000000;
+  GENERIC_WRITE = $40000000;
+  FILE_SHARE_READ = $00000001;
+  CREATE_NEW = 1;
+  OPEN_EXISTING = 3;
+  FILE_FLAG_OPEN_REPARSE_POINT = $00200000;
+  VOLUME_NAME_DOS = $00000000;
+  INVALID_HANDLE = $FFFFFFFF;
+  MAX_MODULE_BYTES = 1048576;
+  TOKEN_DUPLICATE = $0002;
+  TOKEN_IMPERSONATE = $0004;
+  TOKEN_QUERY = $0008;
+  TOKEN_ADJUST_DEFAULT = $0080;
+  DISABLE_MAX_PRIVILEGE = $0001;
+  LUA_TOKEN = $0004;
+  TOKEN_INTEGRITY_LEVEL = 25;
+  SE_GROUP_INTEGRITY = $00000020;
+
+type
+  TByHandleFileInformation = record
+    FileAttributes: DWORD;
+    CreationTimeLow: DWORD;
+    CreationTimeHigh: DWORD;
+    LastAccessTimeLow: DWORD;
+    LastAccessTimeHigh: DWORD;
+    LastWriteTimeLow: DWORD;
+    LastWriteTimeHigh: DWORD;
+    VolumeSerialNumber: DWORD;
+    FileSizeHigh: DWORD;
+    FileSizeLow: DWORD;
+    NumberOfLinks: DWORD;
+    FileIndexHigh: DWORD;
+    FileIndexLow: DWORD;
+  end;
+
+  TTokenMandatoryLabel = record
+    Sid: THandle;
+    Attributes: DWORD;
+    Pad0, Pad1, Pad2, Pad3, Pad4, Pad5, Pad6, Pad7: DWORD;
+  end;
+
+function CreateFileW(
+  lpFileName: String;
+  dwDesiredAccess, dwShareMode: DWORD;
+  lpSecurityAttributes: THandle;
+  dwCreationDisposition, dwFlagsAndAttributes: DWORD;
+  hTemplateFile: THandle
+): THandle;
+external 'CreateFileW@kernel32.dll stdcall';
+
+function GetFileInformationByHandle(
+  hFile: THandle;
+  var lpFileInformation: TByHandleFileInformation
+): BOOL;
+external 'GetFileInformationByHandle@kernel32.dll stdcall';
+
+function GetFinalPathNameByHandleW(
+  hFile: THandle;
+  lpszFilePath: String;
+  cchFilePath: DWORD;
+  dwFlags: DWORD
+): DWORD;
+external 'GetFinalPathNameByHandleW@kernel32.dll stdcall';
+
+function ReadFile(
+  hFile: THandle;
+  lpBuffer: AnsiString;
+  nNumberOfBytesToRead: DWORD;
+  var lpNumberOfBytesRead: DWORD;
+  lpOverlapped: THandle
+): BOOL;
+external 'ReadFile@kernel32.dll stdcall';
+
+function WriteFile(
+  hFile: THandle;
+  lpBuffer: AnsiString;
+  nNumberOfBytesToWrite: DWORD;
+  var lpNumberOfBytesWritten: DWORD;
+  lpOverlapped: THandle
+): BOOL;
+external 'WriteFile@kernel32.dll stdcall';
+
+function CloseHandle(hObject: THandle): BOOL;
+external 'CloseHandle@kernel32.dll stdcall';
+
+function GetCurrentProcess: THandle;
+external 'GetCurrentProcess@kernel32.dll stdcall';
+
+function LocalFree(hMem: THandle): THandle;
+external 'LocalFree@kernel32.dll stdcall';
+
+function OpenProcessToken(
+  ProcessHandle: THandle;
+  DesiredAccess: DWORD;
+  var TokenHandle: THandle
+): BOOL;
+external 'OpenProcessToken@advapi32.dll stdcall';
+
+function CreateRestrictedToken(
+  ExistingTokenHandle: THandle;
+  Flags, DisableSidCount: DWORD;
+  SidsToDisable: THandle;
+  DeletePrivilegeCount: DWORD;
+  PrivilegesToDelete: THandle;
+  RestrictedSidCount: DWORD;
+  SidsToRestrict: THandle;
+  var NewTokenHandle: THandle
+): BOOL;
+external 'CreateRestrictedToken@advapi32.dll stdcall';
+
+function ConvertStringSidToSidW(
+  StringSid: String;
+  var Sid: THandle
+): BOOL;
+external 'ConvertStringSidToSidW@advapi32.dll stdcall';
+
+function SetTokenInformation(
+  TokenHandle: THandle;
+  TokenInformationClass: DWORD;
+  var TokenInformation: TTokenMandatoryLabel;
+  TokenInformationLength: DWORD
+): BOOL;
+external 'SetTokenInformation@advapi32.dll stdcall';
+
+function ImpersonateLoggedOnUser(hToken: THandle): BOOL;
+external 'ImpersonateLoggedOnUser@advapi32.dll stdcall';
+
+function RevertToSelf: BOOL;
+external 'RevertToSelf@advapi32.dll stdcall';
 
 var
   { The folder of a camless installed for one user, which this setup replaces, or empty. }
@@ -92,12 +221,86 @@ begin
   Result := WizardIsTaskSelected('desktopicon') or HadDesktopShortcut;
 end;
 
+{ Whether the folder or file at Path is a link, such as a junction. }
+function IsLink(const Path: String): Boolean;
+var
+  Find: TFindRec;
+begin
+  Result := FindFirst(Path, Find);
+  if not Result then
+    Exit;
+  Result := Find.Attributes and FILE_ATTRIBUTE_REPARSE_POINT <> 0;
+  FindClose(Find);
+end;
+
+{ Whether S is an ASCII decimal integer in [MinVal, MaxVal]. }
+function ParseUintInRange(const S: String; MinVal, MaxVal: Integer): Boolean;
+var
+  I, Val: Integer;
+  Ch: Char;
+begin
+  Result := False;
+  if (Length(S) = 0) or (Length(S) > 5) then
+    Exit;
+  Val := 0;
+  for I := 1 to Length(S) do
+  begin
+    Ch := S[I];
+    if (Ch < '0') or (Ch > '9') then
+      Exit;
+    Val := Val * 10 + (Ord(Ch) - Ord('0'));
+  end;
+  Result := (Val >= MinVal) and (Val <= MaxVal);
+end;
+
+{ Whether Addr is strictly 127.x.y.z:<port> or [::1]:<port> with port in 1..65535. }
+function IsLoopbackListen(const Addr: String): Boolean;
+var
+  Rest, Host, PortStr, Octet: String;
+  Colon, Dot, Count: Integer;
+begin
+  Result := False;
+  if Copy(Addr, 1, 6) = '[::1]:' then
+  begin
+    PortStr := Copy(Addr, 7, Length(Addr) - 6);
+    Result := ParseUintInRange(PortStr, 1, 65535);
+    Exit;
+  end;
+  if Copy(Addr, 1, 4) <> '127.' then
+    Exit;
+  Colon := Pos(':', Addr);
+  if Colon <= 5 then
+    Exit;
+  Host := Copy(Addr, 5, Colon - 5);
+  PortStr := Copy(Addr, Colon + 1, Length(Addr) - Colon);
+  if not ParseUintInRange(PortStr, 1, 65535) then
+    Exit;
+  Rest := Host;
+  Count := 0;
+  while True do
+  begin
+    Count := Count + 1;
+    Dot := Pos('.', Rest);
+    if Dot = 0 then
+    begin
+      if (Count <> 3) or not ParseUintInRange(Rest, 0, 255) then
+        Exit;
+      Break;
+    end;
+    Octet := Copy(Rest, 1, Dot - 1);
+    if (Count >= 3) or not ParseUintInRange(Octet, 0, 255) then
+      Exit;
+    Rest := Copy(Rest, Dot + 1, Length(Rest) - Dot);
+  end;
+  Result := True;
+end;
+
 { The service's API address: listen under [api] in camless.toml, which is next to the exe if there
   is one, also the exe of a camless this setup replaces, else in %APPDATA%\camless. }
 function ApiAddress: String;
 var
   Lines: TArrayOfString;
-  Path, Line: String;
+  Path, Line, Candidate: String;
   I, Q: Integer;
   InApi: Boolean;
 begin
@@ -107,9 +310,10 @@ begin
     Path := OldDir + '\camless.toml';
   if not FileExists(Path) then
     Path := ExpandConstant('{userappdata}\camless\camless.toml');
-  if not LoadStringsFromFile(Path, Lines) then
+  if IsLink(ExtractFileDir(Path)) or IsLink(Path) or not LoadStringsFromFile(Path, Lines) then
     Exit;
   InApi := False;
+  Candidate := '';
   for I := 0 to GetArrayLength(Lines) - 1 do
   begin
     Line := Trim(Lines[I]);
@@ -123,10 +327,12 @@ begin
         Line := Copy(Line, Q + 1, Length(Line));
         Q := Pos('"', Line);
         if Q > 1 then
-          Result := Copy(Line, 1, Q - 1);
+          Candidate := Copy(Line, 1, Q - 1);
       end;
     end;
   end;
+  if IsLoopbackListen(Candidate) then
+    Result := Candidate;
 end;
 
 { Sends a request to the service's API and returns the HTTP status, or 0 if nothing answers. }
@@ -197,18 +403,6 @@ begin
   Result := Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN ' + TaskName + ' /F', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
-{ Whether the folder or file at Path is a link, such as a junction. }
-function IsLink(const Path: String): Boolean;
-var
-  Find: TFindRec;
-begin
-  Result := FindFirst(Path, Find);
-  if not Result then
-    Exit;
-  Result := Find.Attributes and FILE_ATTRIBUTE_REPARSE_POINT <> 0;
-  FindClose(Find);
-end;
-
 { Until 0.6.0-beta.6 the setup installed camless for one user, in a folder of theirs. This finds
   that copy, before the service is stopped and the new one's shortcuts are made. A folder that
   is a link is left alone: it could lead to another program's folder. }
@@ -252,23 +446,92 @@ begin
   RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, OldUninstallKey);
 end;
 
-{ Copies a PawnIO module the user put next to the old camless.exe to the new one. Only a plain
-  file of a module's size: a link there could name a file the user may not read. }
+{ Resolves the final DOS path of an open handle, stripping the \\?\ prefix. }
+function HandleFinalPath(Handle: THandle): String;
+var
+  Buf: String;
+  Len, Got: DWORD;
+begin
+  Result := '';
+  Len := GetFinalPathNameByHandleW(Handle, '', 0, VOLUME_NAME_DOS);
+  if Len = 0 then
+    Exit;
+  SetLength(Buf, Len);
+  Got := GetFinalPathNameByHandleW(Handle, Buf, Len, VOLUME_NAME_DOS);
+  if (Got = 0) or (Got >= Len) then
+    Exit;
+  SetLength(Buf, Got);
+  if Copy(Buf, 1, 4) = '\\?\' then
+    Buf := Copy(Buf, 5, Length(Buf) - 4);
+  Result := Buf;
+end;
+
+{ Copies a PawnIO module the user put next to the old camless.exe to the new one. Opens
+  the file once without following reparse points, checks attributes, size and final path
+  on that handle, and creates Target with CREATE_NEW so a junction or race cannot read
+  outside OldDir or overwrite an existing module. }
 procedure CopyModule(const Name: String);
 var
-  Find: TFindRec;
-  Plain: Boolean;
-  Old, Target: String;
+  Programs, Old, Target, FinalPath, Prefix: String;
+  Src, Dst: THandle;
+  Info: TByHandleFileInformation;
+  Buf: AnsiString;
+  BytesRead, BytesWritten, Total: DWORD;
+  Copied: Boolean;
 begin
+  Programs := ExpandConstant('{localappdata}\Programs');
+  if IsLink(Programs) or IsLink(OldDir) then
+    Exit;
   Old := OldDir + '\' + Name;
   Target := ExpandConstant('{app}\') + Name;
-  if not FindFirst(Old, Find) then
+  if FileExists(Target) then
     Exit;
-  Plain := (Find.Attributes and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT) = 0)
-    and (Find.SizeHigh = 0) and (Find.SizeLow < 1048576);
-  FindClose(Find);
-  if Plain and not FileExists(Target) then
-    CopyFile(Old, Target, True);
+  Src := CreateFileW(Old, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0);
+  if (Src = 0) or (Src = INVALID_HANDLE) then
+    Exit;
+  try
+    if not GetFileInformationByHandle(Src, Info) then
+      Exit;
+    if (Info.FileAttributes and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT) <> 0)
+        or (Info.FileSizeHigh <> 0) or (Info.FileSizeLow >= MAX_MODULE_BYTES) then
+      Exit;
+    FinalPath := HandleFinalPath(Src);
+    Prefix := OldDir + '\';
+    if (Length(FinalPath) <= Length(Prefix))
+        or (CompareText(Copy(FinalPath, 1, Length(Prefix)), Prefix) <> 0) then
+      Exit;
+    Dst := CreateFileW(Target, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+    if (Dst = 0) or (Dst = INVALID_HANDLE) then
+      Exit;
+    Copied := False;
+    try
+      SetLength(Buf, 65536);
+      Total := 0;
+      while True do
+      begin
+        BytesRead := 0;
+        if not ReadFile(Src, Buf, 65536, BytesRead, 0) then
+          Exit;
+        if BytesRead = 0 then
+          Break;
+        if (BytesRead >= MAX_MODULE_BYTES) or (Total + BytesRead >= MAX_MODULE_BYTES) then
+          Exit;
+        BytesWritten := 0;
+        if not WriteFile(Dst, Buf, BytesRead, BytesWritten, 0) then
+          Exit;
+        if BytesWritten <> BytesRead then
+          Exit;
+        Total := Total + BytesRead;
+      end;
+      Copied := True;
+    finally
+      CloseHandle(Dst);
+      if not Copied then
+        DeleteFile(Target);
+    end;
+  finally
+    CloseHandle(Src);
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -327,6 +590,55 @@ begin
     MsgBox('camless could not delete its scheduled task ' + TaskName + '. Delete it in Task Scheduler.', mbError, MB_OK);
 end;
 
+{ Deletes a user-writable folder after dropping administrator privileges on the current
+  thread via a Medium-integrity LUA restricted token. ExecAsOriginalUser is not supported
+  at uninstall time in Inno Setup, so impersonating a restricted token keeps OS access
+  checks at standard-user rights and prevents an elevated delete through a junction or race. }
+procedure DeleteUserDir(const Parent, Name: String);
+var
+  Dir: String;
+  Token, Restricted, MediumSid: THandle;
+  Tml: TTokenMandatoryLabel;
+begin
+  Dir := Parent + '\' + Name;
+  if not DirExists(Dir) or IsLink(Parent) or IsLink(Dir) then
+    Exit;
+  Token := 0;
+  if not OpenProcessToken(GetCurrentProcess, TOKEN_DUPLICATE or TOKEN_IMPERSONATE or TOKEN_QUERY or TOKEN_ADJUST_DEFAULT, Token) then
+    Exit;
+  try
+    Restricted := 0;
+    if not CreateRestrictedToken(Token, DISABLE_MAX_PRIVILEGE or LUA_TOKEN, 0, 0, 0, 0, 0, 0, Restricted) then
+      Exit;
+    try
+      MediumSid := 0;
+      if not ConvertStringSidToSidW('S-1-16-8192', MediumSid) then
+        Exit;
+      try
+        Tml.Sid := MediumSid;
+        Tml.Attributes := SE_GROUP_INTEGRITY;
+        if not SetTokenInformation(Restricted, TOKEN_INTEGRITY_LEVEL, Tml, SizeOf(Tml)) then
+          Exit;
+      finally
+        LocalFree(MediumSid);
+      end;
+      if ImpersonateLoggedOnUser(Restricted) then
+      begin
+        try
+          if not IsLink(Parent) and not IsLink(Dir) then
+            DelTree(Dir, True, True, True);
+        finally
+          RevertToSelf;
+        end;
+      end;
+    finally
+      CloseHandle(Restricted);
+    end;
+  finally
+    CloseHandle(Token);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep <> usPostUninstall then
@@ -339,8 +651,8 @@ begin
       + #13#10 + ExpandConstant('{app}\data'),
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
   begin
-    DelTree(ExpandConstant('{userappdata}\camless'), True, True, True);
-    DelTree(ExpandConstant('{localappdata}\camless'), True, True, True);
+    DeleteUserDir(ExpandConstant('{userappdata}'), 'camless');
+    DeleteUserDir(ExpandConstant('{localappdata}'), 'camless');
     { The service's own folder for the history, while it runs as administrator. }
     DelTree(ExpandConstant('{app}\data'), True, True, True);
     RemoveDir(ExpandConstant('{app}'));

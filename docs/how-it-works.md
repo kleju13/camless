@@ -22,7 +22,7 @@ The switch is unavailable on standard (non-administrator) accounts.
 External dependencies are checked every 5 seconds and shown under *Settings → Software from elsewhere*:
 
 - **PawnIO** (Windows): kernel driver used by FanControl and LibreHardwareMonitor to read CPU sensors (`C:\Program Files\PawnIO\PawnIOLib.dll`).
-- **`IntelMSR.bin` or `AMDFamily17.bin`** (Windows): PawnIO's signed CPU module, placed next to `camless.exe` (or set via `pawnio_module` in `camless.toml`). When these files appear, the service retries PawnIO every 5 seconds for 30 seconds so CPU readings start without a restart. Administrator rights are still required.
+- **`IntelMSR.bin` or `AMDFamily17.bin`** (Windows): PawnIO's signed CPU module, placed next to `camless.exe` (or set via `pawnio_module` in `camless.toml` when not running as the installed administrator service in Program Files, which ignores `pawnio_module` and reads only next to `camless.exe`). When these files appear, the service retries PawnIO every 5 seconds for 30 seconds so CPU readings start without a restart. Administrator rights are still required.
 - **GPU sensors** (Windows): NVIDIA cards report temperature, load and power through NVML. Other cards (AMD, Intel) report temperature and load via Windows' built-in GPU counters (the same ones Task Manager uses). AMD power comes from ADL when available; run `camless report` to inspect how power was read.
 - **Chromium browser**: only needed when an LCD uses `mode = "web"`.
 - **`curl`** (Linux): only needed for self-updates.

@@ -5,8 +5,6 @@
 
 use camless_core::config::{Config, LcdMode};
 use camless_core::status::Requirement;
-#[cfg(windows)]
-use std::path::Path;
 
 /// What camless needs from elsewhere on this PC, in the order the app lists it.
 pub fn check(cfg: &Config) -> Vec<Requirement> {
@@ -14,16 +12,17 @@ pub fn check(cfg: &Config) -> Vec<Requirement> {
     let browser = browser(web_lcd, crate::web::browser_name().is_some());
     #[cfg(windows)]
     {
+        let configured = if crate::state::own().is_some() { None } else { cfg.pawnio_module.as_deref() };
         let module = crate::sensors::pawnio_module_path(cfg.pawnio_module.as_ref());
         let cpu = crate::sensors::cpu_name();
         vec![
-            pawnio(Path::new(crate::sensors::PAWNIO_LIB).is_file()),
+            pawnio(crate::sensors::pawnio_lib_path().is_file()),
             pawnio_module(
                 crate::sensors::cpu_maker(),
                 cpu.as_deref(),
                 crate::sensors::pawnio_module_file(),
-                module.is_file(),
-                cfg.pawnio_module.as_deref(),
+                crate::sensors::pawnio_module_present(&module),
+                configured,
             ),
             browser,
         ]

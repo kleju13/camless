@@ -117,26 +117,22 @@ mod nvidia {
                 let lib = crate::sensors::nvml_library()?;
                 let init: unsafe extern "C" fn() -> i32 = *lib.get(b"nvmlInit_v2\0")?;
                 // Every function first, so a missing one returns before NVML starts.
-                let api = Api {
-                    shutdown: *lib.get(b"nvmlShutdown\0")?,
-                    count: *lib.get(b"nvmlDeviceGetCount_v2\0")?,
-                    by_index: *lib.get(b"nvmlDeviceGetHandleByIndex_v2\0")?,
-                    name: *lib.get(b"nvmlDeviceGetName\0")?,
-                    num_fans: *lib.get(b"nvmlDeviceGetNumFans\0")?,
-                    min_max: *lib.get(b"nvmlDeviceGetMinMaxFanSpeed\0")?,
-                    speed: *lib.get(b"nvmlDeviceGetFanSpeed_v2\0")?,
-                    set_speed: *lib.get(b"nvmlDeviceSetFanSpeed_v2\0")?,
-                    set_default: *lib.get(b"nvmlDeviceSetDefaultFanSpeed_v2\0")?,
-                    rpm: lib.get(b"nvmlDeviceGetFanSpeedRPM\0").ok().map(|f| *f),
-                    _lib: lib,
-                };
+                let shutdown = *lib.get(b"nvmlShutdown\0")?;
+                let count = *lib.get(b"nvmlDeviceGetCount_v2\0")?;
+                let by_index = *lib.get(b"nvmlDeviceGetHandleByIndex_v2\0")?;
+                let name = *lib.get(b"nvmlDeviceGetName\0")?;
+                let num_fans = *lib.get(b"nvmlDeviceGetNumFans\0")?;
+                let min_max = *lib.get(b"nvmlDeviceGetMinMaxFanSpeed\0")?;
+                let speed = *lib.get(b"nvmlDeviceGetFanSpeed_v2\0")?;
+                let set_speed = *lib.get(b"nvmlDeviceSetFanSpeed_v2\0")?;
+                let set_default = *lib.get(b"nvmlDeviceSetDefaultFanSpeed_v2\0")?;
+                let rpm = lib.get(b"nvmlDeviceGetFanSpeedRPM\0").ok().map(|f| *f);
                 let code = init();
                 if code != 0 {
-                    // Dropped without nvmlShutdown: NVML did not start.
-                    std::mem::forget(api);
+                    // `lib` drops cleanly here without calling `nvmlShutdown`.
                     bail!(nvml_error(code, "nvmlInit"));
                 }
-                Ok(api)
+                Ok(Api { _lib: lib, shutdown, count, by_index, name, num_fans, min_max, speed, set_speed, set_default, rpm })
             }
         }
 
@@ -186,9 +182,12 @@ mod nvidia {
     }
 
     /// Gives every fan of every card back to its curve after a camless that did not,
-    /// whatever the settings say now.
+    /// whatever the settings say now. When the installed service runs elevated from
+    /// Program Files, it checks and removes only its own marker there, never one in
+    /// the user-writable `%APPDATA%` folder.
     pub fn hand_back_abandoned() {
-        if TAKEN.load(Ordering::SeqCst) > 0 || !(marker().exists() || old_marker().exists()) {
+        let m = marker();
+        if TAKEN.load(Ordering::SeqCst) > 0 || !m.exists() {
             return;
         }
         let Ok(api) = Api::open() else { return };
@@ -204,28 +203,56 @@ mod nvidia {
             }
         }
         if all {
-            let _ = std::fs::remove_file(marker());
-            let _ = std::fs::remove_file(old_marker());
+            let _ = std::fs::remove_file(&m);
         }
     }
 
+    /// Cached NVIDIA cards with fans: `(probed_at, [(id, nvml index)])`. Cached for
+    /// [`PROBE_TTL`] so 5 s scans do not load, initialize and shut down `nvml.dll` on
+    /// every tick, while still picking up newly added cards periodically and re-probing
+    /// immediately if a live card stops answering.
+    const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    static PROBED: Mutex<Option<(std::time::Instant, Vec<(String, CString)>)>> = Mutex::new(None);
+
     /// Every NVIDIA card with a fan, by NVML's index.
     pub fn found() -> Vec<Found> {
-        let Ok(api) = Api::open() else { return Vec::new() };
+        if let Some((at, cached)) = PROBED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if at.elapsed() < PROBE_TTL {
+                return cached.iter().map(|(id, path)| Found { model: &MODEL, id: id.clone(), path: path.clone() }).collect();
+            }
+        }
+        // Only cache a complete, successful probe so a transient NVML startup
+        // failure or partial device lookup is retried on the next scan.
+        let Some((probed, complete)) = probe() else {
+            return Vec::new();
+        };
+        let out = probed.iter().map(|(id, path)| Found { model: &MODEL, id: id.clone(), path: path.clone() }).collect();
+        if complete {
+            *PROBED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), probed));
+        }
+        out
+    }
+
+    fn probe() -> Option<(Vec<(String, CString)>, bool)> {
+        let api = Api::open().ok()?;
         let mut count = 0;
         if unsafe { (api.count)(&mut count) } != 0 {
-            return Vec::new();
+            return None;
         }
         let mut out = Vec::new();
+        let mut complete = true;
         for i in 0..count {
-            let Ok(dev) = api.device(i) else { continue };
+            let Ok(dev) = api.device(i) else {
+                complete = false;
+                continue;
+            };
             if api.fans(dev) == 0 {
                 continue;
             }
             let id = if out.is_empty() { MODEL.slug.to_string() } else { format!("{}#{}", MODEL.slug, out.len() + 1) };
-            out.push(Found { model: &MODEL, id, path: CString::new(i.to_string()).unwrap_or_default() });
+            out.push((id, CString::new(i.to_string()).unwrap_or_default()));
         }
-        out
+        Some((out, complete))
     }
 
     /// Fans NVML would not let camless set, by card and fan, with why: left out when
@@ -249,7 +276,13 @@ mod nvidia {
         pub fn open(found: &Found) -> Result<Nvidia> {
             let index: u32 = found.path.to_str().ok().and_then(|s| s.parse().ok()).context("no GPU index")?;
             let api = Api::open()?;
-            let dev = api.device(index)?;
+            let dev = match api.device(index) {
+                Ok(dev) => dev,
+                Err(e) => {
+                    *PROBED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(e);
+                }
+            };
             let n = api.fans(dev);
             if n == 0 {
                 bail!("the card reports no fans");
@@ -314,6 +347,7 @@ mod nvidia {
                 let mut speed = 0;
                 let code = unsafe { (self.api.speed)(self.dev, f, &mut speed) };
                 if code != 0 {
+                    *PROBED.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     bail!(nvml_error(code, "nvmlDeviceGetFanSpeed_v2"));
                 }
                 let rpm = self.api.rpm.and_then(|get| {
@@ -329,9 +363,11 @@ mod nvidia {
             for &(id, duty) in duties {
                 let i = self.fan(id).with_context(|| format!("no fan {id:?} on the {}", self.name))?;
                 let duty = duty.clamp(self.min, self.max);
-                if !self.taken[i] {
-                    // Written down first, and taken before the call: one that fails
-                    // can have left the fan manual already.
+                let newly_taken = !self.taken[i];
+                let had_marker = newly_taken && marker().exists();
+                if newly_taken {
+                    // Written down before the call so a crash mid-call still hands
+                    // the fan back on the next start.
                     let m = marker();
                     if let Some(dir) = m.parent() {
                         std::fs::create_dir_all(dir).with_context(|| format!("writing {}", m.display()))?;
@@ -342,6 +378,18 @@ mod nvidia {
                 }
                 let code = unsafe { (self.api.set_speed)(self.dev, self.fans[i].0, u32::from(duty)) };
                 if code != 0 {
+                    // Codes 3 (NOT_SUPPORTED) and 4 (NO_PERMISSION) mean NVML never
+                    // switched the fan to manual. For any other error, restore default
+                    // before clearing ownership, and never delete a pre-existing crash
+                    // marker that may cover another card.
+                    let untouched = code == 3 || code == 4;
+                    let restored = untouched || unsafe { (self.api.set_default)(self.dev, self.fans[i].0) } == 0;
+                    if newly_taken && restored {
+                        self.taken[i] = false;
+                        if TAKEN.fetch_sub(1, Ordering::SeqCst) == 1 && !had_marker {
+                            let _ = std::fs::remove_file(marker());
+                        }
+                    }
                     let why = nvml_error(code, "nvmlDeviceSetFanSpeed_v2");
                     // The fan, or every fan without administrator rights, is left out
                     // until the service starts again, rather than taken over and over.
