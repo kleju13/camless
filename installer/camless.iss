@@ -233,31 +233,66 @@ begin
   FindClose(Find);
 end;
 
-{ Whether Addr is strictly 127.0.0.1:<port> or [::1]:<port> with port in 1..65535. }
-function IsLoopbackListen(const Addr: String): Boolean;
+{ Whether S is an ASCII decimal integer in [MinVal, MaxVal]. }
+function ParseUintInRange(const S: String; MinVal, MaxVal: Integer): Boolean;
 var
-  PortStr: String;
-  I, Port: Integer;
+  I, Val: Integer;
   Ch: Char;
 begin
   Result := False;
-  if Copy(Addr, 1, 10) = '127.0.0.1:' then
-    PortStr := Copy(Addr, 11, Length(Addr) - 10)
-  else if Copy(Addr, 1, 6) = '[::1]:' then
-    PortStr := Copy(Addr, 7, Length(Addr) - 6)
-  else
+  if (Length(S) = 0) or (Length(S) > 5) then
     Exit;
-  if (Length(PortStr) = 0) or (Length(PortStr) > 5) then
-    Exit;
-  Port := 0;
-  for I := 1 to Length(PortStr) do
+  Val := 0;
+  for I := 1 to Length(S) do
   begin
-    Ch := PortStr[I];
+    Ch := S[I];
     if (Ch < '0') or (Ch > '9') then
       Exit;
-    Port := Port * 10 + (Ord(Ch) - Ord('0'));
+    Val := Val * 10 + (Ord(Ch) - Ord('0'));
   end;
-  Result := (Port >= 1) and (Port <= 65535);
+  Result := (Val >= MinVal) and (Val <= MaxVal);
+end;
+
+{ Whether Addr is strictly 127.x.y.z:<port> or [::1]:<port> with port in 1..65535. }
+function IsLoopbackListen(const Addr: String): Boolean;
+var
+  Rest, Host, PortStr, Octet: String;
+  Colon, Dot, Count: Integer;
+begin
+  Result := False;
+  if Copy(Addr, 1, 6) = '[::1]:' then
+  begin
+    PortStr := Copy(Addr, 7, Length(Addr) - 6);
+    Result := ParseUintInRange(PortStr, 1, 65535);
+    Exit;
+  end;
+  if Copy(Addr, 1, 4) <> '127.' then
+    Exit;
+  Colon := Pos(':', Addr);
+  if Colon <= 5 then
+    Exit;
+  Host := Copy(Addr, 5, Colon - 5);
+  PortStr := Copy(Addr, Colon + 1, Length(Addr) - Colon);
+  if not ParseUintInRange(PortStr, 1, 65535) then
+    Exit;
+  Rest := Host;
+  Count := 0;
+  while True do
+  begin
+    Count := Count + 1;
+    Dot := Pos('.', Rest);
+    if Dot = 0 then
+    begin
+      if (Count <> 3) or not ParseUintInRange(Rest, 0, 255) then
+        Exit;
+      Break;
+    end;
+    Octet := Copy(Rest, 1, Dot - 1);
+    if (Count >= 3) or not ParseUintInRange(Octet, 0, 255) then
+      Exit;
+    Rest := Copy(Rest, Dot + 1, Length(Rest) - Dot);
+  end;
+  Result := True;
 end;
 
 { The service's API address: listen under [api] in camless.toml, which is next to the exe if there

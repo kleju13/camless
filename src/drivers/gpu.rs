@@ -378,11 +378,15 @@ mod nvidia {
                 }
                 let code = unsafe { (self.api.set_speed)(self.dev, self.fans[i].0, u32::from(duty)) };
                 if code != 0 {
-                    // Only roll back ownership and clear the marker if no pre-existing
-                    // crash marker was present or we confirmed restoration to default.
-                    if newly_taken && (!had_marker || unsafe { (self.api.set_default)(self.dev, self.fans[i].0) } == 0) {
+                    // Codes 3 (NOT_SUPPORTED) and 4 (NO_PERMISSION) mean NVML never
+                    // switched the fan to manual. For any other error, restore default
+                    // before clearing ownership, and never delete a pre-existing crash
+                    // marker that may cover another card.
+                    let untouched = code == 3 || code == 4;
+                    let restored = untouched || unsafe { (self.api.set_default)(self.dev, self.fans[i].0) } == 0;
+                    if newly_taken && restored {
                         self.taken[i] = false;
-                        if TAKEN.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        if TAKEN.fetch_sub(1, Ordering::SeqCst) == 1 && !had_marker {
                             let _ = std::fs::remove_file(marker());
                         }
                     }
