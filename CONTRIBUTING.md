@@ -1,85 +1,99 @@
 # Contributing
 
-The maintainer can only test a Kraken Elite 2024 and a Control Hub. Every other NZXT device needs someone who owns it. A driver is one Rust file. The service, the config and the app pick a new device up from what the driver describes, so nothing else changes.
+The maintainer only owns a Kraken Elite 2024 and a Control Hub. Support for every other device relies on people who own the hardware. Each driver is a single Rust file, and the service, config and UI pick up new models automatically from what the driver describes.
 
-If you own such a device but will not write the driver, open a [hardware report](https://github.com/kleju13/camless/issues/new?template=hardware-report.yml). `camless report` prints what it needs: the device's USB interfaces, endpoints and HID report ids, and what the service knows. It only reads standard USB descriptors. With an older camless, or without it, the device's name and its Hardware Ids from Device Manager, or its line from `lsusb` on Linux, are a start.
+If you own an unsupported device and do not want to write a driver yourself, open a [hardware report](https://github.com/kleju13/camless/issues/new?template=hardware-report.yml). Run `camless report` to collect the USB interfaces, endpoints and HID report IDs (it only reads standard USB descriptors). Without camless, the device name plus Device Manager Hardware IDs (Windows) or `lsusb` output (Linux) is enough to start.
 
-The project is under the [GNU AGPL v3](LICENSE). By opening a pull request you agree that your contribution is licensed under it too.
+This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request you agree that your contribution is licensed under the same terms.
 
 ## Layout
 
-| Path | What |
+| Path | Purpose |
 |---|---|
-| `src/` | the `camless` crate: the service, drivers and CLI |
-| `src/drivers/<model>.rs` | one device: its protocol and a `Driver` |
-| `src/drivers/mod.rs` | the `Driver` and `Lcd` traits, `MODELS`, bus scanning |
-| `src/drivers/hid.rs`, `hue2.rs` | shared HID I/O and the Hue 2 lighting protocol |
-| `src/drivers/usb.rs`, `serial.rs`, `winhid.rs`, `hidraw.rs`, `vendor.rs` | USB transfers (WinUSB, usbfs on Linux), USB serial ports, HID calls hidapi lacks on Windows, Lian Li's reports on Linux, and other brands' apps |
-| `src/daemon.rs` | the service loop: curves, duties, reloads, failsafes |
-| `src/web.rs`, `src/cdp.rs` | web pages on an LCD: a headless browser driven over the DevTools protocol |
-| `src/backdrop.rs` | a moving background a page hands over, which camless plays under the page |
-| `src/history.rs` | sensor and fan history: the last hour in memory, minutes on disk for 30 days |
-| `src/games.rs`, `src/games/linux.rs`, `src/fps.rs` | game sessions, Linux's processes, and frame rates from the graphics kernel's ETW events |
-| `src/mcp.rs` | `camless mcp`: an MCP server for AI assistants, on top of the local API |
-| `core/` | config and profiles, curve engine, CAM import, status types; no hardware code |
-| `gui/` | the app: tray icon, WebView2 window (`app.rs`; GTK and WebKitGTK in `app_gtk.rs` on Linux), the JSON API its page uses, and updates from GitHub releases |
-| `gui/ui/` | the app's page: HTML, CSS and plain JavaScript, built into `camless-gui.exe` |
-| `installer/camless.iss` | the Inno Setup script for `camless-setup.exe`, which installs, updates and uninstalls both exes |
-| `linux/` | the Linux install: udev rules, the systemd user service, the desktop entry, `install.sh` and `uninstall.sh` |
-| `scripts/` | `package.ps1` builds the setup; `install.ps1` installs the latest release; `package-linux.sh` builds the Linux tarball |
-| `.github/workflows/` | `ci.yml` tests and packages every pull request; `release.yml` publishes a release for a `v*` tag |
-| `tools/capture/` | Frida scripts that log what CAM sends to a device |
-| `tools/icon/` | draws the logo into `gui/camless.ico`, the icon in both exes, the tray and the window, and into `gui/icon.svg` |
-| `docs/protocol.md` | protocol notes per device |
+| `src/` | `camless` crate: service, drivers and CLI |
+| `src/drivers/<model>.rs` | single device driver and protocol implementation |
+| `src/drivers/mod.rs` | `Driver` and `Lcd` traits, `MODELS`, bus scanning |
+| `src/drivers/hid.rs`, `hue2.rs` | shared HID I/O and Hue 2 lighting protocol |
+| `src/drivers/usb.rs`, `serial.rs`, `winhid.rs`, `hidraw.rs`, `vendor.rs` | USB bulk transfers (WinUSB/usbfs), serial ports, Windows HID helpers, Linux hidraw helpers, vendor app detection |
+| `src/daemon.rs` | service loop: curves, duties, reloads, failsafes |
+| `src/web.rs`, `src/cdp.rs` | headless Chromium LCD rendering over DevTools pipes |
+| `src/backdrop.rs` | baked background loop playback behind LCD web pages |
+| `src/history.rs` | sensor and fan history (1 h in RAM, 30 d CSV on disk) |
+| `src/games.rs`, `src/games/linux.rs`, `src/fps.rs` | game session tracking and Windows ETW frame rates |
+| `src/mcp.rs` | `camless mcp` stdio server |
+| `core/` | config, profiles, curve engine, CAM import, status types (no hardware code) |
+| `gui/` | tray icon, WebView2 (`app.rs`) / GTK+WebKitGTK (`app_gtk.rs`), local JSON API and updater |
+| `gui/ui/` | frontend HTML, CSS and vanilla JS embedded into `camless-gui` (add new files to `gui/src/assets.rs`) |
+| `installer/camless.iss` | Inno Setup script for `camless-setup.exe` |
+| `linux/` | udev rules, systemd user unit, desktop entry, `install.sh` and `uninstall.sh` |
+| `scripts/` | `package.ps1`, `install.ps1`, `package-linux.sh` |
+| `.github/workflows/` | `ci.yml` (PR builds/tests) and `release.yml` (`v*` tag releases) |
+| `tools/capture/` | Frida scripts for logging NZXT CAM USB/HID traffic |
+| `tools/icon/` | generates `gui/camless.ico` and `gui/icon.svg` |
+| `docs/protocol.md` | wire protocol notes per device |
 
 ## Adding a device
 
-1. **Find what CAM sends.** Start with [liquidctl](https://github.com/liquidctl/liquidctl): many NZXT devices are documented there, and its sources are the best reference. If it is not there, capture CAM (below).
-2. **Write `src/drivers/<model>.rs`.** Use `control_hub.rs` (fans and lights only) or `kraken_elite_v2.rs` (pump, stored curves, LCD) as a template:
-   - a `pub const MODEL: Model`, from `Model::hid(vid, pid, slug, name, open)`: the USB vendor and product id, a slug for the config (`smart-device-v2`, `rgb-fan-controller`), and the name people know it by. Set `interface` if the device has several HID interfaces. `Model::usb` is for a device that is not HID, which camless reaches through WinUSB, or usbfs on Linux (`usb.rs`). Set `experimental: true` when no other program drives the device the way the driver does, for example when Nexus leaves it out and the driver follows liquidctl alone, or when the program it follows calls its own support experimental. Another brand's device comes from `Model::vendor_hid`, with its `Vendor` (the app camless leaves it to, by process name) and its `usage`: its vendor-defined HID collection, `Usage::Exact` when a source names it, or `Usage::Vendor` with the report lengths when it does not, so that no keyboard or mouse of that brand ever matches (`lianli.rs`, `umbra.rs`). A hub on a USB serial port comes from `Model::vendor_serial` (`hyte.rs`). Both are experimental;
-   - `describe()`: its fan channels (`pump: true` for pumps, `min_duty`, `device_curves` if it can store curves), light channels with LED counts (and `modes` if they take fewer than the Hue 2 effects), and the LCD;
-   - `sensors()` and `poll()`: readings by the driver's own ids, such as `liquid`;
-   - `set_duties()`, `set_lighting()`, and `store_curve()` / `lcd()` where the device supports them;
-   - pure functions that build and parse reports, with unit tests against captured bytes.
-3. **List it** in `MODELS` in `src/drivers/mod.rs`, and its USB id in `linux/71-camless.rules` (a `tty` line for a serial port), so that Linux lets the user open it. A test checks that the two match.
-4. **Check it** with `camless status`. It opens the device once and prints every channel and sensor. Then use `camless run --verbose` with a small config.
-5. **Add it to `hardware/verified.toml`** only for what you ran on the hardware, with what you checked and the issue or pull request as the source. `describe()` takes `verified` from that list with `MODEL.verified()`, and `experimental` with `MODEL.is_experimental()`. The app shows any other device as unverified, or experimental, and asks its owner how it works. Say in the module comment and the pull request what you tested.
-6. **Add a section** to `docs/protocol.md`.
+1. **Research the protocol.** Start with [liquidctl](https://github.com/liquidctl/liquidctl) and the Linux kernel drivers. If the device is not documented there, capture CAM traffic (see [Capturing CAM](#capturing-cam)).
+2. **Implement `src/drivers/<model>.rs`.** Use `control_hub.rs` (fans and lighting) or `kraken_elite_v2.rs` (pump, stored curves, LCD) as a reference:
+   - Define `pub const MODEL: Model` using the matching constructor:
+     - `Model::hid(vid, pid, slug, name, open)` for standard NZXT HID devices (set `interface` if multiple HID interfaces exist).
+     - `Model::usb(...)` for non-HID USB devices (WinUSB on Windows, usbfs on Linux).
+     - `Model::vendor_hid(..., vendor, usage, open)` for third-party hubs, using `Usage::Exact` or `Usage::Vendor` so keyboards and mice never match (see `lianli.rs`, `umbra.rs`).
+     - `Model::vendor_serial(...)` for third-party USB serial hubs (see `hyte.rs`).
+     - Set `experimental: true` when the driver has no real-hardware run in camless and relies on a single upstream source or experimental upstream support (all third-party hubs are experimental by default).
+   - Implement `describe()` (fan channels with `pump`, `min_duty`, `device_curves`; light channels with LED counts and supported `modes`; LCD), `sensors()`, `poll()`, `set_duties()`, `set_lighting()`, and `store_curve()` / `lcd()` where supported.
+   - Keep report builders and parsers as pure functions with unit tests against captured bytes.
+3. **Register the model.** Add it to `MODELS` in `src/drivers/mod.rs` and add its USB ID to `linux/71-camless.rules` (using a `tty` rule for serial hubs). A unit test verifies that both lists match.
+4. **Test on hardware.** Run `camless status` to verify channels and readings, then test with `camless run --verbose` and a small config.
+5. **Mark verified hardware.** Add the device to `hardware/verified.toml` only for features you actually ran on real hardware, citing the issue or PR. `describe()` reads `verified` and `experimental` from `MODEL.verified()` and `MODEL.is_experimental()`; do not hardcode them.
+6. **Document the protocol.** Add a section to `docs/protocol.md` covering commands, sources and anything that did not work.
 
-Rules for drivers:
-- **Never write flash.** No firmware updates, no saving images or settings to flash. On the 2023/2024 Kraken Elite, flash uploads have left coolers stuck in the bootloader (liquidctl #774, #907, #927). Use streaming and runtime commands only.
-- **Fail safe.** If the device can run a curve by itself, store a curve that still speeds up when it gets hot. The Kraken driver adds a floor from 45 to 55 °C liquid.
-- **Be gentle with lighting.** Hue 2 devices drop packets sent faster than about four per half second. Use `hue2::write` or `hue2::send`, which space them out.
-- **No new dependencies** without a reason. The service is meant to stay small.
+### Driver rules
+
+- **Never write flash.** No firmware updates and no saving images or settings to flash/EEPROM. Flash uploads have bricked 2023/2024 Kraken Elites into bootloader mode (liquidctl #774, #907, #927). Use streaming and runtime commands only.
+- **Fail safe.** Any curve stored on a device must still ramp up when hot. Kraken drivers enforce a floor from 45 °C to 55 °C liquid (100% at 55 °C).
+- **Rate-limit Hue 2 lighting.** Hue 2 devices drop packets sent faster than ~4 per 0.5 s. Use `hue2::write` or `hue2::send`.
+- **Keep dependencies minimal.** Do not add crates without a solid reason.
 
 ## Capturing CAM
 
-`tools/capture/` logs the HID reports and WinUSB transfers that CAM sends and receives, without changing them. It needs Python with `frida`:
+`tools/capture/` logs NZXT CAM's HID reports and WinUSB transfers passively using Python and `frida`:
 
-```
+```powershell
 python -m venv frida-venv
 frida-venv\Scripts\pip install frida
 frida-venv\Scripts\python tools\capture\cam_usb_capture.py tools\capture\cam_usb_agent.js cam.jsonl 120
 ```
 
-Start it, then start CAM, and use the feature you want to capture within those 120 seconds. Each line of `cam.jsonl` is one transfer, tagged with its device. Bulk LCD frames are saved next to it as `.bin` files. `q565_to_png.py` turns a captured Q565 frame into a PNG.
+Start the capture script, launch CAM and trigger the feature within 120 seconds. Transfers log to `cam.jsonl` and bulk LCD frames save alongside it as `.bin` files (`q565_to_png.py` converts Q565 frames to PNG).
 
-Attaching Frida to CAM needs the same user, and administrator rights if CAM runs elevated. Before you share a capture, remove anything personal from it: serial numbers, file paths, and any images you showed on a screen.
+Frida must run as the same user as CAM (and elevated if CAM runs elevated). Scrub serial numbers, personal paths and screen images before sharing captures.
 
 ## Building and testing
 
-```
-cargo build --release --workspace                   # camless.exe and camless-gui.exe in target/release
+```bash
+cargo build --release --workspace
 cargo test --workspace --release
-.\scripts\package.ps1                               # both, packed into dist\camless-setup.exe; needs Inno Setup 6
-camless run --demo demo.toml                        # simulated devices for working on the app
+```
+
+Useful dev commands:
+
+```powershell
+.\scripts\package.ps1                               # build dist\camless-setup.exe (needs Inno Setup 6)
+sh scripts/package-linux.sh                         # build dist/camless-linux-x86_64.tar.gz (Linux)
+camless run --demo demo.toml                        # simulated devices for UI work
 camless-gui --serve 127.0.0.1:30652 --config demo.toml --ui-dir gui/ui
 ```
 
-On Linux the build needs WebKitGTK 4.1, GTK 3 and libudev with their headers: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev` and `libudev-dev` on Debian and Ubuntu. `sh scripts/package-linux.sh` packs both programs and `linux/` into `dist/camless-linux-x86_64.tar.gz`.
+On Debian/Ubuntu, building requires `libwebkit2gtk-4.1-dev`, `libgtk-3-dev` and `libudev-dev`.
 
-`demo.toml` can be a copy of `gui/tests/data/demo.toml`. `--serve` shows the app's page at http://127.0.0.1:30652/ in any browser and edits only the file given with `--config`. With `--ui-dir`, the page comes from the source folder, so a reload picks up changes to `gui/ui` without a rebuild.
+Copy `gui/tests/data/demo.toml` to `demo.toml` for local UI development. Running `camless-gui --serve ... --ui-dir gui/ui` serves the frontend live at `http://127.0.0.1:30652/` so browser reloads pick up UI edits without rebuilding.
 
-Run the tests before opening a pull request. A new driver needs tests for its report builders and parsers, preferably against bytes captured from CAM.
+Run `cargo test --workspace --release` before opening a PR. Every new driver needs unit tests for its report builders and parsers.
 
-CI builds the setup and the Linux tarball for every pull request, on Windows and on Ubuntu 22.04, as the run's *camless-setup* and *camless-linux* artifacts. A tag `vX.Y.Z` publishes both, and fails unless all three `Cargo.toml` files are at that version: the app compares its own version with the latest release. A tag with a pre-release part, such as `v0.5.0-beta.1`, is a beta: a GitHub pre-release, which only the app's beta channel offers. Betas count up, `beta.1`, `beta.2`, and the app orders them as numbers. Any other tag, such as `v0.5.0` or `v0.5.1`, is a release. Betas from before 0.5, such as `v0.4.1`, followed the old rule, where a last number other than 0 meant a beta.
+## CI and releases
+
+CI builds and tests Windows and Ubuntu 22.04 on every pull request, publishing `camless-setup` and `camless-linux` workflow artifacts.
+
+Pushing a `vX.Y.Z` tag publishes a GitHub release (all three `Cargo.toml` manifests must match the tag version). Pre-release tags such as `v0.6.0-beta.1` publish as GitHub pre-releases offered only to the app's Beta update channel; plain `vX.Y.Z` tags publish as stable releases.
