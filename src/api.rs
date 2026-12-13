@@ -134,10 +134,24 @@ impl Pool {
     }
 }
 
-fn reject_busy(mut stream: TcpStream) {
+fn drain_nonblocking(stream: &mut TcpStream, limit: usize) {
     let _ = stream.set_nonblocking(true);
+    let mut sink = [0u8; 2048];
+    let mut total = 0;
+    while total < limit {
+        match stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+}
+
+fn reject_busy(mut stream: TcpStream) {
+    drain_nonblocking(&mut stream, 4096);
     let _ = stream.write(BUSY_RESPONSE);
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = stream.shutdown(Shutdown::Write);
+    drain_nonblocking(&mut stream, 4096);
 }
 
 pub fn spawn(
@@ -376,6 +390,12 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: Option<&str
     }
     stream.flush()?;
     let _ = stream.shutdown(Shutdown::Write);
+    if status >= 400 {
+        // On Windows, closing a socket while unread request bytes sit in the
+        // receive buffer sends a TCP RST that can wipe the error reply before
+        // the client reads it. Drain already-buffered bytes without blocking.
+        drain_nonblocking(stream, 65_536);
+    }
     Ok(())
 }
 
@@ -747,9 +767,23 @@ mod tests {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-        s.write_all(req).unwrap();
+        if !req.is_empty() {
+            if let Err(e) = s.write_all(req) {
+                if !matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe) {
+                    panic!("write failed: {e:?}");
+                }
+            }
+        }
         let mut buf = Vec::new();
-        s.read_to_end(&mut buf).unwrap();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) && !buf.is_empty() => break,
+                Err(e) => panic!("read failed: {e:?}"),
+            }
+        }
         let text = String::from_utf8(buf).unwrap();
         let (head, body) = text.split_once("\r\n\r\n").expect("HTTP response with headers");
         let code: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
@@ -917,7 +951,9 @@ mod tests {
             held.push(s);
         }
         std::thread::sleep(Duration::from_millis(50));
-        let (code, head, _) = raw_exchange(addr, format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes());
+        // reject_busy answers immediately on accept; do not race a client write
+        // against the server's close, which turns into a TCP RST on Windows.
+        let (code, head, _) = raw_exchange(addr, &[]);
         assert_eq!(code, 503);
         assert!(head.contains("X-Content-Type-Options: nosniff"), "{head}");
         drop(held);
