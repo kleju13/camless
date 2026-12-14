@@ -41,8 +41,19 @@ pub fn take() -> Option<Request> {
     REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Every channel's speed on the device, by channel id.
-pub type Speeds = HashMap<String, Option<u16>>;
+/// A channel as just read: its speed, and the duty its output has, whoever set it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub rpm: Option<u16>,
+    pub duty: Option<u8>,
+}
+
+/// Every channel on the device, by channel id.
+pub type Speeds = HashMap<String, Seen>;
+
+/// A scan whose steps come further apart than this did not hold its header for as
+/// long as it counts: the computer slept, and the BIOS set the chip again.
+pub const STALL: Duration = Duration::from_secs(20);
 
 /// One scan, from its first header to its last.
 pub struct Scan {
@@ -51,6 +62,7 @@ pub struct Scan {
     at: usize,
     half: bool,
     since: Instant,
+    last: Instant,
     full: Speeds,
     pub results: BTreeMap<String, ChannelScan>,
 }
@@ -58,7 +70,7 @@ pub struct Scan {
 impl Scan {
     /// `channels` are the device's headers camless can set, in its order.
     pub fn new(device: String, channels: Vec<String>, now: Instant) -> Scan {
-        Scan { device, channels, at: 0, half: false, since: now, full: Speeds::new(), results: BTreeMap::new() }
+        Scan { device, channels, at: 0, half: false, since: now, last: now, full: Speeds::new(), results: BTreeMap::new() }
     }
 
     /// The header held now, and the duty it is held at.
@@ -74,9 +86,15 @@ impl Scan {
         self.channels.len()
     }
 
+    /// Whether the last step is too long ago for the hold to count.
+    pub fn stalled(&self, now: Instant) -> bool {
+        now.duration_since(self.last) > STALL
+    }
+
     /// One tick, with the device's speeds as just read. True once the last header is
     /// done.
     pub fn step(&mut self, speeds: &Speeds, now: Instant) -> bool {
+        self.last = now;
         let Some(channel) = self.channels.get(self.at).cloned() else { return true };
         if now.duration_since(self.since) < HOLD {
             return false;
@@ -104,20 +122,26 @@ fn drop_of(full: Option<u16>, half: Option<u16>, least: u16, part: u16) -> Optio
 
 /// What a header did, from every reading at full and at half duty. Its own reading
 /// counts first. Another header's counts only when it fell by more, a fifth and 150
-/// rpm: a fan on a curve of its own changes speed by itself too.
+/// rpm, and its own output kept its duty meanwhile: a fan on a curve of its own
+/// changes speed by itself too, and its output's duty with it.
 pub fn judge(channel: &str, full: &Speeds, half: &Speeds) -> ChannelScan {
-    let at = |s: &Speeds, c: &str| s.get(c).copied().flatten();
-    if drop_of(at(full, channel), at(half, channel), 100, 10).is_some() {
-        return ChannelScan { moved: true, full_rpm: at(full, channel), half_rpm: at(half, channel), reading: None };
+    let rpm = |s: &Speeds, c: &str| s.get(c).and_then(|x| x.rpm);
+    let duty = |s: &Speeds, c: &str| s.get(c).and_then(|x| x.duty);
+    if drop_of(rpm(full, channel), rpm(half, channel), 100, 10).is_some() {
+        return ChannelScan { moved: true, full_rpm: rpm(full, channel), half_rpm: rpm(half, channel), reading: None };
     }
+    let steady = |c: &str| match (duty(full, c), duty(half, c)) {
+        (Some(a), Some(b)) => a.abs_diff(b) <= 1,
+        (a, b) => a == b,
+    };
     let other = full
         .keys()
-        .filter(|c| c.as_str() != channel)
-        .filter_map(|c| Some((drop_of(at(full, c), at(half, c), 150, 5)?, c)))
+        .filter(|c| c.as_str() != channel && steady(c))
+        .filter_map(|c| Some((drop_of(rpm(full, c), rpm(half, c), 150, 5)?, c)))
         .max();
     match other {
-        Some((_, c)) => ChannelScan { moved: true, full_rpm: at(full, c), half_rpm: at(half, c), reading: Some(c.clone()) },
-        None => ChannelScan { moved: false, full_rpm: at(full, channel), half_rpm: at(half, channel), reading: None },
+        Some((_, c)) => ChannelScan { moved: true, full_rpm: rpm(full, c), half_rpm: rpm(half, c), reading: Some(c.clone()) },
+        None => ChannelScan { moved: false, full_rpm: rpm(full, channel), half_rpm: rpm(half, channel), reading: None },
     }
 }
 
@@ -150,7 +174,28 @@ mod tests {
     use super::*;
 
     fn speeds(of: &[(&str, Option<u16>)]) -> Speeds {
-        of.iter().map(|(c, r)| (c.to_string(), *r)).collect()
+        of.iter().map(|(c, r)| (c.to_string(), Seen { rpm: *r, duty: None })).collect()
+    }
+
+    #[test]
+    fn a_neighbour_whose_own_output_changed_its_duty_is_not_the_headers() {
+        let seen = |rpm, duty| Seen { rpm: Some(rpm), duty: Some(duty) };
+        // The CPU fan slows down after load, on the BIOS's curve, while fan1 is held.
+        let full: Speeds = [("fan1".to_string(), seen(0, 100)), ("fan2".to_string(), seen(1500, 70))].into();
+        let mut half: Speeds = [("fan1".to_string(), seen(0, 50)), ("fan2".to_string(), seen(820, 38))].into();
+        assert!(!judge("fan1", &full, &half).moved);
+        // The same fall with its output's duty as it was is fan1's doing.
+        half.insert("fan2".into(), seen(820, 70));
+        assert_eq!(judge("fan1", &full, &half).reading.as_deref(), Some("fan2"));
+    }
+
+    #[test]
+    fn steps_too_far_apart_are_a_stall() {
+        let t = Instant::now();
+        let mut s = Scan::new("board".into(), vec!["fan1".into()], t);
+        assert!(!s.stalled(t + STALL));
+        s.step(&Speeds::new(), t + Duration::from_secs(5));
+        assert!(!s.stalled(t + Duration::from_secs(24)) && s.stalled(t + Duration::from_secs(26)));
     }
 
     #[test]

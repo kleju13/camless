@@ -103,7 +103,8 @@ pub mod direct {
 
     /// One fan chip: its speed readings and the outputs camless can set.
     pub trait Chip {
-        /// The chip's name, `NCT6798D`.
+        /// The chip's name, `NCT6798D`, and `NCT6798D-2` for a second of the same on
+        /// the board: what the chip's outputs are kept under.
         fn name(&self) -> &str;
         /// Speed readings on the chip.
         fn readings(&self) -> usize;
@@ -113,7 +114,9 @@ pub mod direct {
         /// mode.
         fn read(&mut self, held: &[usize]) -> Result<Sample>;
         fn before(&mut self, output: usize) -> Result<Before>;
-        fn set(&mut self, output: usize, raw: u8) -> Result<()>;
+        /// False when the chip did not keep the output in manual mode. An error is
+        /// one the next try may not meet: the bus was busy, a write went elsewhere.
+        fn set(&mut self, output: usize, raw: u8) -> Result<bool>;
         fn restore(&mut self, output: usize, before: Before) -> Result<()>;
     }
 
@@ -149,9 +152,15 @@ pub mod direct {
 
     /// The file's lines: a chip's name, an output, and the mode and duty it had, by
     /// tabs. A line that is not exactly that is not camless's and is left out.
-    fn load(file: &Path) -> BTreeMap<(String, usize), Before> {
-        let Ok(text) = fs::read_to_string(file) else { return BTreeMap::new() };
-        text.lines()
+    fn load(file: &Path) -> Result<BTreeMap<(String, usize), Before>> {
+        let text = match fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            // Not empty, for all camless knows: writing it now would drop its lines.
+            Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+        };
+        Ok(text
+            .lines()
             .filter_map(|l| {
                 let p: Vec<&str> = l.split('\t').collect();
                 let [chip, output, mode, duty] = p[..] else { return None };
@@ -159,13 +168,13 @@ pub mod direct {
                 let output = output.parse::<usize>().ok().filter(|o| *o < 16)?;
                 named.then_some(((chip.to_string(), output), Before { mode: mode.parse().ok()?, duty: duty.parse().ok()? }))
             })
-            .collect()
+            .collect())
     }
 
     /// Changes the file of taken outputs.
     fn with_taken<T>(file: &Path, change: impl FnOnce(&mut BTreeMap<(String, usize), Before>) -> T) -> Result<T> {
         let what = || format!("writing {}", file.display());
-        let mut all = load(file);
+        let mut all = load(file)?;
         let old = all.clone();
         let out = change(&mut all);
         if all == old {
@@ -206,6 +215,32 @@ pub mod direct {
         });
     }
 
+    /// Settles a file from before the computer last started. The BIOS has set the
+    /// chip again since, so what the file says an output had is what it has now, and
+    /// the line goes. Except on a board whose BIOS leaves an output as it finds it:
+    /// there the output is still in manual mode, at camless's last duty, and gets
+    /// back what the file says. An output the BIOS itself keeps at a fixed duty gets
+    /// the same, which is what that BIOS gave it at an earlier start.
+    pub fn hand_back_stale_in(file: &Path, chips: &mut [&mut dyn Chip]) {
+        if !file.exists() {
+            return;
+        }
+        let _ = with_taken(file, |all| {
+            for (key, before) in std::mem::take(all) {
+                let Some(chip) = chips.iter_mut().find(|c| c.name() == key.0 && key.1 < c.outputs()) else { continue };
+                // `lost` is the outputs no longer in manual mode.
+                let manual = chip.read(&[key.1]).is_ok_and(|s| !s.lost.contains(&key.1));
+                if manual && chip.restore(key.1, before).is_err() {
+                    all.insert(key, before);
+                }
+            }
+        });
+    }
+
+    /// How many times in a row an output may fail to take a duty before it is read
+    /// only: one try each time the service sets its fans.
+    const TRIES: u8 = 3;
+
     struct Header {
         id: &'static str,
         name: String,
@@ -214,6 +249,8 @@ pub mod direct {
         /// What the output had before camless took it; None while the BIOS has it.
         before: Option<Before>,
         lost: bool,
+        /// Tries in a row that failed to give it a duty.
+        failed: u8,
     }
 
     /// The headers of one chip.
@@ -229,7 +266,8 @@ pub mod direct {
         /// `name` is the board's, with its chip. Outputs the file lists for this chip
         /// are this board's again, with what they had before.
         pub fn open(model: &'static Model, name: String, chip: C, taken: PathBuf) -> Result<Board<C>> {
-            let kept = load(&taken);
+            // A file that cannot be read keeps its lines for a later start.
+            let kept = load(&taken).unwrap_or_default();
             let headers = (0..chip.readings())
                 .map(|i| {
                     let key = (chip.name().to_string(), i);
@@ -238,8 +276,11 @@ pub mod direct {
                         id: crate::drivers::static_id(&format!("fan{}", i + 1)),
                         name: format!("Fan {}", i + 1),
                         output,
-                        before: kept.get(&key).copied().filter(|_| output),
+                        // Also of an output that is read only now: it still gets
+                        // back what it had.
+                        before: kept.get(&key).copied(),
                         lost: false,
+                        failed: 0,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -262,6 +303,7 @@ pub mod direct {
             self.chip.restore(i, before)?;
             self.headers[i].before = None;
             self.headers[i].lost = false;
+            self.headers[i].failed = 0;
             let key = self.key(i);
             // A line left behind gives the output the same mode again later: no harm.
             let _ = with_taken(&self.taken, |all| {
@@ -304,7 +346,7 @@ pub mod direct {
         }
 
         fn needs_duty(&self, channel: &str) -> bool {
-            self.headers.iter().any(|h| h.id == channel && h.lost)
+            self.headers.iter().any(|h| h.id == channel && (h.lost || h.failed > 0))
         }
 
         fn needs_scan(&self) -> bool {
@@ -330,17 +372,31 @@ pub mod direct {
                 }
                 // Manual mode with every duty, as LibreHardwareMonitor sets it: also
                 // what puts back an output the BIOS took when the computer woke up.
-                if let Err(e) = self.chip.set(i, raw(d)) {
-                    put(&REFUSED, self.key(i), true);
-                    let back = self.hand_back(i);
-                    self.headers[i].output = false;
-                    let back = match back {
-                        Ok(()) => "handed back".to_string(),
-                        Err(b) => format!("not handed back ({b:#})"),
-                    };
-                    bail!("{e:#}: fan {} is read only from now on, {back}", i + 1);
-                }
-                self.headers[i].lost = false;
+                let why = match self.chip.set(i, raw(d)) {
+                    Ok(true) => {
+                        self.headers[i].lost = false;
+                        self.headers[i].failed = 0;
+                        continue;
+                    }
+                    Ok(false) => format!("the {} does not keep fan output {} in manual mode", self.chip.name(), i + 1),
+                    Err(e) => {
+                        // The bus was busy, or the write went elsewhere: the next
+                        // time the service sets its fans this one is set again.
+                        self.headers[i].failed += 1;
+                        if self.headers[i].failed < TRIES {
+                            continue;
+                        }
+                        format!("{e:#}, {TRIES} times in a row")
+                    }
+                };
+                put(&REFUSED, self.key(i), true);
+                let back = self.hand_back(i);
+                self.headers[i].output = false;
+                let back = match back {
+                    Ok(()) => "handed back".to_string(),
+                    Err(b) => format!("not handed back yet ({b:#})"),
+                };
+                bail!("{why}: fan {} is read only from now on, {back}", i + 1);
             }
             Ok(())
         }
@@ -383,7 +439,7 @@ pub mod direct {
 
 #[cfg(test)]
 mod direct_tests {
-    use super::direct::{hand_back_abandoned_in, Board, Chip, Sample};
+    use super::direct::{hand_back_abandoned_in, hand_back_stale_in, Board, Chip, Sample};
     use super::MODEL;
     use crate::drivers::superio::Before;
     use crate::drivers::Driver;
@@ -399,6 +455,10 @@ mod direct_tests {
         duty: [u8; 3],
         /// Outputs the chip does not keep in manual mode.
         keeps: Vec<usize>,
+        /// How many of the next tries to set an output fail, as with the bus busy.
+        busy: u8,
+        /// Giving an output back fails.
+        no_restore: bool,
         writes: Vec<String>,
     }
 
@@ -447,18 +507,25 @@ mod direct_tests {
             Ok(Before { mode: s.mode[output], duty: s.duty[output] })
         }
 
-        fn set(&mut self, output: usize, raw: u8) -> Result<()> {
+        fn set(&mut self, output: usize, raw: u8) -> Result<bool> {
             let mut s = self.state();
+            if s.busy > 0 {
+                s.busy -= 1;
+                bail!("another program holds the ISA bus");
+            }
             s.writes.push(format!("set {output} {raw}"));
             if s.keeps.contains(&output) {
-                bail!("the chip keeps the mode");
+                return Ok(false);
             }
             (s.mode[output], s.duty[output]) = (0, raw);
-            Ok(())
+            Ok(true)
         }
 
         fn restore(&mut self, output: usize, before: Before) -> Result<()> {
             let mut s = self.state();
+            if s.no_restore {
+                bail!("another program holds the ISA bus");
+            }
             s.writes.push(format!("restore {output} {} {}", before.mode, before.duty));
             (s.mode[output], s.duty[output]) = (before.mode, before.duty);
             Ok(())
@@ -560,6 +627,78 @@ mod direct_tests {
     }
 
     #[test]
+    fn a_try_that_fails_is_made_again_and_three_in_a_row_make_the_output_read_only() {
+        let chip = Fake::new("BUSY1");
+        let file = taken("busy");
+        let mut b = open(&chip, &file);
+        chip.state().busy = 2;
+        b.set_duties(&[("fan1", 40)]).unwrap();
+        assert!(b.needs_duty("fan1"), "asks for its duty again");
+        assert!(file.exists(), "what it had is written down before the first try");
+        b.set_duties(&[("fan1", 40)]).unwrap();
+        b.set_duties(&[("fan1", 40)]).unwrap();
+        assert!(!b.needs_duty("fan1"));
+        assert_eq!(chip.state().writes, ["set 0 102"]);
+        assert!(!b.describe().fans[0].read_only);
+
+        // The count starts again after a try that worked.
+        chip.state().busy = 3;
+        b.set_duties(&[("fan1", 50)]).unwrap();
+        b.set_duties(&[("fan1", 50)]).unwrap();
+        let e = b.set_duties(&[("fan1", 50)]).unwrap_err();
+        assert!(format!("{e:#}").contains("3 times in a row: fan 1 is read only from now on, handed back"), "{e:#}");
+        assert_eq!(chip.state().writes.last().unwrap(), "restore 0 65 102");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_output_that_did_not_go_back_is_given_back_by_the_board_opened_next() {
+        let chip = Fake::new("STAYS1");
+        chip.state().keeps.push(0);
+        chip.state().no_restore = true;
+        let file = taken("stays");
+        let mut b = open(&chip, &file);
+        let e = b.set_duties(&[("fan1", 60)]).unwrap_err();
+        assert!(format!("{e:#}").contains("not handed back yet"), "{e:#}");
+        drop(b);
+        assert!(file.exists(), "still written down");
+        // Read only now, and still this board's to give back.
+        let mut b = open(&chip, &file);
+        assert!(b.describe().fans[0].read_only);
+        chip.state().no_restore = false;
+        b.release_unused(&[]).unwrap();
+        assert_eq!(chip.state().writes.last().unwrap(), "restore 0 65 102");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_file_from_before_the_last_start_gives_back_only_what_is_still_in_manual_mode() {
+        let chip = Fake::new("STALE1");
+        let file = taken("stale");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "STALE1\t0\t65\t102\nSTALE1\t1\t65\t102\nOTHER\t0\t1\t2\n").unwrap();
+        // The BIOS set the first output again; the second it left as camless had it.
+        {
+            let mut now = chip.state();
+            (now.mode[1], now.duty[1]) = (0, 128);
+        }
+        hand_back_stale_in(&file, &mut [&mut chip.clone()]);
+        assert_eq!(chip.state().writes, ["restore 1 65 102"]);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over_and_nothing_is_taken() {
+        let chip = Fake::new("UNREAD1");
+        let file = taken("unread");
+        // Not a file camless can read: a folder of that name.
+        std::fs::create_dir_all(&file).unwrap();
+        let mut b = open(&chip, &file);
+        assert!(b.set_duties(&[("fan1", 40)]).is_err());
+        assert!(chip.state().writes.is_empty() && file.is_dir());
+    }
+
+    #[test]
     fn an_output_the_bios_took_back_asks_for_its_duty_again() {
         let chip = Fake::new("LOST1");
         let file = taken("lost");
@@ -597,6 +736,8 @@ mod pawn {
     struct Pawn {
         index: usize,
         chip: superio::Chip,
+        /// The chip's name, and `NCT6798D-2` for a second of the same on the board.
+        key: String,
     }
 
     impl Pawn {
@@ -621,7 +762,7 @@ mod pawn {
 
     impl direct::Chip for Pawn {
         fn name(&self) -> &str {
-            self.chip.name
+            &self.key
         }
 
         fn readings(&self) -> usize {
@@ -655,7 +796,7 @@ mod pawn {
             self.answering(|m, io| m.before(io, output))
         }
 
-        fn set(&mut self, output: usize, raw: u8) -> Result<()> {
+        fn set(&mut self, output: usize, raw: u8) -> Result<bool> {
             self.answering(|m, io| m.set(io, output, raw))
         }
 
@@ -665,7 +806,16 @@ mod pawn {
     }
 
     fn pawns() -> Result<Vec<Pawn>> {
-        Ok(superio::chips()?.into_iter().enumerate().map(|(index, chip)| Pawn { index, chip }).collect())
+        let chips = superio::chips()?;
+        Ok(chips
+            .iter()
+            .enumerate()
+            .map(|(index, &chip)| {
+                let earlier = chips[..index].iter().filter(|c| c.name == chip.name).count();
+                let key = if earlier == 0 { chip.name.to_string() } else { format!("{}-{}", chip.name, earlier + 1) };
+                Pawn { index, chip, key }
+            })
+            .collect())
     }
 
     /// The board's chips camless reads, by chip: `motherboard-nct6798d`. Only with
@@ -691,13 +841,13 @@ mod pawn {
         crate::state::dir().join("taken-fans")
     }
 
-    /// Drops a file of taken outputs from before the computer last started: the BIOS
-    /// has set the chip again since, and the modes in the file are not what the
-    /// outputs have now. A registry key that lives until Windows shuts down tells:
-    /// made by the first camless to ask after each start.
-    fn this_boot(file: &std::path::Path) {
+    /// Whether this is the first camless to ask since the computer started, which a
+    /// file of taken outputs then predates: true once. A registry key that lives
+    /// until Windows shuts down tells.
+    fn new_boot() -> bool {
         use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE};
         static ONCE: Once = Once::new();
+        let mut new = false;
         ONCE.call_once(|| {
             let key: Vec<u16> = "SOFTWARE\\camless\\this-boot".encode_utf16().chain([0]).collect();
             let mut handle: HKEY = std::ptr::null_mut();
@@ -716,15 +866,14 @@ mod pawn {
                 )
             };
             if r != 0 {
-                // Without the key camless cannot tell, and keeps the file: giving an
-                // output back what it had is the safer mistake.
+                // Without the key camless cannot tell, and takes the file as this
+                // start's: giving an output back what it had is the safer mistake.
                 return;
             }
             unsafe { RegCloseKey(handle) };
-            if made == REG_CREATED_NEW_KEY {
-                let _ = std::fs::remove_file(file);
-            }
+            new = made == REG_CREATED_NEW_KEY;
         });
+        new
     }
 
     /// One camless at a time sets the outputs: the one that holds `taken-fans.lock`
@@ -753,27 +902,32 @@ mod pawn {
 
     pub fn hand_back_abandoned() {
         let file = taken_file();
-        this_boot(&file);
+        let stale = new_boot();
         if !file.exists() || lock(&file).is_err() {
             return;
         }
+        // Without the chips the file stays, and is taken as this start's later.
         let Ok(mut pawns) = pawns() else { return };
         let mut chips: Vec<&mut dyn direct::Chip> = pawns.iter_mut().map(|p| p as &mut dyn direct::Chip).collect();
-        direct::hand_back_abandoned_in(&file, &mut chips);
+        if stale {
+            direct::hand_back_stale_in(&file, &mut chips);
+        } else {
+            direct::hand_back_abandoned_in(&file, &mut chips);
+        }
     }
 
     pub fn open(found: &Found) -> Result<Box<dyn Driver>> {
         let index: usize = found.path.to_str().ok().and_then(|s| s.parse().ok()).context("not a chip of this board")?;
-        let chip = *superio::chips()?.get(index).context("the board's fan chip is gone")?;
+        let pawn = pawns()?.into_iter().nth(index).context("the board's fan chip is gone")?;
+        let chip = pawn.chip;
         let file = taken_file();
-        this_boot(&file);
         // A chip camless only reads takes no output, and needs no lock.
         if chip.controls > 0 {
             lock(&file)?;
         }
         let board = crate::sensors::board_name().unwrap_or_else(|| MODEL.name.to_string());
         let name = format!("{board} ({})", chip.name);
-        Ok(Box::new(direct::Board::open(&MODEL, name, Pawn { index, chip }, file)?))
+        Ok(Box::new(direct::Board::open(&MODEL, name, pawn, file)?))
     }
 }
 

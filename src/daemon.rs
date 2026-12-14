@@ -911,7 +911,11 @@ impl Daemon {
         if self.has_critical_liquid() {
             return self.end_scan(Some("the liquid is too hot for a scan".into()));
         }
-        let speeds: scan::Speeds = self.slots[i].info.fans.iter().map(|f| (f.id.clone(), f.rpm)).collect();
+        if self.scan.as_ref().is_some_and(|sc| sc.stalled(at)) {
+            return self.end_scan(Some("the computer slept, or camless stood still, while a header was held".into()));
+        }
+        let speeds: scan::Speeds =
+            self.slots[i].info.fans.iter().map(|f| (f.id.clone(), scan::Seen { rpm: f.rpm, duty: f.duty })).collect();
         let Some(sc) = self.scan.as_mut() else { return };
         let was = sc.holds().map(|(c, _)| c.to_string());
         let finished = sc.step(&speeds, at);

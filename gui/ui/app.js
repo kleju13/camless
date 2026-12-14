@@ -1530,12 +1530,27 @@
       s.classList.add('cam-dev');
       s.firstElementChild.insertBefore(deviceStatus(dev, true), s.querySelector('header .grow'));
       const grid = h('<div class="cam-grid2 collapse"></div>');
-      const idle = [];
+      const idle = [], readOnly = [];
       for (const f of fans.filter((x) => x.dev === dev)) {
-        if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
+        // A header camless only reads takes no curve, so it gets no card.
+        if (f.hw && f.hw.read_only) readOnly.push(f);
+        else if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
         else grid.appendChild(coolingCard(f.id));
       }
       s.appendChild(grid);
+      if (readOnly.length) {
+        const list = h('<span class="cam-idle"></span>');
+        for (const f of readOnly) {
+          const r = h('<span class="cam-inactive"><b></b> <span class="num"></span></span>');
+          r.querySelector('b').textContent = S.fanName(f.id);
+          const upd = () => { const x = S.fan(f.id); r.lastElementChild.textContent = x && x.hw && x.hw.rpm != null ? `${K.rpm(x.hw.rpm)} RPM, speed only` : 'speed only'; };
+          track(S.on('state', upd));
+          upd();
+          r.title = 'camless reads this header’s speed and cannot set it.';
+          list.appendChild(r);
+        }
+        s.firstElementChild.appendChild(list);
+      }
       if (idle.length) {
         const list = h('<span class="cam-idle"></span>');
         for (const f of idle) {

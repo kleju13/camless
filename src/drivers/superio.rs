@@ -373,6 +373,8 @@ const NUVOTON_COMMAND: [u16; 7] = [0x109, 0x209, 0x309, 0x809, 0x909, 0xa09, 0xb
 const NUVOTON_OUTPUT: [u16; 7] = [0x001, 0x003, 0x011, 0x013, 0x015, 0x017, 0x029];
 const NUVOTON_OUTPUT_LATE: [u16; 7] = [0x001, 0x003, 0x011, 0x013, 0x015, 0xa09, 0xb09];
 const NUVOTON_MANUAL: u8 = 0x00;
+/// How far a duty may read back from the one written and still be the one written.
+const DUTY_SLACK: u8 = 4;
 
 /// What an output had before camless took it: its mode and its manual duty, as
 /// LibreHardwareMonitor's `SaveDefaultFanControl` keeps them.
@@ -484,18 +486,25 @@ impl Monitor {
     }
 
     /// Gives an output a duty of camless's, 0 to 255: manual mode, then the duty, as
-    /// LibreHardwareMonitor's `SetControl`. Fails when the chip did not keep manual
-    /// mode, with the output in whatever mode it has then.
-    pub fn set(&self, io: &mut dyn Ports, header: usize, duty: u8) -> Result<()> {
+    /// LibreHardwareMonitor's `SetControl`. False when the chip did not keep manual
+    /// mode, with the output in whatever mode it has then. An error when the duty
+    /// reads back as another: a write that went elsewhere, as when the board's own
+    /// code moved the bank in between, which the next try puts right.
+    pub fn set(&self, io: &mut dyn Ports, header: usize, duty: u8) -> Result<bool> {
         self.output(header)?;
         self.with_banks(io, |io| {
             self.write_banked(io, NUVOTON_MODE[header], NUVOTON_MANUAL)?;
             self.write_banked(io, NUVOTON_COMMAND[header], duty)?;
             let mode = self.banked(io, NUVOTON_MODE[header])?;
             if mode & 0xf0 != NUVOTON_MANUAL {
-                bail!("the {} keeps the mode of fan output {} at {mode:#04x}, not manual", self.chip.name, header + 1);
+                return Ok(false);
             }
-            Ok(())
+            // An output that drives by voltage may keep fewer bits of the duty.
+            let kept = self.banked(io, NUVOTON_COMMAND[header])?;
+            if kept.abs_diff(duty) > DUTY_SLACK {
+                bail!("fan output {} of the {} reads back a duty of {kept:#04x} after {duty:#04x} was written", header + 1, self.chip.name);
+            }
+            Ok(true)
         })
     }
 
@@ -521,8 +530,12 @@ impl Monitor {
     pub fn answers(&self, io: &mut dyn Ports) -> Result<bool> {
         Ok(match self.chip.family {
             Family::Nuvoton => {
-                let id = u16::from(self.banked(io, 0x804f)?) << 8 | u16::from(self.banked(io, 0x004f)?);
-                id == NUVOTON_VENDOR
+                let id = (|| Ok::<_, anyhow::Error>(u16::from(self.banked(io, 0x804f)?) << 8 | u16::from(self.banked(io, 0x004f)?)))();
+                if id.is_err() {
+                    // The second read selects bank 0; a failed one may not have.
+                    let _ = self.bank(io, 0);
+                }
+                id? == NUVOTON_VENDOR
             }
             Family::Ite => {
                 let vendor = self.checked(io, ITE_VENDOR_REGISTER)?;
@@ -676,14 +689,21 @@ pub fn find_again() -> Result<()> {
     found(&mut state.board).map(drop)
 }
 
+/// How long the service waits for the ISA bus: other monitoring programs hold it for
+/// a few tens of milliseconds at a time.
+#[cfg(windows)]
+const BUS_WAIT_MS: u32 = 150;
+
 /// Runs `f` on one of [`chips`], with the ISA bus held.
 #[cfg(windows)]
 pub fn with_chip<T>(index: usize, f: impl FnOnce(&Monitor, &mut dyn Ports) -> Result<T>) -> Result<T> {
     use anyhow::Context;
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let board = state.board.as_mut().context("the board's fan chip is not found yet")?;
+    // Found again if a read for the report lost it: an output camless holds must
+    // not wait for that.
+    let board = found(&mut state.board)?;
     let (io, m) = board.chips.get_mut(index).context("the board's fan chip is gone")?;
-    on_bus(50, || f(m, io))
+    on_bus(BUS_WAIT_MS, || f(m, io))
 }
 
 /// The board's fan speeds, for the report: read, and read again a second later, since
@@ -700,7 +720,8 @@ pub fn snapshot() -> camless_core::status::BoardFans {
     use camless_core::status::{BoardChip, BoardFans};
     use std::time::Instant;
 
-    fn read(kept: &mut Option<Board>) -> Result<BoardFans> {
+    /// The chips' names and what is not read, after a first read of the speeds.
+    fn first(kept: &mut Option<Board>) -> Result<(Vec<String>, Vec<String>)> {
         // Taken out, so that an error on the way leaves no board behind.
         let still = match kept.take() {
             Some(mut board) => board.answers()?.then_some(board),
@@ -718,27 +739,38 @@ pub fn snapshot() -> camless_core::status::BoardFans {
             .monitors()
             .map(|m| format!("{} (revision {:#04x}, monitor at {:#06x})", m.chip.name, m.revision, m.base))
             .collect();
-        let mut fans = Vec::new();
         if !names.is_empty() {
             board.fans()?;
-            std::thread::sleep(Duration::from_secs(1));
-            fans = board.fans()?;
         }
-        let chips = names.into_iter().zip(fans).map(|(name, fans)| BoardChip { name, fans }).collect();
         let notes = board.notes.clone();
         *kept = Some(board);
+        Ok((names, notes))
+    }
+
+    fn read() -> Result<BoardFans> {
+        let lock = || STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (names, notes) = first(&mut lock().board)?;
+        let mut fans = Vec::new();
+        if !names.is_empty() {
+            // Not with the state held: the service sets its fans meanwhile.
+            std::thread::sleep(Duration::from_secs(1));
+            fans = found(&mut lock().board)?.fans()?;
+        }
+        let chips = names.into_iter().zip(fans).map(|(name, fans)| BoardChip { name, fans }).collect();
         Ok(BoardFans { board: None, chips, notes, error: None })
     }
 
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, fans)) = &state.last {
+    // One reader at a time, so that the answer kept for ten seconds is the only read.
+    static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = READING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, fans)) = &STATE.lock().unwrap_or_else(|e| e.into_inner()).last {
         if at.elapsed() < Duration::from_secs(10) {
             return fans.clone();
         }
     }
-    let mut fans = read(&mut state.board).unwrap_or_else(|e| BoardFans { error: Some(format!("{e:#}")), ..BoardFans::default() });
+    let mut fans = read().unwrap_or_else(|e| BoardFans { error: Some(format!("{e:#}")), ..BoardFans::default() });
     fans.board = crate::sensors::board_name();
-    state.last = Some((Instant::now(), fans.clone()));
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).last = Some((Instant::now(), fans.clone()));
     fans
 }
 
@@ -1126,7 +1158,7 @@ mod tests {
         assert_eq!(before, Before { mode: 0x41, duty: 0x66 });
 
         f.writes.clear();
-        m.set(&mut f, 3, 0xff).unwrap();
+        assert!(m.set(&mut f, 3, 0xff).unwrap());
         assert_eq!(monitor_writes(&f, m.base), [(0x802, 0x00), (0x809, 0xff)], "LibreHardwareMonitor's SetControl");
         assert!(m.manual(&mut f, 3).unwrap());
         assert_eq!(f.bank, 0, "left on bank 0");
@@ -1149,13 +1181,36 @@ mod tests {
     }
 
     #[test]
-    fn an_output_the_chip_keeps_out_of_manual_mode_is_an_error() {
+    fn an_output_the_chip_keeps_out_of_manual_mode_is_not_set() {
         let mut f = nct6798();
         let Slot::Monitor(m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
         f.registers.insert(0x102, 0x41);
         f.stuck = Some((0x102, 0x41));
-        let e = m.set(&mut f, 0, 0x80).unwrap_err();
-        assert!(format!("{e:#}").contains("not manual"), "{e:#}");
+        assert!(!m.set(&mut f, 0, 0x80).unwrap());
+        assert_eq!(f.bank, 0);
+    }
+
+    #[test]
+    fn a_duty_that_reads_back_as_another_is_an_error_to_try_again() {
+        let mut f = nct6798();
+        let Slot::Monitor(m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
+        // The write went elsewhere: the register still has the BIOS's duty.
+        f.stuck = Some((0x109, 0x66));
+        let e = m.set(&mut f, 0, 0xff).unwrap_err();
+        assert!(format!("{e:#}").contains("reads back a duty of 0x66 after 0xff"), "{e:#}");
+        assert_eq!(f.bank, 0);
+        // An output that keeps six bits of the duty has taken it.
+        f.stuck = Some((0x109, 0x7c));
+        assert!(m.set(&mut f, 0, 0x7f).unwrap());
+    }
+
+    #[test]
+    fn a_nuvoton_whose_id_read_fails_is_left_on_bank_0() {
+        let mut f = nct6798();
+        let Slot::Monitor(m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
+        f.bank = 0;
+        f.dead = Some(m.base + 6);
+        assert!(m.answers(&mut f).is_err());
         assert_eq!(f.bank, 0);
     }
 

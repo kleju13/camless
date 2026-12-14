@@ -48,7 +48,9 @@ def check(page):
     # The cards say why a header takes no curve yet.
     page.goto("https://camless.test/#cooling")
     page.get_by_text("Not scanned yet: the BIOS runs this header", exact=True).first.wait_for()
-    page.get_by_text("Speed only: camless cannot set this header", exact=True).wait_for()
+    # A header camless only reads has no card, only its speed.
+    page.get_by_text("2,900 RPM, speed only", exact=True).wait_for()
+    assert page.locator(".cam-ch").count() == 2
 
     page.goto("https://camless.test/#settings")
     row = page.locator(".cam-row", has_text="Fan headers: Example Z790 (NCT6798D)")
