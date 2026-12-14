@@ -251,6 +251,20 @@ impl Pawn {
         }
         Ok(out)
     }
+
+    /// Calls a module function with any number of cells in and out; how many it
+    /// wrote.
+    fn exec(&self, function: &str, args: &[u64], out: &mut [u64]) -> Result<usize> {
+        let name = format!("{function}\0");
+        let mut written = 0usize;
+        let hr = unsafe {
+            (self.execute)(self.handle, name.as_ptr(), args.as_ptr(), args.len(), out.as_mut_ptr(), out.len(), &mut written)
+        };
+        if hr < 0 {
+            bail!("{function}({args:x?}) failed ({hr:#x})");
+        }
+        Ok(written)
+    }
 }
 
 impl Drop for Pawn {
@@ -258,6 +272,104 @@ impl Drop for Pawn {
         if !self.handle.is_null() {
             unsafe { (self.close)(self.handle) };
         }
+    }
+}
+
+/// The signed PawnIO module that reaches the motherboard's Super I/O chip, which
+/// camless reads next to camless.exe, as the CPU's.
+pub const LPC_MODULE_FILE: &str = "LpcIO.bin";
+
+/// One pair of Super I/O configuration ports through PawnIO's `LpcIO` module, which
+/// keeps one chip per loaded copy.
+pub struct LpcIo(Pawn);
+
+unsafe impl Send for LpcIo {}
+
+impl LpcIo {
+    pub fn open(module: &[u8]) -> Result<LpcIo> {
+        Ok(LpcIo(Pawn::load(module, LPC_MODULE_FILE)?))
+    }
+}
+
+impl crate::drivers::superio::Ports for LpcIo {
+    fn select_slot(&mut self, slot: u8) -> Result<()> {
+        self.0.exec("ioctl_select_slot", &[u64::from(slot)], &mut []).map(drop)
+    }
+
+    fn find_bars(&mut self) -> Result<()> {
+        self.0.exec("ioctl_find_bars", &[], &mut []).map(drop)
+    }
+
+    fn inb(&mut self, port: u16) -> Result<u8> {
+        let mut out = [0u64];
+        if self.0.exec("ioctl_pio_inb", &[u64::from(port)], &mut out)? != 1 {
+            bail!("ioctl_pio_inb({port:#x}) returned nothing");
+        }
+        Ok(out[0] as u8)
+    }
+
+    fn outb(&mut self, port: u16, value: u8) -> Result<()> {
+        self.0.exec("ioctl_pio_outb", &[u64::from(port), u64::from(value)], &mut []).map(drop)
+    }
+
+    fn config_read(&mut self, register: u8) -> Result<u8> {
+        let mut out = [0u64];
+        if self.0.exec("ioctl_superio_inb", &[u64::from(register)], &mut out)? != 1 {
+            bail!("ioctl_superio_inb({register:#x}) returned nothing");
+        }
+        Ok(out[0] as u8)
+    }
+
+    fn config_word(&mut self, register: u8) -> Result<u16> {
+        let mut out = [0u64];
+        if self.0.exec("ioctl_superio_inw", &[u64::from(register)], &mut out)? != 1 {
+            bail!("ioctl_superio_inw({register:#x}) returned nothing");
+        }
+        Ok(out[0] as u16)
+    }
+
+    fn config_write(&mut self, register: u8, value: u8) -> Result<()> {
+        self.0.exec("ioctl_superio_outb", &[u64::from(register), u64::from(value)], &mut []).map(drop)
+    }
+}
+
+/// The mutex programs that touch the ISA bus's ports take around it, as
+/// LibreHardwareMonitor and FanControl do (`Mutexes.cs`).
+pub struct IsaBus(HANDLE);
+
+unsafe impl Send for IsaBus {}
+
+/// Holds the ISA bus until dropped.
+pub struct IsaBusHeld<'a>(&'a IsaBus);
+
+impl IsaBus {
+    pub fn open() -> Result<IsaBus> {
+        let name: Vec<u16> = "Global\\Access_ISABUS.HTP.Method\0".encode_utf16().collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            bail!("could not open the ISA bus mutex: {}", std::io::Error::last_os_error());
+        }
+        Ok(IsaBus(handle))
+    }
+
+    /// The bus, or `None` when another program holds it longer than `wait_ms`.
+    pub fn hold(&self, wait_ms: u32) -> Option<IsaBusHeld<'_>> {
+        match unsafe { WaitForSingleObject(self.0, wait_ms) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(IsaBusHeld(self)),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for IsaBusHeld<'_> {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.0 .0) };
+    }
+}
+
+impl Drop for IsaBus {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
     }
 }
 

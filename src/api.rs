@@ -9,6 +9,9 @@
 //! `GET /v1/history?span=<seconds>&ids=<id>,<id>` is sensor and fan history for charts;
 //! `from=<unix s>&to=<unix s>` in place of `span` asks for a window of its own.
 //! `GET /v1/games` is the game sessions kept, newest first.
+//! `GET /v1/board`, on Windows with `LpcIO.bin` next to camless.exe, is the
+//! motherboard's fan speeds, read from its Super I/O chip when asked and at most once
+//! in ten seconds; the report asks for it. Without the file it is a 404.
 
 use crate::daemon::{Event, Snapshot};
 use crate::games::Session;
@@ -503,6 +506,10 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             };
             let range = history::query(&ctx.history, now, from, to, ids.as_deref());
             respond_json(stream, &range)
+        }
+        #[cfg(windows)]
+        ("GET", "/v1/board") if crate::sensors::lpc_module_present() => {
+            respond_json(stream, &crate::drivers::superio::snapshot())
         }
         ("GET", "/v1/games") => {
             let sessions: Vec<Session> = ctx.games.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().cloned().collect();

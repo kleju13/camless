@@ -21,6 +21,8 @@ pub(crate) use os::Adl;
 #[cfg(windows)]
 pub use os::{cpu_maker, nvml as nvml_library, pawnio_lib_path, pawnio_module_file, reg_dword, reg_string};
 pub use os::{cpu_name, NO_CPU_TEMP};
+#[cfg(windows)]
+pub use os::{IsaBus, LpcIo, LPC_MODULE_FILE};
 
 /// Maximum size of a signed PawnIO module file (1 MiB).
 #[cfg(any(windows, test))]
@@ -117,6 +119,44 @@ fn read_pawnio_module(path: &std::path::Path) -> std::result::Result<Vec<u8>, St
 #[cfg(windows)]
 pub fn pawnio_module(configured: Option<&std::path::PathBuf>) -> std::result::Result<Vec<u8>, String> {
     read_pawnio_module(&pawnio_module_path(configured))
+}
+
+/// The signed `LpcIO` module's bytes, read next to camless.exe, where only
+/// administrators write, or why there are none.
+#[cfg(windows)]
+pub fn lpc_module() -> std::result::Result<Vec<u8>, String> {
+    if !lpc_module_present() {
+        return Err(format!("{LPC_MODULE_FILE} is not next to camless.exe"));
+    }
+    read_pawnio_module(&lpc_module_path())
+}
+
+/// Whether `LpcIO.bin` is next to camless.exe. Putting it there is how the board's
+/// fan speeds are asked for: without it camless touches no Super I/O port.
+#[cfg(windows)]
+pub fn lpc_module_present() -> bool {
+    pawnio_module_present(&lpc_module_path())
+}
+
+#[cfg(windows)]
+fn lpc_module_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(LPC_MODULE_FILE)))
+        .unwrap_or_else(|| LPC_MODULE_FILE.into())
+}
+
+/// The motherboard's maker and model, as its firmware names them.
+#[cfg(windows)]
+pub fn board_name() -> Option<String> {
+    const BIOS: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
+    let parts: Vec<String> = ["BaseBoardManufacturer", "BaseBoardProduct"]
+        .iter()
+        .filter_map(|v| reg_string(BIOS, v))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// PawnIO is Windows only; Linux reads CPU temperature from hwmon.
