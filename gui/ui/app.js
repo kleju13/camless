@@ -278,6 +278,8 @@
 
   // A header the last scan ran and no speed reading followed: the service leaves it to the BIOS.
   const unfollowed = (hw) => !!(hw && hw.needs_scan && hw.scan && !hw.scan.moved);
+  // Such a header has no card, unless it still has a curve from before: its card is where that is taken off.
+  const cardless = (f) => unfollowed(f.hw) && !(S.fanCfg(f.id) || {}).curve;
   const boards = () => S.devices().filter((d) => d.connected && d.fans.some((f) => f.needs_scan || f.read_only) && /^motherboard/.test(d.id));
   const scanOf = (id) => { const x = S.status && S.status.header_scan; return x && x.device === id ? x : null; };
   // Two phases of six seconds a header, as the service holds them.
@@ -411,7 +413,8 @@
     return JSON.stringify([
       !!S.config,
       S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames)]),
-      S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '') + (unfollowed(f.hw) ? '~' : '')),
+      // A scan's verdict changes what a header's card says, and whether it has one.
+      S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '') + (f.hw && f.hw.scan ? '+' : '') + (cardless(f) ? '~' : '')),
       hiddenFans(),
       S.lights().map((l) => l.id),
       S.screens().map((s) => s.id),
@@ -1548,9 +1551,9 @@
       const idle = [], readOnly = [], hidden = [];
       for (const f of fans.filter((x) => x.dev === dev)) {
         // A header camless only reads, or one no fan followed in the scan, takes no curve, so it gets no card.
-        if (f.hw && (f.hw.read_only || unfollowed(f.hw))) readOnly.push(f);
-        else if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
+        if (f.hw && (f.hw.read_only || cardless(f))) readOnly.push(f);
         else if (hiddenFans().includes(f.id)) hidden.push(f);
+        else if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
         else grid.appendChild(coolingCard(f.id));
       }
       s.appendChild(grid);
@@ -1559,7 +1562,7 @@
         for (const f of readOnly) {
           const r = h('<span class="cam-inactive"><b></b> <span class="num"></span></span>');
           r.querySelector('b').textContent = S.fanName(f.id);
-          const left = unfollowed(f.hw);
+          const left = !f.hw.read_only;
           const upd = () => {
             const x = S.fan(f.id), rpm = x && x.hw ? x.hw.rpm : null;
             // An empty header reads no speed; a pump that takes its speed over USB reads one and follows nothing.
@@ -1591,7 +1594,8 @@
           r.querySelector('b').textContent = S.fanName(f.id);
           const c = S.fanCfg(f.id);
           r.title = c && c.curve ? `Hidden by you. It still follows ${c.curve}.` : 'Hidden by you. camless does not manage it.';
-          r.querySelector('button').addEventListener('click', () => { hideFan(f.id, false); go(); });
+          // A port with no fan was hidden from its card, so Show opens that card again.
+          r.querySelector('button').addEventListener('click', () => { if (f.hw && f.hw.connected === false) setUpAnyway.add(f.id); hideFan(f.id, false); go(); });
           list.appendChild(r);
         }
         s.firstElementChild.appendChild(list);
