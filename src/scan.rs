@@ -33,8 +33,15 @@ pub enum Request {
 
 static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
 
-pub fn ask(r: Request) {
-    *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+/// False for a start while another start waits for the service: that one was told
+/// it would run. A stop takes the place of whatever waits.
+pub fn ask(r: Request) -> bool {
+    let mut waits = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!((&r, &*waits), (Request::Start(_), Some(Request::Start(_)))) {
+        return false;
+    }
+    *waits = Some(r);
+    true
 }
 
 pub fn take() -> Option<Request> {
@@ -55,6 +62,9 @@ pub type Speeds = HashMap<String, Seen>;
 /// long as it counts: the computer slept, and the BIOS set the chip again.
 pub const STALL: Duration = Duration::from_secs(20);
 
+/// How many times a header's hold may begin again before the scan gives up on it.
+pub const AGAIN: u8 = 3;
+
 /// One scan, from its first header to its last.
 pub struct Scan {
     pub device: String,
@@ -63,6 +73,8 @@ pub struct Scan {
     half: bool,
     since: Instant,
     last: Instant,
+    /// How many times the hold of the header the scan is at began again.
+    again: u8,
     full: Speeds,
     pub results: BTreeMap<String, ChannelScan>,
 }
@@ -70,7 +82,7 @@ pub struct Scan {
 impl Scan {
     /// `channels` are the device's headers camless can set, in its order.
     pub fn new(device: String, channels: Vec<String>, now: Instant) -> Scan {
-        Scan { device, channels, at: 0, half: false, since: now, last: now, full: Speeds::new(), results: BTreeMap::new() }
+        Scan { device, channels, at: 0, half: false, since: now, last: now, again: 0, full: Speeds::new(), results: BTreeMap::new() }
     }
 
     /// The header held now, and the duty it is held at.
@@ -106,7 +118,28 @@ impl Scan {
             return false;
         }
         self.results.insert(channel.clone(), judge(&channel, &self.full, speeds));
+        self.next()
+    }
+
+    /// One tick in which the header did not have the scan's duty: the write failed,
+    /// or the BIOS took the output back. Its speed then is no reading of the hold,
+    /// and the hold begins again. A header that does so over and over is one no fan
+    /// follows, for all the scan can tell. True once the last header is done.
+    pub fn hold_again(&mut self, now: Instant) -> bool {
+        self.last = now;
+        let Some(channel) = self.channels.get(self.at).cloned() else { return true };
+        self.since = now;
+        self.again += 1;
+        if self.again <= AGAIN {
+            return false;
+        }
+        self.results.insert(channel, ChannelScan { moved: false, full_rpm: None, half_rpm: None, reading: None });
+        self.next()
+    }
+
+    fn next(&mut self) -> bool {
         self.half = false;
+        self.again = 0;
         self.at += 1;
         self.at >= self.channels.len()
     }
@@ -122,18 +155,16 @@ fn drop_of(full: Option<u16>, half: Option<u16>, least: u16, part: u16) -> Optio
 
 /// What a header did, from every reading at full and at half duty. Its own reading
 /// counts first. Another header's counts only when it fell by more, a fifth and 150
-/// rpm, and its own output kept its duty meanwhile: a fan on a curve of its own
-/// changes speed by itself too, and its output's duty with it.
+/// rpm, and its own output is known to have kept its duty meanwhile: a fan on a
+/// curve of its own changes speed by itself too, and its output's duty with it. A
+/// reading whose output's duty camless does not read is never another header's.
 pub fn judge(channel: &str, full: &Speeds, half: &Speeds) -> ChannelScan {
     let rpm = |s: &Speeds, c: &str| s.get(c).and_then(|x| x.rpm);
     let duty = |s: &Speeds, c: &str| s.get(c).and_then(|x| x.duty);
     if drop_of(rpm(full, channel), rpm(half, channel), 100, 10).is_some() {
         return ChannelScan { moved: true, full_rpm: rpm(full, channel), half_rpm: rpm(half, channel), reading: None };
     }
-    let steady = |c: &str| match (duty(full, c), duty(half, c)) {
-        (Some(a), Some(b)) => a.abs_diff(b) <= 1,
-        (a, b) => a == b,
-    };
+    let steady = |c: &str| matches!((duty(full, c), duty(half, c)), (Some(a), Some(b)) if a.abs_diff(b) <= 1);
     let other = full
         .keys()
         .filter(|c| c.as_str() != channel && steady(c))
@@ -173,8 +204,49 @@ pub fn save(file: &Path, stored: &Stored) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// Readings whose outputs all keep a duty of 40 %.
     fn speeds(of: &[(&str, Option<u16>)]) -> Speeds {
-        of.iter().map(|(c, r)| (c.to_string(), Seen { rpm: *r, duty: None })).collect()
+        of.iter().map(|(c, r)| (c.to_string(), Seen { rpm: *r, duty: Some(40) })).collect()
+    }
+
+    #[test]
+    fn a_neighbour_whose_outputs_duty_is_not_read_is_not_the_headers() {
+        // A read-only header: its fan slows down on the BIOS's curve, and camless
+        // does not see the duty that would tell.
+        let seen = |rpm| Seen { rpm: Some(rpm), duty: None };
+        let full: Speeds = [("fan1".to_string(), Seen { rpm: Some(0), duty: Some(100) }), ("fan2".to_string(), seen(1500))].into();
+        let half: Speeds = [("fan1".to_string(), Seen { rpm: Some(0), duty: Some(50) }), ("fan2".to_string(), seen(820))].into();
+        assert!(!judge("fan1", &full, &half).moved);
+    }
+
+    #[test]
+    fn a_hold_without_the_scans_duty_begins_again_and_a_header_that_keeps_none_is_given_up() {
+        let t = Instant::now();
+        let mut s = Scan::new("board".into(), vec!["fan1".into(), "fan2".into()], t);
+        // The first write failed: ten seconds on, the header had the BIOS's speed.
+        assert!(!s.hold_again(t + Duration::from_secs(10)));
+        assert_eq!(s.holds(), Some(("fan1", FULL)));
+        // Not at once the full speed's reading: the hold counts from here.
+        assert!(!s.step(&speeds(&[("fan1", Some(900))]), t + Duration::from_secs(12)));
+        assert_eq!(s.holds(), Some(("fan1", FULL)));
+        assert!(!s.step(&speeds(&[("fan1", Some(2000))]), t + Duration::from_secs(17)));
+        assert_eq!(s.holds(), Some(("fan1", HALF)));
+        for n in 0..AGAIN - 1 {
+            assert!(!s.hold_again(t + Duration::from_secs(20 + u64::from(n))));
+            assert_eq!(s.holds(), Some(("fan1", HALF)));
+        }
+        assert!(!s.hold_again(t + Duration::from_secs(30)));
+        assert_eq!((s.holds(), s.results["fan1"].moved), (Some(("fan2", FULL)), false));
+    }
+
+    #[test]
+    fn a_second_start_does_not_take_the_place_of_one_that_waits() {
+        let _ = take();
+        assert!(ask(Request::Start("a".into())));
+        assert!(!ask(Request::Start("b".into())));
+        assert_eq!(take(), Some(Request::Start("a".into())));
+        assert!(ask(Request::Start("b".into())) && ask(Request::Stop));
+        assert_eq!(take(), Some(Request::Stop));
     }
 
     #[test]

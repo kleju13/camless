@@ -580,7 +580,10 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             if running {
                 return write_text(stream, 409, "a scan runs already");
             }
-            crate::scan::ask(crate::scan::Request::Start(device.to_string()));
+            // Also while a start waits for the service's next tick.
+            if !crate::scan::ask(crate::scan::Request::Start(device.to_string())) {
+                return write_text(stream, 409, "a scan runs already");
+            }
             write_empty(stream, 202)
         }
         ("POST", "/v1/lcd/frame") => {

@@ -860,6 +860,11 @@ impl Daemon {
                     }
                 }
             }
+            // A scan takes no header while one before it has not gone back: two
+            // would be held at once. `step_scan` ends the scan at the next tick.
+            if let Some((scanned, _)) = held.filter(|_| s.release_error.is_some()) {
+                batch.retain(|(fan, _)| fan != scanned);
+            }
             if batch.is_empty() {
                 continue;
             }
@@ -912,13 +917,24 @@ impl Daemon {
             return self.end_scan(Some("the liquid is too hot for a scan".into()));
         }
         if self.scan.as_ref().is_some_and(|sc| sc.stalled(at)) {
-            return self.end_scan(Some("the computer slept, or camless stood still, while a header was held".into()));
+            return self.end_scan(Some("the computer slept, or the board gave no reading, while a header was held".into()));
         }
-        let speeds: scan::Speeds =
-            self.slots[i].info.fans.iter().map(|f| (f.id.clone(), scan::Seen { rpm: f.rpm, duty: f.duty })).collect();
+        let s = &self.slots[i];
+        if let Some(e) = &s.release_error {
+            return self.end_scan(Some(format!("a header did not go back to the BIOS: {e}")));
+        }
+        // A read that failed left the speeds of the one before, which are no reading
+        // of this hold. A scan that gets none for long ends as stalled.
+        if s.failures > 0 {
+            return;
+        }
+        let speeds: scan::Speeds = s.info.fans.iter().map(|f| (f.id.clone(), scan::Seen { rpm: f.rpm, duty: f.duty })).collect();
         let Some(sc) = self.scan.as_mut() else { return };
         let was = sc.holds().map(|(c, _)| c.to_string());
-        let finished = sc.step(&speeds, at);
+        // A header whose last write failed, or that the BIOS took back, did not have
+        // the scan's duty when it was read.
+        let without = was.as_deref().is_some_and(|c| s.dev.as_ref().is_some_and(|dev| dev.needs_duty(c)));
+        let finished = if without { sc.hold_again(at) } else { sc.step(&speeds, at) };
         let now = sc.holds().map(|(c, d)| (c.to_string(), d));
         let (done, of) = (sc.done(), sc.of());
         // The header the scan left goes back to the BIOS or to its curve: what it was
@@ -955,6 +971,10 @@ impl Daemon {
         };
         if s.found.model.slug != drivers::board::MODEL.slug {
             self.scan_status = Some(refuse("only a motherboard's fan headers are scanned"));
+            return;
+        }
+        if s.release_error.is_some() {
+            self.scan_status = Some(refuse("a header of this board did not go back to the BIOS yet"));
             return;
         }
         let channels: Vec<String> =
@@ -1447,6 +1467,18 @@ mod tests {
     struct ScanBoard {
         held: [Option<u8>; 3],
         sent: Arc<Mutex<Vec<String>>>,
+        trouble: Arc<Mutex<Trouble>>,
+    }
+
+    /// What goes wrong on a [`ScanBoard`] now.
+    #[derive(Default)]
+    struct Trouble {
+        /// A read fails.
+        read: bool,
+        /// The first header did not keep the duty it was sent.
+        duty: bool,
+        /// A header does not go back.
+        back: bool,
     }
 
     impl Driver for ScanBoard {
@@ -1460,6 +1492,9 @@ mod tests {
         }
 
         fn poll(&mut self) -> anyhow::Result<Reading> {
+            if self.trouble.lock().unwrap().read {
+                anyhow::bail!("the bus is busy");
+            }
             let rpm = [self.held[0].map_or(900, |d| u16::from(d) * 20), 2300, 600];
             let fans = ["fan1", "fan2", "fan3"]
                 .into_iter()
@@ -1471,6 +1506,10 @@ mod tests {
 
         fn needs_scan(&self) -> bool {
             true
+        }
+
+        fn needs_duty(&self, channel: &str) -> bool {
+            channel == "fan1" && self.trouble.lock().unwrap().duty
         }
 
         fn set_duties(&mut self, duties: &[(&str, u8)]) -> anyhow::Result<()> {
@@ -1488,6 +1527,9 @@ mod tests {
 
         fn release_unused(&mut self, used: &[&str]) -> anyhow::Result<()> {
             for (i, fan) in ["fan1", "fan2", "fan3"].into_iter().enumerate() {
+                if !used.contains(&fan) && self.held[i].is_some() && self.trouble.lock().unwrap().back {
+                    anyhow::bail!("{fan} did not go back");
+                }
                 if !used.contains(&fan) && self.held[i].take().is_some() {
                     self.sent.lock().unwrap().push(format!("{fan} back"));
                 }
@@ -1497,6 +1539,11 @@ mod tests {
     }
 
     fn scan_daemon() -> (Daemon, Arc<Mutex<Vec<String>>>) {
+        let (d, sent, _) = troubled_scan_daemon();
+        (d, sent)
+    }
+
+    fn troubled_scan_daemon() -> (Daemon, Arc<Mutex<Vec<String>>>, Arc<Mutex<Trouble>>) {
         let mut cfg = Config::default();
         cfg.curves.push(CurveSpec::Fixed(config::Fixed { name: "quiet".into(), duty: 30 }));
         for n in 1..=3 {
@@ -1506,7 +1553,8 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let found = Found { model: &drivers::board::MODEL, id: "motherboard-nct6798d".into(), path: CString::new("0").unwrap() };
         let mut s = Slot::new(found);
-        let dev = ScanBoard { held: [None; 3], sent: sent.clone() };
+        let trouble = Arc::new(Mutex::new(Trouble::default()));
+        let dev = ScanBoard { held: [None; 3], sent: sent.clone(), trouble: trouble.clone() };
         s.info = dev.describe();
         s.info.id = s.found.id.clone();
         s.needs_scan = dev.needs_scan();
@@ -1514,7 +1562,58 @@ mod tests {
         s.dev = Some(Box::new(dev));
         d.slots.push(s);
         d.engine.step(&|_| None, 1.0, false);
-        (d, sent)
+        (d, sent, trouble)
+    }
+
+    #[test]
+    fn a_hold_counts_only_with_the_scans_duty_and_a_reading_of_its_own() {
+        let (mut d, sent, trouble) = troubled_scan_daemon();
+        let t = Instant::now();
+        let tick = |d: &mut Daemon, secs: u64| {
+            d.poll(0);
+            d.step_scan_at(t + Duration::from_secs(secs));
+            d.drive(false);
+        };
+        d.start_scan_at("motherboard-nct6798d", t);
+        tick(&mut d, 0);
+        // The write of 100 % did not take: ten seconds on, the speed is the BIOS's.
+        trouble.lock().unwrap().duty = true;
+        tick(&mut d, 10);
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.duty), Some(100), "still the full speed's hold");
+        trouble.lock().unwrap().duty = false;
+        tick(&mut d, 12);
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.duty), Some(100), "the hold began again at 10 s");
+        tick(&mut d, 17);
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.duty), Some(50));
+        // A read that fails leaves the full speed's reading behind: no verdict from it.
+        trouble.lock().unwrap().read = true;
+        tick(&mut d, 24);
+        assert!(d.scan.as_ref().is_some_and(|sc| sc.results.is_empty()));
+        trouble.lock().unwrap().read = false;
+        tick(&mut d, 30);
+        let fan1 = d.scan.as_ref().and_then(|sc| sc.results.get("fan1").cloned());
+        assert_eq!(fan1.map(|r| (r.moved, r.full_rpm, r.half_rpm)), Some((true, Some(2000), Some(1000))));
+        assert_eq!(sent.lock().unwrap()[..3], ["fan1 100", "fan1 100", "fan1 50"]);
+    }
+
+    #[test]
+    fn a_scan_takes_no_header_while_the_one_before_has_not_gone_back() {
+        let (mut d, sent, trouble) = troubled_scan_daemon();
+        let t = Instant::now();
+        d.start_scan_at("motherboard-nct6798d", t);
+        trouble.lock().unwrap().back = true;
+        for n in 0..=3u32 {
+            d.poll(0);
+            d.step_scan_at(t + scan::HOLD * n + Duration::from_millis(u64::from(n)));
+            d.drive(false);
+        }
+        assert_eq!(*sent.lock().unwrap(), ["fan1 100", "fan1 50"], "fan2 is not taken with fan1 still held");
+        let status = d.scan_status.clone().unwrap();
+        assert!(!status.running && status.error.is_some_and(|e| e.contains("did not go back")));
+        assert!(d.scans.is_empty());
+        // Nor is a new scan started before it went back.
+        d.start_scan_at("motherboard-nct6798d", t);
+        assert!(d.scan.is_none());
     }
 
     #[test]

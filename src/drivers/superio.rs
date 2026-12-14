@@ -132,7 +132,8 @@ pub fn nuvoton_chip(id: u8, revision: u8) -> Option<Chip> {
         (0xd4, 0x23) => nuvoton("NCT6796D", 6, true),
         // On an ASRock X870E Nova WiFi LibreHardwareMonitor calls this id NCT5585D and
         // clears its lock only once the monitor does not answer, which is when it is set.
-        // There it also reads the duty of outputs six and seven at `A09` and `B09`.
+        // There it also reads the duty of outputs six and seven at `A09` and `B09`:
+        // see `on_board`.
         (0xd4, 0x2a) => nuvoton("NCT6796D-R", 7, true),
         (0xd4, 0x51) => nuvoton_late("NCT6797D"),
         (0xd4, 0x2b) => nuvoton_late("NCT6798D"),
@@ -140,6 +141,18 @@ pub fn nuvoton_chip(id: u8, revision: u8) -> Option<Chip> {
         (0xd8, 0x02) => nuvoton_late("NCT6799D"),
         _ => return None,
     })
+}
+
+/// The chip as it is on this board, by the board's name as Windows gives it.
+/// LibreHardwareMonitor takes the id `d42a` for an NCT5585D on a board whose model
+/// is `X870E Nova WiFi`, and reads the duty of its sixth and seventh output at `A09`
+/// and `B09`; on every other board the id is the NCT6796D-R's.
+pub fn on_board(chip: Chip, board: Option<&str>) -> Chip {
+    let nova = board.is_some_and(|b| b.trim().to_ascii_lowercase().ends_with("x870e nova wifi"));
+    if nova && chip.name == "NCT6796D-R" {
+        return Chip { name: "NCT5585D", late_outputs: true, ..chip };
+    }
+    chip
 }
 
 /// LibreHardwareMonitor's `DetectIT87`, for the chips with 16-bit fan counters that
@@ -509,12 +522,27 @@ impl Monitor {
     }
 
     /// Gives an output back what it had: its mode, then its duty, as
-    /// LibreHardwareMonitor's `RestoreDefaultFanControl`.
+    /// LibreHardwareMonitor's `RestoreDefaultFanControl`. An error when the output
+    /// then reads back as still camless's: in manual mode when it had another, or in
+    /// manual mode at another duty than it had. Those writes went elsewhere, and the
+    /// output is to be given back again.
     pub fn restore(&self, io: &mut dyn Ports, header: usize, before: Before) -> Result<()> {
         self.output(header)?;
         self.with_banks(io, |io| {
             self.write_banked(io, NUVOTON_MODE[header], before.mode)?;
-            self.write_banked(io, NUVOTON_COMMAND[header], before.duty)
+            self.write_banked(io, NUVOTON_COMMAND[header], before.duty)?;
+            let manual = |mode: u8| mode & 0xf0 == NUVOTON_MANUAL;
+            let mode = self.banked(io, NUVOTON_MODE[header])?;
+            if manual(mode) != manual(before.mode) {
+                bail!("fan output {} of the {} reads back mode {mode:#04x} after {:#04x} was written", header + 1, self.chip.name, before.mode);
+            }
+            if manual(mode) {
+                let kept = self.banked(io, NUVOTON_COMMAND[header])?;
+                if kept.abs_diff(before.duty) > DUTY_SLACK {
+                    bail!("fan output {} of the {} reads back a duty of {kept:#04x} after {:#04x} was written", header + 1, self.chip.name, before.duty);
+                }
+            }
+            Ok(())
         })
     }
 
@@ -624,7 +652,10 @@ impl Board {
                 found => Ok(found),
             })?;
             match found {
-                Slot::Monitor(m) => chips.push((io, m)),
+                Slot::Monitor(mut m) => {
+                    m.chip = on_board(m.chip, crate::sensors::board_name().as_deref());
+                    chips.push((io, m));
+                }
                 Slot::Unread { id, why } => notes.push(format!("{id} at {at}: {why}")),
                 Slot::Empty => {}
             }
@@ -672,12 +703,21 @@ fn found(kept: &mut Option<Board>) -> Result<&mut Board> {
     Ok(kept.as_mut().expect("just found"))
 }
 
-/// The chips camless reads, in the board's order. Finds them if this process has not
-/// yet; after that it touches no port.
+/// The chips camless reads, in the board's order, each with its monitor's address.
+/// Finds them if this process has not yet; after that it touches no port.
 #[cfg(windows)]
-pub fn chips() -> Result<Vec<Chip>> {
+pub fn chips() -> Result<Vec<(Chip, u16)>> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(found(&mut state.board)?.monitors().map(|m| m.chip).collect())
+    Ok(found(&mut state.board)?.monitors().map(|m| (m.chip, m.base)).collect())
+}
+
+/// Whether [`chips`] are all the chips that answered: false when one answered and is
+/// not read, as a chip camless does not know, or one whose monitor did not answer as
+/// its maker's just then.
+#[cfg(windows)]
+pub fn all_read() -> Result<bool> {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(found(&mut state.board)?.notes.is_empty())
 }
 
 /// Finds the chips again, as after one stopped answering: a Nuvoton does when the
@@ -694,15 +734,15 @@ pub fn find_again() -> Result<()> {
 #[cfg(windows)]
 const BUS_WAIT_MS: u32 = 150;
 
-/// Runs `f` on one of [`chips`], with the ISA bus held.
+/// Runs `f` on the one of [`chips`] whose monitor is at `base`, with the ISA bus held.
 #[cfg(windows)]
-pub fn with_chip<T>(index: usize, f: impl FnOnce(&Monitor, &mut dyn Ports) -> Result<T>) -> Result<T> {
+pub fn with_chip<T>(base: u16, f: impl FnOnce(&Monitor, &mut dyn Ports) -> Result<T>) -> Result<T> {
     use anyhow::Context;
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Found again if a read for the report lost it: an output camless holds must
     // not wait for that.
     let board = found(&mut state.board)?;
-    let (io, m) = board.chips.get_mut(index).context("the board's fan chip is gone")?;
+    let (io, m) = board.chips.iter_mut().find(|(_, m)| m.base == base).context("the board's fan chip is gone")?;
     on_bus(BUS_WAIT_MS, || f(m, io))
 }
 
@@ -720,6 +760,10 @@ pub fn snapshot() -> camless_core::status::BoardFans {
     use camless_core::status::{BoardChip, BoardFans};
     use std::time::Instant;
 
+    fn names_of(board: &Board) -> Vec<String> {
+        board.monitors().map(|m| format!("{} (revision {:#04x}, monitor at {:#06x})", m.chip.name, m.revision, m.base)).collect()
+    }
+
     /// The chips' names and what is not read, after a first read of the speeds.
     fn first(kept: &mut Option<Board>) -> Result<(Vec<String>, Vec<String>)> {
         // Taken out, so that an error on the way leaves no board behind.
@@ -735,10 +779,7 @@ pub fn snapshot() -> camless_core::status::BoardFans {
                 none.take().expect("just found")
             }
         };
-        let names: Vec<String> = board
-            .monitors()
-            .map(|m| format!("{} (revision {:#04x}, monitor at {:#06x})", m.chip.name, m.revision, m.base))
-            .collect();
+        let names = names_of(&board);
         if !names.is_empty() {
             board.fans()?;
         }
@@ -754,7 +795,14 @@ pub fn snapshot() -> camless_core::status::BoardFans {
         if !names.is_empty() {
             // Not with the state held: the service sets its fans meanwhile.
             std::thread::sleep(Duration::from_secs(1));
-            fans = found(&mut lock().board)?.fans()?;
+            let mut state = lock();
+            let board = found(&mut state.board)?;
+            // Found again meanwhile, with other chips answering: the speeds would
+            // go under the wrong names.
+            if names != names_of(board) {
+                anyhow::bail!("the board's chips were found again while their speeds were read");
+            }
+            fans = board.fans()?;
         }
         let chips = names.into_iter().zip(fans).map(|(name, fans)| BoardChip { name, fans }).collect();
         Ok(BoardFans { board: None, chips, notes, error: None })
@@ -1202,6 +1250,48 @@ mod tests {
         // An output that keeps six bits of the duty has taken it.
         f.stuck = Some((0x109, 0x7c));
         assert!(m.set(&mut f, 0, 0x7f).unwrap());
+    }
+
+    #[test]
+    fn an_output_that_reads_back_as_still_camless_is_not_given_back() {
+        let mut f = nct6798();
+        let Slot::Monitor(m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
+        f.registers.extend([(0x102, 0x41), (0x109, 0x66)]);
+        let before = m.before(&mut f, 0).unwrap();
+        assert!(m.set(&mut f, 0, 0xff).unwrap());
+        // The mode's write went elsewhere: the output is still in manual mode.
+        f.stuck = Some((0x102, 0x00));
+        let e = m.restore(&mut f, 0, before).unwrap_err();
+        assert!(format!("{e:#}").contains("reads back mode 0x00 after 0x41"), "{e:#}");
+        assert_eq!(f.bank, 0);
+        f.stuck = None;
+        m.restore(&mut f, 0, before).unwrap();
+        // An output the BIOS itself kept in manual mode has its duty back, or is not back.
+        let fixed = Before { mode: 0x00, duty: 0x80 };
+        f.stuck = Some((0x109, 0xff));
+        assert!(m.restore(&mut f, 0, fixed).is_err());
+        f.stuck = None;
+        m.restore(&mut f, 0, fixed).unwrap();
+    }
+
+    #[test]
+    fn the_d42a_of_an_x870e_nova_wifi_reads_its_last_two_duties_at_a09_and_b09() {
+        let chip = nuvoton_chip(0xd4, 0x2a).unwrap();
+        assert_eq!(on_board(chip, Some("ASRock X870E Taichi")), chip);
+        assert_eq!(on_board(chip, None), chip);
+        let nova = on_board(chip, Some("ASRock X870E Nova WiFi"));
+        assert_eq!((nova.name, nova.late_outputs, nova.controls, nova.fans), ("NCT5585D", true, 7, 7));
+        // Only that id: another chip on a board of that name is what it is.
+        let other = nuvoton_chip(0xd4, 0x2b).unwrap();
+        assert_eq!(on_board(other, Some("ASRock X870E Nova WiFi")), other);
+
+        let mut f = nct6798();
+        let Slot::Monitor(mut m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
+        f.registers.extend([(0xa09, 60), (0xb09, 70), (0x017, 1), (0x029, 2)]);
+        m.chip = chip;
+        assert_eq!(m.duties(&mut f).unwrap()[5..], [1, 2]);
+        m.chip = nova;
+        assert_eq!(m.duties(&mut f).unwrap()[5..], [60, 70]);
     }
 
     #[test]
