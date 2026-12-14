@@ -699,6 +699,10 @@ fn scrub_facts(f: &mut Facts) {
     }
     if let Some(b) = &mut f.board {
         b.board.iter_mut().chain(b.error.iter_mut()).chain(b.notes.iter_mut()).for_each(clean);
+        // The error can name LpcIO.bin with its folder: only the file's name is kept.
+        if let Some(e) = &mut b.error {
+            *e = scrub_cpu_error(e);
+        }
         b.chips.iter_mut().for_each(|c| clean(&mut c.name));
     }
     match &mut f.usb {
@@ -1083,13 +1087,13 @@ about the table"
 
         f.board = Some(BoardFans {
             board: Some("Example B450".into()),
-            error: Some(r"C:\Users\Bob\x: another program holds the ISA bus".into()),
+            error: Some(r"D:\Private Client\camless\LpcIO.bin: Access is denied.".into()),
             ..BoardFans::default()
         });
         scrub_facts(&mut f);
         let text = render(&f);
         assert!(text.contains(r"- board: Example B450
-- not read: C:\Users\<user>\x: another program holds the ISA bus
+- not read: LpcIO.bin: Access is denied.
 "), "{text}");
     }
 

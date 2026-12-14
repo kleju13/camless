@@ -262,8 +262,14 @@ pub fn detect(io: &mut dyn Ports, slot: u8) -> Result<Slot> {
 
     io.outb(port, 0x87)?;
     io.outb(port, 0x87)?;
-    let id = io.config_read(CHIP_ID)?;
-    let revision = io.config_read(CHIP_REVISION)?;
+    let ids = io.config_read(CHIP_ID).and_then(|id| Ok((id, io.config_read(CHIP_REVISION)?)));
+    let (id, revision) = match ids {
+        Ok(ids) => ids,
+        Err(e) => {
+            let _ = io.outb(port, 0xaa);
+            return Err(e);
+        }
+    };
     if let Some(chip) = nuvoton_chip(id, revision) {
         let found = nuvoton_monitor(io, chip, u16::from(id) << 8 | u16::from(revision));
         let left = io.outb(port, 0xaa);
@@ -299,7 +305,13 @@ pub fn detect(io: &mut dyn Ports, slot: u8) -> Result<Slot> {
     for key in [0x87, 0x01, 0x55, 0x55] {
         io.outb(port, key)?;
     }
-    let id = io.config_word(CHIP_ID)?;
+    let id = match io.config_word(CHIP_ID) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = ite_leave(io, port);
+            return Err(e);
+        }
+    };
     if let Some(chip) = ite_chip(id) {
         let found = ite_monitor(io);
         let left = ite_leave(io, port);
@@ -318,7 +330,14 @@ pub fn detect(io: &mut dyn Ports, slot: u8) -> Result<Slot> {
     // configuration mode and does not know ITE's way out. LibreHardwareMonitor asks
     // next with SMSC's key and leaves with `AA` what still answers (`DetectSmsc`).
     io.outb(port, 0x55)?;
-    Ok(match io.config_word(CHIP_ID)? {
+    let smsc = match io.config_word(CHIP_ID) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = io.outb(port, 0xaa);
+            return Err(e);
+        }
+    };
+    Ok(match smsc {
         0x0000 | 0xffff => Slot::Unread { id: ite_name(id), why: "an ITE chip camless does not read yet".into() },
         smsc => {
             io.outb(port, 0xaa)?;
@@ -373,10 +392,15 @@ impl Monitor {
         io.inb(self.data())
     }
 
+    /// Selects a Nuvoton register bank.
+    fn bank(&self, io: &mut dyn Ports, bank: u8) -> Result<()> {
+        io.outb(self.index(), NUVOTON_BANK)?;
+        io.outb(self.data(), bank)
+    }
+
     /// A Nuvoton register by bank and index, `0x4b0` for `b0` in bank 4.
     fn banked(&self, io: &mut dyn Ports, address: u16) -> Result<u8> {
-        io.outb(self.index(), NUVOTON_BANK)?;
-        io.outb(self.data(), (address >> 8) as u8)?;
+        self.bank(io, (address >> 8) as u8)?;
         self.read(io, address as u8)
     }
 
@@ -409,14 +433,20 @@ impl Monitor {
         let mut out = Vec::with_capacity(self.chip.fans);
         match self.chip.family {
             Family::Nuvoton => {
-                for &register in &NUVOTON_FAN_COUNT[..self.chip.fans] {
-                    let high = self.banked(io, register)?;
-                    let low = self.banked(io, register + 1)?;
-                    out.push(nuvoton_rpm(high, low));
-                }
-                // Back to the bank the BIOS and other readers expect.
-                io.outb(self.index(), NUVOTON_BANK)?;
-                io.outb(self.data(), 0)?;
+                let mut read = || -> Result<()> {
+                    for &register in &NUVOTON_FAN_COUNT[..self.chip.fans] {
+                        let high = self.banked(io, register)?;
+                        let low = self.banked(io, register + 1)?;
+                        out.push(nuvoton_rpm(high, low));
+                    }
+                    Ok(())
+                };
+                let read = read();
+                // Back to the bank the BIOS and other readers expect, after a read
+                // that failed too.
+                let bank = self.bank(io, 0);
+                read?;
+                bank?;
             }
             Family::Ite => {
                 // Fans 4, 5 and 6 count in 16 bits only with their bit set.
@@ -600,6 +630,8 @@ mod tests {
         writes: Vec<(u16, u8)>,
         /// `ioctl_find_bars` fails, as when the driver refuses it.
         no_bars: bool,
+        /// A read of this port fails, as when the driver stops answering.
+        dead: Option<u16>,
     }
 
     const NUVOTON_KEY: [u8; 2] = [0x87, 0x87];
@@ -656,6 +688,9 @@ mod tests {
         fn inb(&mut self, port: u16) -> Result<u8> {
             if !self.allowed(port) {
                 bail!("port {port:#x} is not allowed");
+            }
+            if self.dead == Some(port) {
+                bail!("port {port:#x} gave no answer");
             }
             let config = self.config_port();
             Ok(if port == config + 1 {
@@ -891,6 +926,26 @@ mod tests {
             0xaa,
         ]);
         assert!(f.writes.iter().all(|&(port, _)| port == 0x2e || port == 0x2f));
+    }
+
+    #[test]
+    fn a_chip_whose_id_cannot_be_read_is_still_sent_the_way_out() {
+        let mut f = nct6798();
+        f.dead = Some(0x2f);
+        assert!(detect(&mut f, 0).is_err());
+        assert_eq!(f.writes, [(0x2e, 0x87), (0x2e, 0x87), (0x2e, CHIP_ID), (0x2e, 0xaa)]);
+        assert!(!f.open, "left configuration mode");
+    }
+
+    #[test]
+    fn a_fan_read_that_fails_leaves_the_nuvoton_on_bank_0() {
+        let mut f = nct6798();
+        let Slot::Monitor(m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
+        f.writes.clear();
+        f.dead = Some(m.base + 6);
+        assert!(m.fans(&mut f).is_err());
+        assert_eq!(f.bank, 0);
+        assert_eq!(f.writes[f.writes.len() - 2..], [(m.base + 5, NUVOTON_BANK), (m.base + 6, 0)]);
     }
 
     #[test]
