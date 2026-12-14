@@ -20,6 +20,9 @@ pub struct Status {
     /// The game being played, while a session is open.
     #[serde(default)]
     pub game: Option<Game>,
+    /// The last scan of a device's fan headers since the service started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_scan: Option<HeaderScan>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -215,6 +218,47 @@ pub struct FanChannel {
     pub duty: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_control: Option<GpuControl>,
+    /// camless reads this channel's speed and cannot set it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// camless sets this channel only after a scan saw a fan follow it: a motherboard
+    /// header on Windows, where camless writes the board's fan chip itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_scan: bool,
+    /// What the last scan of the device's headers saw on this channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ChannelScan>,
+}
+
+/// One channel in a scan of a device's fan headers: camless ran it at full speed,
+/// then at half, and looked at which speed reading followed.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct ChannelScan {
+    /// A speed reading followed the channel.
+    pub moved: bool,
+    /// The speed at full and at half duty, of the reading that followed, or of the
+    /// channel's own when none did.
+    pub full_rpm: Option<u16>,
+    pub half_rpm: Option<u16>,
+    /// The channel whose speed reading followed, when that was not this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<String>,
+}
+
+/// A scan of a device's fan headers, while it runs and after it ended.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct HeaderScan {
+    pub device: String,
+    /// The channel being run now; `None` once the scan ended.
+    pub channel: Option<String>,
+    /// The duty that channel is held at now.
+    pub duty: Option<u8>,
+    /// Channels done, and channels in all.
+    pub done: usize,
+    pub of: usize,
+    pub running: bool,
+    /// Why the scan ended early.
+    pub error: Option<String>,
 }
 
 /// The card's feedback, separate from the curve's requested duty.

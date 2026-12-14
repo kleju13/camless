@@ -12,6 +12,9 @@
 //! `GET /v1/board`, on Windows with `LpcIO.bin` next to camless.exe, is the
 //! motherboard's fan speeds, read from its Super I/O chip when asked and at most once
 //! in ten seconds; the report asks for it. Without the file it is a 404.
+//! `POST /v1/board/scan` with `{"device": "<id>"}` starts a scan of a motherboard's
+//! fan headers, and with `{"stop": true}` ends the one that runs; `header_scan` in
+//! the status says how it goes.
 
 use crate::daemon::{Event, Snapshot};
 use crate::games::Session;
@@ -532,6 +535,55 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
                 }
             }
             ctx.stop.store(true, Ordering::SeqCst);
+            write_empty(stream, 202)
+        }
+        ("POST", "/v1/board/scan") => {
+            // JSON only, as for `/v1/stop`: no web page can start a scan.
+            let mut cts = req.headers("Content-Type");
+            let ct = cts.next();
+            if cts.next().is_some()
+                || !ct.and_then(|c| c.split(';').next()).map(str::trim).is_some_and(|m| m.eq_ignore_ascii_case("application/json"))
+            {
+                return write_text(stream, 415, "Content-Type must be application/json");
+            }
+            let Some(len) = req.headers("Content-Length").next().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n <= 4096) else {
+                return write_text(stream, 400, "a JSON body of at most 4096 bytes: {\"device\": \"<id>\"} or {\"stop\": true}");
+            };
+            let body = match read_exact_body(stream, &req.body_prefix, len)? {
+                Ok(b) => b,
+                Err("timeout") => {
+                    let _ = write_empty(stream, 408);
+                    return Ok(());
+                }
+                Err(_) => return write_text(stream, 400, "truncated body"),
+            };
+            let Ok(ask) = serde_json::from_slice::<Value>(&body) else {
+                return write_text(stream, 400, "the body is not JSON");
+            };
+            if ask.get("stop").and_then(Value::as_bool) == Some(true) {
+                crate::scan::ask(crate::scan::Request::Stop);
+                return write_empty(stream, 202);
+            }
+            let Some(device) = ask.get("device").and_then(Value::as_str) else {
+                return write_text(stream, 400, "no \"device\" to scan");
+            };
+            let (known, running) = {
+                let snap = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    snap.status.devices.iter().any(|d| d.id == device && d.connected),
+                    snap.status.header_scan.as_ref().is_some_and(|h| h.running),
+                )
+            };
+            if !known {
+                return write_text(stream, 404, "no such device is connected");
+            }
+            if running {
+                return write_text(stream, 409, "a scan runs already");
+            }
+            // Also while a start waits for the service's next tick.
+            if !crate::scan::ask(crate::scan::Request::Start(device.to_string())) {
+                return write_text(stream, 409, "a scan runs already");
+            }
             write_empty(stream, 202)
         }
         ("POST", "/v1/lcd/frame") => {

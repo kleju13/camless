@@ -265,6 +265,7 @@ impl Backend {
             ("GET", "report") => Ok(json!(report::state())),
             ("POST", "report/issue") => self.report_issue(body),
             ("POST", "open-link") => self.open_link(body),
+            ("POST", "board/scan") => self.board_scan(body),
             ("POST", "window/closed") => {
                 if let Some(f) = &self.on_closed {
                     f();
@@ -732,6 +733,43 @@ impl Backend {
         Ok(json!({}))
     }
 
+    /// Starts a scan of a motherboard's fan headers with `{"device": "<id>"}`, or ends
+    /// the one that runs with `{"stop": true}`. The service does it and says how it
+    /// goes in its status.
+    fn board_scan(&self, body: &[u8]) -> Answer {
+        #[derive(Deserialize)]
+        struct Ask {
+            #[serde(default)]
+            device: Option<String>,
+            #[serde(default)]
+            stop: bool,
+        }
+        let Ask { device, stop } = parse(body)?;
+        if self.sandbox {
+            bail_refused("the sandbox scans no fan headers")?;
+        }
+        let ask = match device {
+            _ if stop => json!({ "stop": true }),
+            Some(device) => json!({ "device": device }),
+            None => return Err(Refused(400, "no device to scan".into())),
+        };
+        let addr = self.lock().link.as_ref().map(|l| l.addr());
+        let addr = addr.unwrap_or_else(|| camless_core::DEFAULT_API.to_string());
+        client::post_json(&addr, "/v1/board/scan", &ask.to_string()).map_err(|e| {
+            let e = format!("{e:#}");
+            // The service says why in words the client does not keep.
+            let why = if e.ends_with("answered 404") {
+                "that motherboard is not connected now".to_string()
+            } else if e.ends_with("answered 409") {
+                "a scan is running already".to_string()
+            } else {
+                format!("the service did not take it: {e}")
+            };
+            Refused(409, why)
+        })?;
+        Ok(json!({}))
+    }
+
     /// The config's folder, or with `{"app": true}` camless's own, where PawnIO's
     /// module goes.
     fn open_folder(&self, body: &[u8]) -> Answer {
@@ -1150,6 +1188,7 @@ mod tests {
         assert_eq!(call(&b, "POST", "/api/update/install", json!({})).0, 409);
         assert_eq!(call(&b, "POST", "/api/update/notes", json!({})).0, 409);
         assert_eq!(call(&b, "POST", "/api/report", json!({})).0, 409);
+        assert_eq!(call(&b, "POST", "/api/board/scan", json!({ "device": "motherboard-nct6798d" })).0, 409);
         assert_eq!(call(&b, "PUT", "/api/autostart", json!({ "on": true })).1["autostart"], true);
         assert_eq!(call(&b, "GET", "/api/state", Value::Null).1["autostart"], true);
         assert_eq!(call(&b, "POST", "/api/admin-task", json!({ "on": true })).0, 200);

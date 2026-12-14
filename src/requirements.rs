@@ -24,6 +24,7 @@ pub fn check(cfg: &Config) -> Vec<Requirement> {
                 crate::sensors::pawnio_module_present(&module),
                 configured,
             ),
+            lpc_module(cfg.devices.motherboard, crate::sensors::lpc_module_present()),
             browser,
         ]
     }
@@ -71,6 +72,22 @@ fn pawnio_module(maker: &str, cpu: Option<&str>, file: &str, installed: bool, co
         how,
         link: Some("pawnio-modules".into()),
         in_app_folder: configured.is_none(),
+    }
+}
+
+/// The module PawnIO runs to reach the motherboard's fan chip. Nothing needs it
+/// until someone turns the motherboard's fans on.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lpc_module(needed: bool, installed: bool) -> Requirement {
+    Requirement {
+        id: "lpc-module".into(),
+        name: "LpcIO.bin".into(),
+        used_for: "The motherboard’s fan headers, through PawnIO".into(),
+        needed_because: needed.then(|| "Motherboard fans are turned on in Settings".into()),
+        installed,
+        how: "It is in the zip of the latest PawnIO.Modules release. Copy LpcIO.bin from it into camless’s folder.".into(),
+        link: Some("pawnio-modules".into()),
+        in_app_folder: true,
     }
 }
 
@@ -125,6 +142,14 @@ mod tests {
     }
 
     #[test]
+    fn the_boards_module_is_needed_only_with_motherboard_fans_on() {
+        assert!(!lpc_module(false, false).missing());
+        assert!(lpc_module(true, false).missing());
+        assert!(!lpc_module(true, true).missing());
+        assert!(lpc_module(true, false).in_app_folder);
+    }
+
+    #[test]
     fn a_browser_is_needed_only_for_a_web_page() {
         assert!(!browser(false, false).missing());
         assert!(browser(false, false).needed_because.is_none());
@@ -135,7 +160,7 @@ mod tests {
     #[test]
     fn every_link_is_one_the_app_opens() {
         // gui/src/backend.rs `link` names the same pages.
-        for r in [pawnio(false), pawnio_module("Intel", None, "IntelMSR.bin", false, None), browser(true, false)] {
+        for r in [pawnio(false), pawnio_module("Intel", None, "IntelMSR.bin", false, None), lpc_module(true, false), browser(true, false)] {
             if let Some(l) = r.link.as_deref() {
                 assert!(["pawnio", "pawnio-modules"].contains(&l), "{l}");
             }

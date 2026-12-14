@@ -11,12 +11,15 @@
 use crate::drivers::{self, Driver, Found, Reading};
 use crate::games::Games;
 use crate::history::History;
+use crate::scan::{self, Scan};
 use crate::sensors::{Readings, Sensors};
 use crate::web;
 use camless_core::config::{self, Config, Lcd, LcdMode};
 use camless_core::curve::{DeviceCurve, Duty, Engine};
 use camless_core::lighting::Light;
-use camless_core::status::{CurveValue, Device, FanValue, Requirement, Sensor, ServiceInfo, Status, Unit, Unsupported, WebState};
+use camless_core::status::{
+    CurveValue, Device, FanChannel, FanValue, HeaderScan, Requirement, Sensor, ServiceInfo, Status, Unit, Unsupported, WebState,
+};
 use hidapi::HidApi;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -98,6 +101,8 @@ struct Slot {
     lcd_error_at: Option<Instant>,
     /// The last error of `release_unused`, logged once.
     release_error: Option<String>,
+    /// The driver sets a channel only after a scan saw a fan follow it.
+    needs_scan: bool,
 }
 
 impl Slot {
@@ -122,6 +127,7 @@ impl Slot {
             last_frame: None,
             lcd_error_at: None,
             release_error: None,
+            needs_scan: false,
         }
     }
 
@@ -141,8 +147,24 @@ fn host_batch<'a>(s: &Slot, duties: &'a [(String, Duty)]) -> Vec<(&'a str, u8)> 
     duties
         .iter()
         .filter_map(|(c, d)| Some((local(&s.found.id, c)?, d.value()?)))
-        .filter(|(f, _)| !s.on_device.contains(*f) && s.info.fans.iter().any(|x| x.id == *f))
+        .filter(|(f, _)| !s.on_device.contains(*f) && s.info.fans.iter().any(|x| x.id == *f && drivable(x)))
         .collect()
+}
+
+/// Whether camless may give this channel a duty: not one it only reads, and on a
+/// device that needs a scan of its headers, only one a scan saw a fan follow.
+fn drivable(f: &FanChannel) -> bool {
+    !f.read_only && (!f.needs_scan || f.scan.as_ref().is_some_and(|s| s.moved))
+}
+
+/// Fills in what the scans found for a device's channels, and which of them wait
+/// for one. A result is the device's only under the name it had then.
+fn mark_scans(info: &mut Device, needs_scan: bool, scans: &scan::Stored) {
+    let found = scans.get(&info.id).filter(|(name, _)| *name == info.name).map(|(_, channels)| channels);
+    for f in &mut info.fans {
+        f.needs_scan = needs_scan && !f.read_only;
+        f.scan = found.and_then(|c| c.get(&f.id)).cloned();
+    }
 }
 
 pub struct Daemon {
@@ -183,6 +205,13 @@ pub struct Daemon {
     next_requirements: Instant,
     /// Tries at CPU temperature left since the list last changed.
     cpu_retries: u8,
+    /// The scan of a device's fan headers that runs now.
+    scan: Option<Scan>,
+    /// How the last scan goes or went, for the API.
+    scan_status: Option<HeaderScan>,
+    /// What the scans found, and the file they are kept in: none in a demo.
+    scans: scan::Stored,
+    scans_file: Option<PathBuf>,
 }
 
 struct Rendering {
@@ -232,8 +261,15 @@ impl Daemon {
             requirements: Vec::new(),
             next_requirements: Instant::now(),
             cpu_retries: 0,
+            scan: None,
+            scan_status: None,
+            scans: scan::Stored::new(),
+            scans_file: (!demo).then(|| crate::state::dir().join("header-scans.json")),
         };
         let mut daemon = daemon;
+        if let Some(file) = &daemon.scans_file {
+            daemon.scans = scan::load(file);
+        }
         daemon.warn_missing_sensors();
         Ok(daemon)
     }
@@ -310,6 +346,7 @@ impl Daemon {
                 self.apply_cooling_and_lcd(i);
             }
         }
+        self.step_scan();
         let readings = self.sensors.read();
         let sensors = self.sensors_now(&readings);
         let values: HashMap<&str, f32> = sensors.iter().filter_map(|s| Some((s.id.as_str(), s.value?))).collect();
@@ -585,6 +622,8 @@ impl Daemon {
                 Ok(dev) => {
                     let mut info = dev.describe();
                     info.id = s.found.id.clone();
+                    s.needs_scan = dev.needs_scan();
+                    mark_scans(&mut info, s.needs_scan, &self.scans);
                     s.sensors = dev.sensors();
                     s.info = info;
                     s.dev = Some(dev);
@@ -622,6 +661,7 @@ impl Daemon {
                 if dev.changed() {
                     let mut info = dev.describe();
                     info.id = s.found.id.clone();
+                    mark_scans(&mut info, s.needs_scan, &self.scans);
                     s.info = info;
                 }
                 for f in &mut s.info.fans {
@@ -775,15 +815,29 @@ impl Daemon {
 
     fn drive(&mut self, force: bool) {
         let duties = self.engine.duties();
+        // The header a scan holds now has the scan's duty, whatever its curve says.
+        let hold = self.scan.as_ref().and_then(|sc| sc.holds().map(|(c, d)| (sc.device.clone(), c.to_string(), d)));
         let mut notes = Vec::new();
+        let mut waiting = Vec::new();
         for i in 0..self.slots.len() {
             let s = &mut self.slots[i];
             let Some(dev) = s.dev.as_mut() else { continue };
             let mut batch: Vec<(String, u8)> = Vec::new();
             let mut used: Vec<&str> = Vec::new();
-            for (channel, duty) in &duties {
-                let Some(fan) = local(&s.found.id, channel) else { continue };
-                let Some(d) = duty.value() else { continue };
+            let held = hold.as_ref().filter(|(device, _, _)| *device == s.found.id).map(|(_, c, d)| (c.as_str(), *d));
+            let wanted = duties
+                .iter()
+                .filter_map(|(channel, duty)| Some((local(&s.found.id, channel)?, duty.value()?)))
+                .filter(|(fan, _)| held.map_or(true, |(c, _)| c != *fan))
+                .chain(held);
+            for (fan, d) in wanted {
+                // A channel camless only reads, or a header no scan saw move, keeps
+                // what it has: it is not camless's to set.
+                let scanned = held.is_some_and(|(c, _)| c == fan);
+                if !scanned && s.info.fans.iter().any(|x| x.id == fan && !drivable(x)) {
+                    waiting.push(format!("{}/{fan}", s.found.id));
+                    continue;
+                }
                 used.push(fan);
                 if s.on_device.contains(fan) || !s.info.fans.iter().any(|x| x.id == fan) {
                     continue;
@@ -805,6 +859,11 @@ impl Daemon {
                         s.release_error = Some(e);
                     }
                 }
+            }
+            // A scan takes no header while one before it has not gone back: two
+            // would be held at once. `step_scan` ends the scan at the next tick.
+            if let Some((scanned, _)) = held.filter(|_| s.release_error.is_some()) {
+                batch.retain(|(fan, _)| fan != scanned);
             }
             if batch.is_empty() {
                 continue;
@@ -829,6 +888,146 @@ impl Daemon {
         for n in notes {
             self.log(&n);
         }
+        for channel in waiting {
+            if self.warned.insert(format!("scan:{channel}")) {
+                self.log(&format!(
+                    "{channel}: has a curve, but camless only reads it or no scan of the headers saw a fan follow it; it keeps what it has"
+                ));
+            }
+        }
+    }
+
+    /// Takes what the API asked for and moves the running scan of a device's fan
+    /// headers one step: `drive` then holds the header the scan is at.
+    fn step_scan(&mut self) {
+        match scan::take() {
+            Some(scan::Request::Start(device)) => self.start_scan(&device),
+            Some(scan::Request::Stop) if self.scan.is_some() => self.end_scan(Some("stopped".into())),
+            _ => {}
+        }
+        self.step_scan_at(Instant::now());
+    }
+
+    fn step_scan_at(&mut self, at: Instant) {
+        let Some(device) = self.scan.as_ref().map(|sc| sc.device.clone()) else { return };
+        let Some(i) = self.slots.iter().position(|s| s.found.id == device && s.dev.is_some()) else {
+            return self.end_scan(Some("the device stopped answering".into()));
+        };
+        if self.has_critical_liquid() {
+            return self.end_scan(Some("the liquid is too hot for a scan".into()));
+        }
+        if self.scan.as_ref().is_some_and(|sc| sc.stalled(at)) {
+            return self.end_scan(Some("the computer slept, or the board gave no reading, while a header was held".into()));
+        }
+        let s = &self.slots[i];
+        if let Some(e) = &s.release_error {
+            return self.end_scan(Some(format!("a header did not go back to the BIOS: {e}")));
+        }
+        // A read that failed left the speeds of the one before, which are no reading
+        // of this hold. A scan that gets none for long ends as stalled.
+        if s.failures > 0 {
+            return;
+        }
+        let speeds: scan::Speeds = s.info.fans.iter().map(|f| (f.id.clone(), scan::Seen { rpm: f.rpm, duty: f.duty })).collect();
+        let Some(sc) = self.scan.as_mut() else { return };
+        let was = sc.holds().map(|(c, _)| c.to_string());
+        // A header whose last write failed, or that the BIOS took back, did not have
+        // the scan's duty when it was read.
+        let without = was.as_deref().is_some_and(|c| s.dev.as_ref().is_some_and(|dev| dev.needs_duty(c)));
+        let finished = if without { sc.hold_again(at) } else { sc.step(&speeds, at) };
+        let now = sc.holds().map(|(c, d)| (c.to_string(), d));
+        let (done, of) = (sc.done(), sc.of());
+        // The header the scan left goes back to the BIOS or to its curve: what it was
+        // last sent is the scan's, and no reason to send a curve's duty later.
+        if let Some(was) = was.filter(|w| now.as_ref().map(|(c, _)| c) != Some(w)) {
+            self.slots[i].sent.remove(&was);
+        }
+        if finished {
+            return self.end_scan(None);
+        }
+        self.scan_status = Some(HeaderScan {
+            device,
+            channel: now.as_ref().map(|(c, _)| c.clone()),
+            duty: now.map(|(_, d)| d),
+            done,
+            of,
+            running: true,
+            error: None,
+        });
+    }
+
+    fn start_scan(&mut self, device: &str) {
+        self.start_scan_at(device, Instant::now());
+    }
+
+    fn start_scan_at(&mut self, device: &str, at: Instant) {
+        if self.scan.is_some() {
+            return;
+        }
+        let refuse = |why: &str| HeaderScan { device: device.into(), error: Some(why.into()), ..HeaderScan::default() };
+        let Some(s) = self.slots.iter().find(|s| s.found.id == device && s.dev.is_some()) else {
+            self.scan_status = Some(refuse("no such device is connected"));
+            return;
+        };
+        if s.found.model.slug != drivers::board::MODEL.slug {
+            self.scan_status = Some(refuse("only a motherboard's fan headers are scanned"));
+            return;
+        }
+        if s.release_error.is_some() {
+            self.scan_status = Some(refuse("a header of this board did not go back to the BIOS yet"));
+            return;
+        }
+        let channels: Vec<String> =
+            s.info.fans.iter().filter(|f| !f.read_only && !s.on_device.contains(&f.id)).map(|f| f.id.clone()).collect();
+        if channels.is_empty() {
+            self.scan_status = Some(refuse("camless only reads this board's fan speeds and cannot set a header"));
+            return;
+        }
+        self.log(&format!("{device}: scanning {} fan headers, each at {} % and then {} %", channels.len(), scan::FULL, scan::HALF));
+        let of = channels.len();
+        let sc = Scan::new(device.into(), channels, at);
+        self.scan_status = Some(HeaderScan {
+            device: device.into(),
+            channel: sc.holds().map(|(c, _)| c.to_string()),
+            duty: sc.holds().map(|(_, d)| d),
+            done: 0,
+            of,
+            running: true,
+            error: None,
+        });
+        self.scan = Some(sc);
+    }
+
+    /// Ends the scan: with what it found when it reached its last header, with
+    /// nothing kept when it ended early. `drive` hands the header it held back.
+    fn end_scan(&mut self, error: Option<String>) {
+        let Some(sc) = self.scan.take() else { return };
+        let (done, of) = (sc.done(), sc.of());
+        if let Some(s) = self.slots.iter_mut().find(|s| s.found.id == sc.device) {
+            if let Some((held, _)) = sc.holds() {
+                s.sent.remove(held);
+            }
+            if error.is_none() {
+                self.scans.insert(sc.device.clone(), (s.info.name.clone(), sc.results.clone()));
+                mark_scans(&mut s.info, s.needs_scan, &self.scans);
+            }
+        }
+        match &error {
+            Some(why) => self.log(&format!("{}: scan of the fan headers ended early: {why}", sc.device)),
+            None => {
+                let moved: Vec<&str> = sc.results.iter().filter(|(_, r)| r.moved).map(|(c, _)| c.as_str()).collect();
+                self.log(&format!("{}: scan done, a fan followed {} of {of} headers ({})", sc.device, moved.len(), moved.join(", ")));
+                if let Some(file) = &self.scans_file {
+                    if let Err(e) = scan::save(file, &self.scans) {
+                        self.log(&format!("{}: the scan's result is not kept: {e:#}", sc.device));
+                    }
+                }
+                // A header that just got its result may have a curve waiting.
+                self.warned.retain(|w| !w.starts_with("scan:"));
+            }
+        }
+        self.scan_status =
+            Some(HeaderScan { device: sc.device, channel: None, duty: None, done, of, running: false, error });
     }
 
     fn frame(&mut self, device: &str, q565: &[u8], rotated: bool) {
@@ -993,6 +1192,7 @@ impl Daemon {
                 requirements: self.requirements.clone(),
             }),
             game: self.games.now(),
+            header_scan: self.scan_status.clone(),
         };
         let frame_target = self.cfg.lcds.iter().filter(|c| c.mode == LcdMode::Frames).find_map(|c| {
             let s = self.slots.iter().find(|s| s.found.id == c.device && s.dev.is_some())?;
@@ -1259,5 +1459,226 @@ mod tests {
             })
             .collect();
         assert_eq!(bytes, [("lcd-a", &[3u8][..]), ("lcd-b", &[4u8][..])]);
+    }
+
+    /// A board with three headers: a fan follows the first, the second has a pump
+    /// that takes its speed elsewhere, the third is only read. Everything it was
+    /// given is kept, to see what the service sent.
+    struct ScanBoard {
+        held: [Option<u8>; 3],
+        sent: Arc<Mutex<Vec<String>>>,
+        trouble: Arc<Mutex<Trouble>>,
+    }
+
+    /// What goes wrong on a [`ScanBoard`] now.
+    #[derive(Default)]
+    struct Trouble {
+        /// A read fails.
+        read: bool,
+        /// The first header did not keep the duty it was sent.
+        duty: bool,
+        /// A header does not go back.
+        back: bool,
+    }
+
+    impl Driver for ScanBoard {
+        fn describe(&self) -> Device {
+            let fan = |n: u8| FanChannel { id: format!("fan{n}"), name: format!("Fan {n}"), read_only: n == 3, ..Default::default() };
+            Device { name: "Example Z790 (NCT6798D)".into(), fans: vec![fan(1), fan(2), fan(3)], ..Default::default() }
+        }
+
+        fn sensors(&self) -> Vec<(&'static str, &'static str, Unit)> {
+            Vec::new()
+        }
+
+        fn poll(&mut self) -> anyhow::Result<Reading> {
+            if self.trouble.lock().unwrap().read {
+                anyhow::bail!("the bus is busy");
+            }
+            let rpm = [self.held[0].map_or(900, |d| u16::from(d) * 20), 2300, 600];
+            let fans = ["fan1", "fan2", "fan3"]
+                .into_iter()
+                .zip(rpm)
+                .map(|(id, rpm)| (id, drivers::FanReading { rpm: Some(rpm), duty: None, connected: None }))
+                .collect();
+            Ok(Reading { sensors: Vec::new(), fans })
+        }
+
+        fn needs_scan(&self) -> bool {
+            true
+        }
+
+        fn needs_duty(&self, channel: &str) -> bool {
+            channel == "fan1" && self.trouble.lock().unwrap().duty
+        }
+
+        fn set_duties(&mut self, duties: &[(&str, u8)]) -> anyhow::Result<()> {
+            for &(fan, d) in duties {
+                let i = ["fan1", "fan2", "fan3"].iter().position(|f| *f == fan).unwrap();
+                self.held[i] = Some(d);
+                self.sent.lock().unwrap().push(format!("{fan} {d}"));
+            }
+            Ok(())
+        }
+
+        fn set_lighting(&mut self, _light: &str, _lighting: &camless_core::lighting::Lighting) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn release_unused(&mut self, used: &[&str]) -> anyhow::Result<()> {
+            for (i, fan) in ["fan1", "fan2", "fan3"].into_iter().enumerate() {
+                if !used.contains(&fan) && self.held[i].is_some() && self.trouble.lock().unwrap().back {
+                    anyhow::bail!("{fan} did not go back");
+                }
+                if !used.contains(&fan) && self.held[i].take().is_some() {
+                    self.sent.lock().unwrap().push(format!("{fan} back"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn scan_daemon() -> (Daemon, Arc<Mutex<Vec<String>>>) {
+        let (d, sent, _) = troubled_scan_daemon();
+        (d, sent)
+    }
+
+    fn troubled_scan_daemon() -> (Daemon, Arc<Mutex<Vec<String>>>, Arc<Mutex<Trouble>>) {
+        let mut cfg = Config::default();
+        cfg.curves.push(CurveSpec::Fixed(config::Fixed { name: "quiet".into(), duty: 30 }));
+        for n in 1..=3 {
+            cfg.fans.push(Fan { curve: Some("quiet".into()), ..Fan::new(&format!("motherboard-nct6798d/fan{n}")) });
+        }
+        let mut d = test_daemon(cfg);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let found = Found { model: &drivers::board::MODEL, id: "motherboard-nct6798d".into(), path: CString::new("0").unwrap() };
+        let mut s = Slot::new(found);
+        let trouble = Arc::new(Mutex::new(Trouble::default()));
+        let dev = ScanBoard { held: [None; 3], sent: sent.clone(), trouble: trouble.clone() };
+        s.info = dev.describe();
+        s.info.id = s.found.id.clone();
+        s.needs_scan = dev.needs_scan();
+        mark_scans(&mut s.info, s.needs_scan, &d.scans);
+        s.dev = Some(Box::new(dev));
+        d.slots.push(s);
+        d.engine.step(&|_| None, 1.0, false);
+        (d, sent, trouble)
+    }
+
+    #[test]
+    fn a_hold_counts_only_with_the_scans_duty_and_a_reading_of_its_own() {
+        let (mut d, sent, trouble) = troubled_scan_daemon();
+        let t = Instant::now();
+        let tick = |d: &mut Daemon, secs: u64| {
+            d.poll(0);
+            d.step_scan_at(t + Duration::from_secs(secs));
+            d.drive(false);
+        };
+        d.start_scan_at("motherboard-nct6798d", t);
+        tick(&mut d, 0);
+        // The write of 100 % did not take: ten seconds on, the speed is the BIOS's.
+        trouble.lock().unwrap().duty = true;
+        tick(&mut d, 10);
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.duty), Some(100), "still the full speed's hold");
+        trouble.lock().unwrap().duty = false;
+        tick(&mut d, 12);
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.duty), Some(100), "the hold began again at 10 s");
+        tick(&mut d, 17);
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.duty), Some(50));
+        // A read that fails leaves the full speed's reading behind: no verdict from it.
+        trouble.lock().unwrap().read = true;
+        tick(&mut d, 24);
+        assert!(d.scan.as_ref().is_some_and(|sc| sc.results.is_empty()));
+        trouble.lock().unwrap().read = false;
+        tick(&mut d, 30);
+        let fan1 = d.scan.as_ref().and_then(|sc| sc.results.get("fan1").cloned());
+        assert_eq!(fan1.map(|r| (r.moved, r.full_rpm, r.half_rpm)), Some((true, Some(2000), Some(1000))));
+        assert_eq!(sent.lock().unwrap()[..3], ["fan1 100", "fan1 100", "fan1 50"]);
+    }
+
+    #[test]
+    fn a_scan_takes_no_header_while_the_one_before_has_not_gone_back() {
+        let (mut d, sent, trouble) = troubled_scan_daemon();
+        let t = Instant::now();
+        d.start_scan_at("motherboard-nct6798d", t);
+        trouble.lock().unwrap().back = true;
+        for n in 0..=3u32 {
+            d.poll(0);
+            d.step_scan_at(t + scan::HOLD * n + Duration::from_millis(u64::from(n)));
+            d.drive(false);
+        }
+        assert_eq!(*sent.lock().unwrap(), ["fan1 100", "fan1 50"], "fan2 is not taken with fan1 still held");
+        let status = d.scan_status.clone().unwrap();
+        assert!(!status.running && status.error.is_some_and(|e| e.contains("did not go back")));
+        assert!(d.scans.is_empty());
+        // Nor is a new scan started before it went back.
+        d.start_scan_at("motherboard-nct6798d", t);
+        assert!(d.scan.is_none());
+    }
+
+    #[test]
+    fn a_header_gets_its_curve_only_after_a_scan_saw_a_fan_follow_it() {
+        let (mut d, sent) = scan_daemon();
+        let t = Instant::now();
+        d.poll(0);
+        d.drive(false);
+        assert!(sent.lock().unwrap().is_empty(), "no header is set before a scan");
+        assert!(d.slots[0].info.fans[0].needs_scan && !d.slots[0].info.fans[2].needs_scan);
+
+        d.start_scan_at("motherboard-nct6798d", t);
+        assert_eq!(d.scan_status.as_ref().map(|h| (h.running, h.of, h.channel.as_deref())), Some((true, 2, Some("fan1"))));
+        for n in 0..=4u32 {
+            d.poll(0);
+            d.step_scan_at(t + scan::HOLD * n + Duration::from_millis(u64::from(n)));
+            d.drive(false);
+        }
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent, [
+            "fan1 100", "fan1 50", "fan1 back", // the scan holds one header, then lets it go
+            "fan2 100", "fan2 50", "fan2 back",
+            "fan1 30", // the curve, on the header a fan followed
+        ]);
+        let status = d.scan_status.clone().unwrap();
+        assert_eq!((status.running, status.done, status.of, status.error), (false, 2, 2, None));
+        let fans = &d.slots[0].info.fans;
+        assert_eq!(fans[0].scan, Some(camless_core::status::ChannelScan { moved: true, full_rpm: Some(2000), half_rpm: Some(1000), reading: None }));
+        assert_eq!(fans[1].scan.as_ref().map(|s| s.moved), Some(false));
+        assert_eq!(fans[2].scan, None, "a reading camless cannot set is not scanned");
+        assert!(drivable(&fans[0]) && !drivable(&fans[1]) && !drivable(&fans[2]));
+        // Stopping the service leaves nothing at a duty on a header no scan saw move.
+        let duties = d.safe_duties();
+        assert_eq!(host_batch(&d.slots[0], &duties).iter().map(|(f, _)| *f).collect::<Vec<_>>(), ["fan1"]);
+    }
+
+    #[test]
+    fn a_scan_that_ends_early_keeps_nothing_and_lets_the_header_go() {
+        let (mut d, sent) = scan_daemon();
+        let t = Instant::now();
+        d.start_scan_at("motherboard-nct6798d", t);
+        d.poll(0);
+        d.step_scan_at(t);
+        d.drive(false);
+        d.end_scan(Some("stopped".into()));
+        d.drive(false);
+        assert_eq!(*sent.lock().unwrap(), ["fan1 100", "fan1 back"]);
+        assert!(d.scans.is_empty() && d.slots[0].info.fans[0].scan.is_none());
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.error.as_deref()), Some("stopped"));
+
+        // Only a board's headers, and only a device that is there.
+        d.start_scan_at("kraken", t);
+        assert_eq!(d.scan_status.as_ref().and_then(|h| h.error.as_deref()), Some("no such device is connected"));
+        assert!(d.scan.is_none());
+    }
+
+    #[test]
+    fn a_result_is_the_devices_only_under_the_name_it_had() {
+        let (mut d, _) = scan_daemon();
+        let found = camless_core::status::ChannelScan { moved: true, ..Default::default() };
+        d.scans.insert("motherboard-nct6798d".into(), ("Another Board (NCT6798D)".into(), [("fan1".to_string(), found.clone())].into()));
+        mark_scans(&mut d.slots[0].info, true, &d.scans);
+        assert_eq!(d.slots[0].info.fans[0].scan, None);
+        d.scans.insert("motherboard-nct6798d".into(), ("Example Z790 (NCT6798D)".into(), [("fan1".to_string(), found.clone())].into()));
+        mark_scans(&mut d.slots[0].info, true, &d.scans);
+        assert_eq!(d.slots[0].info.fans[0].scan, Some(found));
     }
 }
