@@ -271,6 +271,11 @@
     : !hw.scan ? 'Not scanned yet: the BIOS runs this header'
     : hw.scan.moved ? ''
     : 'No fan followed in the scan: the BIOS runs this header');
+  /* Channels whose card is taken off the Cooling page, by the person at this computer:
+     a port with nothing on it, a pump's speed wire. Nothing changes for the fan. */
+  const hiddenFans = () => K.prefs.hiddenFans || [];
+  const hideFan = (id, hide) => K.setPref('hiddenFans', hiddenFans().filter((x) => x !== id).concat(hide ? [id] : []));
+
   // A header the last scan ran and no speed reading followed: the service leaves it to the BIOS.
   const unfollowed = (hw) => !!(hw && hw.needs_scan && hw.scan && !hw.scan.moved);
   const boards = () => S.devices().filter((d) => d.connected && d.fans.some((f) => f.needs_scan || f.read_only) && /^motherboard/.test(d.id));
@@ -407,6 +412,7 @@
       !!S.config,
       S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames)]),
       S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '') + (unfollowed(f.hw) ? '~' : '')),
+      hiddenFans(),
       S.lights().map((l) => l.id),
       S.screens().map((s) => s.id),
       gamesOn(),
@@ -1456,6 +1462,8 @@
           row('Fastest fall', 'In % per second; 0 is no limit.', numField({ get: () => d.step_down, set: (v) => { d.step_down = v; }, min: 0, max: 100, unit: '% / s', label: 'Fastest fall' })),
           c0.curve ? row('Curve details', 'Its name, points and how quickly it follows.', button('Edit curve…', { small: true, onClick: () => { K.closeOverlays(); curveDialog(c0.curve); } })) : '',
           c0.curve ? row('Other channels', 'Give them this channel’s curve.', button('Apply to others…', { small: true, onClick: () => { K.closeOverlays(); applyDialog(id); } })) : '',
+          row('Hide', c0.curve ? 'Takes this card off the Cooling page. Its curve keeps running.' : 'Takes this card off the Cooling page, for a port with nothing on it.',
+            button('Hide', { small: true, onClick: () => { K.closeOverlays(); hideFan(id, true); toast(`${S.fanName(id)} is hidden. Show brings it back, above its device’s cards.`); } })),
         );
         body.appendChild(rows);
       },
@@ -1537,11 +1545,12 @@
       s.classList.add('cam-dev');
       s.firstElementChild.insertBefore(deviceStatus(dev, true), s.querySelector('header .grow'));
       const grid = h('<div class="cam-grid2 collapse"></div>');
-      const idle = [], readOnly = [];
+      const idle = [], readOnly = [], hidden = [];
       for (const f of fans.filter((x) => x.dev === dev)) {
         // A header camless only reads, or one no fan followed in the scan, takes no curve, so it gets no card.
         if (f.hw && (f.hw.read_only || unfollowed(f.hw))) readOnly.push(f);
         else if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
+        else if (hiddenFans().includes(f.id)) hidden.push(f);
         else grid.appendChild(coolingCard(f.id));
       }
       s.appendChild(grid);
@@ -1570,7 +1579,19 @@
         for (const f of idle) {
           const r = h('<span class="cam-inactive"><b></b> not detected<button type="button" class="cam-link">Set it up anyway</button></span>');
           r.querySelector('b').textContent = S.fanName(f.id);
-          r.querySelector('button').addEventListener('click', () => { setUpAnyway.add(f.id); go(); });
+          r.querySelector('button').addEventListener('click', () => { setUpAnyway.add(f.id); hideFan(f.id, false); go(); });
+          list.appendChild(r);
+        }
+        s.firstElementChild.appendChild(list);
+      }
+      if (hidden.length) {
+        const list = h('<span class="cam-idle"></span>');
+        for (const f of hidden) {
+          const r = h('<span class="cam-inactive"><b></b> hidden<button type="button" class="cam-link">Show</button></span>');
+          r.querySelector('b').textContent = S.fanName(f.id);
+          const c = S.fanCfg(f.id);
+          r.title = c && c.curve ? `Hidden by you. It still follows ${c.curve}.` : 'Hidden by you. camless does not manage it.';
+          r.querySelector('button').addEventListener('click', () => { hideFan(f.id, false); go(); });
           list.appendChild(r);
         }
         s.firstElementChild.appendChild(list);

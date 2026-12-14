@@ -102,6 +102,17 @@ def check(page):
     assert page.get_by_text("Not scanned yet: the BIOS runs this header", exact=True).count() == 0
     fans[1]["rpm"] = 1900
     page.get_by_text("1,900 RPM, run by the BIOS", exact=True).wait_for()
+
+    # A card goes when its owner hides it, and Show brings it back.
+    page.get_by_role("button", name="Fan 1 settings").click()
+    page.get_by_role("dialog").get_by_role("button", name="Hide", exact=True).click()
+    page.get_by_text("Fan 1 is hidden.", exact=False).wait_for()
+    page.locator(".cam-inactive", has_text="Fan 1 hidden").wait_for()
+    assert page.locator(".cam-ch").count() == 0
+    page.reload()
+    page.locator(".cam-inactive", has_text="Fan 1 hidden").get_by_role("button", name="Show").click()
+    page.locator(".cam-ch").wait_for()
+    assert page.locator(".cam-inactive", has_text="hidden").count() == 0
     assert not errors, errors
 
 
