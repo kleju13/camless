@@ -271,6 +271,8 @@
     : !hw.scan ? 'Not scanned yet: the BIOS runs this header'
     : hw.scan.moved ? ''
     : 'No fan followed in the scan: the BIOS runs this header');
+  // A header the last scan ran and no speed reading followed: the service leaves it to the BIOS.
+  const unfollowed = (hw) => !!(hw && hw.needs_scan && hw.scan && !hw.scan.moved);
   const boards = () => S.devices().filter((d) => d.connected && d.fans.some((f) => f.needs_scan || f.read_only) && /^motherboard/.test(d.id));
   const scanOf = (id) => { const x = S.status && S.status.header_scan; return x && x.device === id ? x : null; };
   // Two phases of six seconds a header, as the service holds them.
@@ -404,7 +406,7 @@
     return JSON.stringify([
       !!S.config,
       S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames)]),
-      S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '')),
+      S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '') + (unfollowed(f.hw) ? '~' : '')),
       S.lights().map((l) => l.id),
       S.screens().map((s) => s.id),
       gamesOn(),
@@ -1275,7 +1277,10 @@
     const rpmB = $('.rpm b'), dutyB = $('.duty b');
     more.addEventListener('click', () => fanSettings(id));
     share.addEventListener('click', (e) => { if (e.target.closest('[data-a=fork]')) { S.fork(id); toast(`${S.fanName(id)} has its own curve now.`); } });
-    off.addEventListener('click', (e) => { if (e.target.closest('[data-a=edit]') && cur()) curveDialog(cur().name); });
+    off.addEventListener('click', (e) => {
+      if (e.target.closest('[data-a=edit]') && cur()) curveDialog(cur().name);
+      if (e.target.closest('[data-a=scan]')) scanDialog(f0.dev);
+    });
     $('.cam-ch-edit').addEventListener('click', () => { if (cur()) curveDialog(cur().name); });
 
     // What stands in the way of a curve here, under the channel's name.
@@ -1335,6 +1340,8 @@
       }
       if (floors) { floorNote.lastElementChild.textContent = `${least ? `Never below ${least}%, cooler` : 'Cooler'} takes over at ${K.temp(45, 0)}`; floorNote.title = `The cooler runs this curve itself, so it keeps working when camless is closed. It speeds up on its own from ${K.temp(45, 0)}, whatever the curve says.`; }
       if (p === 'none' && f.hw?.gpu_control) off.textContent = 'The card controls this fan. Pick a preset to control it.';
+      // A preset does nothing on a header no scan has seen a fan follow, so the card does not ask for one.
+      else if (p === 'none' && f.hw?.needs_scan && !f.hw.scan) off.innerHTML = 'camless sets a header only after a scan saw a fan follow it. <button type="button" class="cam-link" data-a="scan">Scan the headers</button>';
       else if (p === 'none') off.innerHTML = 'Not managed by camless: the device keeps its last setting. Pick a preset to control it.';
       else if (p === 'advanced') off.innerHTML = `Follows <b>${esc(c.name)}</b>, a ${c.kind} curve: ${esc(describeCurve(c))}. <button type="button" class="cam-link" data-a="edit">Edit curve</button>`;
       if (shown) {
@@ -1532,8 +1539,8 @@
       const grid = h('<div class="cam-grid2 collapse"></div>');
       const idle = [], readOnly = [];
       for (const f of fans.filter((x) => x.dev === dev)) {
-        // A header camless only reads takes no curve, so it gets no card.
-        if (f.hw && f.hw.read_only) readOnly.push(f);
+        // A header camless only reads, or one no fan followed in the scan, takes no curve, so it gets no card.
+        if (f.hw && (f.hw.read_only || unfollowed(f.hw))) readOnly.push(f);
         else if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
         else grid.appendChild(coolingCard(f.id));
       }
@@ -1543,10 +1550,17 @@
         for (const f of readOnly) {
           const r = h('<span class="cam-inactive"><b></b> <span class="num"></span></span>');
           r.querySelector('b').textContent = S.fanName(f.id);
-          const upd = () => { const x = S.fan(f.id); r.lastElementChild.textContent = x && x.hw && x.hw.rpm != null ? `${K.rpm(x.hw.rpm)} RPM, speed only` : 'speed only'; };
+          const left = unfollowed(f.hw);
+          const upd = () => {
+            const x = S.fan(f.id), rpm = x && x.hw ? x.hw.rpm : null;
+            // An empty header reads no speed; a pump that takes its speed over USB reads one and follows nothing.
+            r.lastElementChild.textContent = left ? (rpm ? `${K.rpm(rpm)} RPM, run by the BIOS` : 'no fan found')
+              : rpm != null ? `${K.rpm(rpm)} RPM, speed only` : 'speed only';
+          };
           track(S.on('state', upd));
           upd();
-          r.title = 'camless reads this header’s speed and cannot set it.';
+          r.title = left ? 'No speed reading followed this header in the scan, so camless leaves it to the BIOS. Scan the headers again in Settings after you plug a fan in.'
+            : 'camless reads this header’s speed and cannot set it.';
           list.appendChild(r);
         }
         s.firstElementChild.appendChild(list);
