@@ -173,11 +173,11 @@ Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Contr
 
 ## NZXT Motherboard
 
-`1e71:201d` (experimental; reported on N7 Z790 in #105).
+`1e71:201d` (verified for lighting on an N7 Z790, firmware 1.1.0, in #105).
 
 - No open-source driver lists `201d`. Interface 0 (`ff00:0001`) exposes 63-byte output reports `10 12 20 22 24 26 2a f2 fe e2 f4` and input reports `11 13 ff 21 23 25 27 29 2b e3 f5` (no `28` and no fan reports `60/62/66/67`).
 - CAM displays 4 RGB headers (`NZXT_RGB1`..`4`) and 7 fan headers (the fan headers belong to the Super I/O chip, not `201d`).
-- Driven as a 4-channel 2023 RGB Controller (`10 01`, `20 03`, `2A 04` on bits `01`, `02`, `04`, `08`). Needs hardware verification or a CAM capture.
+- Driven as a 4-channel 2023 RGB Controller (`10 01`, `20 03`, `2A 04` on bits `01`, `02`, `04`, `08`). No capture of CAM was needed: on the N7 Z790 (camless 0.6.2-beta.2) all four channels took colors and effects, and `led1`..`led4` are `NZXT_RGB1`..`4` in CAM's order. `21 03` named its accessories (`F120 RGB`, `F120 RGB Duo`), 24 LEDs each.
 
 ## Lian Li Uni Hubs
 

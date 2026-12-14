@@ -18,6 +18,7 @@ Tested on real hardware by the maintainer or community members:
 | RGB & Fan Controller | `1e71:2010` | fan duties, lighting (fw 1.13.0, two in one PC, Linux) | [@megafof](https://github.com/megafof) |
 | Smart Device V2 (H510 Elite) | `1e71:200f` | lighting with case LED strip (fw 1.13.0) | [@huHUder-de](https://github.com/huHUder-de) |
 | HUE 2 Ambient | `1e71:2002` | lighting (fw 2.6.0; ambient mode not implemented) | [@Gold13821](https://github.com/Gold13821) |
+| NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting on its 4 NZXT RGB headers (fw 1.1.0; the fan headers are on the board's Super I/O chip, not this controller) | [@Izzlidat](https://github.com/Izzlidat) |
 
 ## Unverified NZXT devices
 
@@ -44,7 +45,6 @@ Implemented from liquidctl, Linux drivers or hardware reports alone, without Nex
 | RGB & Fan Controller (3+6 ch) | `1e71:2011`, `1e71:2019`, `1e71:201f` | 3 fan ports (lighting disabled, protocol changed; see [Protocol notes](protocol.md)) |
 | HUE 2 | `1e71:2001` | 4 LED channels |
 | RGB Controller (2023) | `1e71:2012` | 3 LED channels |
-| NZXT Motherboard (e.g. N7 Z790) | `1e71:201d` | 4 NZXT RGB headers (fan headers are on the motherboard Super I/O chip) |
 
 ## Other brands (experimental)
 
