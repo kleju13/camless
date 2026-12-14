@@ -124,7 +124,7 @@ All experimental device groups are off by default. Enable them in *Settings → 
 ```toml
 [devices]
 other_brands = true           # Lian Li, Corsair, HYTE, Nollie, Asiahorse, iBUYPOWER
-motherboard = true            # motherboard Super I/O fan headers (Linux only)
+motherboard = true            # motherboard Super I/O fan headers (on Windows: needs LpcIO.bin, scan first)
 gpu = true                    # GPU fans (Windows NVIDIA, Linux AMD)
 ```
 

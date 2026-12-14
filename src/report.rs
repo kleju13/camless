@@ -464,10 +464,39 @@ fn render(f: &Facts) -> String {
                             if c.connected == Some(false) {
                                 notes.push("nothing plugged in".into());
                             }
+                            if c.read_only {
+                                notes.push("read only".into());
+                            }
+                            // What a scan of the board's headers saw: the speed at
+                            // full and at half duty says which header a fan is on.
+                            let rpm = |r: Option<u16>| r.map_or("no reading".to_string(), |r| format!("{r} rpm"));
+                            match &c.scan {
+                                Some(sc) if sc.moved => notes.push(format!(
+                                    "scan: {} at 100 %, {} at 50 %{}",
+                                    rpm(sc.full_rpm),
+                                    rpm(sc.half_rpm),
+                                    sc.reading.as_ref().map(|r| format!(", read at {r}")).unwrap_or_default()
+                                )),
+                                Some(sc) => notes.push(format!(
+                                    "scan: no fan followed, {} at 100 %, {} at 50 %",
+                                    rpm(sc.full_rpm),
+                                    rpm(sc.half_rpm)
+                                )),
+                                None if c.needs_scan => notes.push("not scanned yet".into()),
+                                None => {}
+                            }
                             if notes.is_empty() { c.id.clone() } else { format!("{} ({})", c.id, notes.join(", ")) }
                         })
                         .collect();
                     let _ = writeln!(s, "  - fans: {}", fans.join(", "));
+                }
+                if let Some(h) = st.header_scan.as_ref().filter(|h| h.device == d.id) {
+                    let how = match (&h.error, h.running) {
+                        (Some(why), _) => format!("ended early: {why}"),
+                        (None, true) => format!("running, {} of {} headers done", h.done, h.of),
+                        (None, false) => format!("done, {} headers", h.of),
+                    };
+                    let _ = writeln!(s, "  - scan of the fan headers: {how}");
                 }
                 for c in &d.fans {
                     let Some(gpu) = &c.gpu_control else { continue };
@@ -843,7 +872,7 @@ fn mask(text: &str, marker: &str, keep_marker: bool, end: fn(char) -> bool, with
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camless_core::status::{BoardChip, Device, FanChannel, LcdInfo, LightChannel, PowerSource, PowerStats, Sensor, ServiceInfo, Unit};
+    use camless_core::status::{BoardChip, ChannelScan, Device, FanChannel, HeaderScan, LcdInfo, LightChannel, PowerSource, PowerStats, Sensor, ServiceInfo, Unit};
 
     // Rebuilt by Windows from a Kraken Elite 2024 (firmware 1.2.0) and a Control Hub,
     // read with `get_report_descriptor`.
@@ -1095,6 +1124,37 @@ about the table"
         assert!(text.contains(r"- board: Example B450
 - not read: LpcIO.bin: Access is denied.
 "), "{text}");
+    }
+
+    #[test]
+    fn lists_what_a_scan_of_the_boards_headers_saw() {
+        let mut f = facts();
+        let Ok(status) = &mut f.service else { panic!("no status") };
+        let scan = |moved, full, half, reading: Option<&str>| {
+            Some(ChannelScan { moved, full_rpm: full, half_rpm: half, reading: reading.map(str::to_string) })
+        };
+        status.devices.push(Device {
+            id: "motherboard-nct6798d".into(),
+            name: "NZXT N7 Z790 (NCT6798D)".into(),
+            experimental: true,
+            connected: true,
+            fans: vec![
+                FanChannel { id: "fan1".into(), needs_scan: true, scan: scan(true, Some(1890), Some(1010), None), ..Default::default() },
+                FanChannel { id: "fan2".into(), needs_scan: true, scan: scan(false, Some(2300), Some(2290), None), ..Default::default() },
+                FanChannel { id: "fan3".into(), needs_scan: true, scan: scan(true, Some(1500), Some(800), Some("fan5")), ..Default::default() },
+                FanChannel { id: "fan4".into(), needs_scan: true, ..Default::default() },
+                FanChannel { id: "fan5".into(), read_only: true, ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        status.header_scan = Some(HeaderScan { device: "motherboard-nct6798d".into(), done: 4, of: 4, ..Default::default() });
+        let text = render(&f);
+        assert!(text.contains(
+            "  - fans: fan1 (scan: 1890 rpm at 100 %, 1010 rpm at 50 %), \
+             fan2 (scan: no fan followed, 2300 rpm at 100 %, 2290 rpm at 50 %), \
+             fan3 (scan: 1500 rpm at 100 %, 800 rpm at 50 %, read at fan5), \
+             fan4 (not scanned yet), fan5 (read only)\n  - scan of the fan headers: done, 4 headers\n"
+        ), "{text}");
     }
 
     #[test]

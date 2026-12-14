@@ -53,14 +53,16 @@ Enabled with `[devices] other_brands = true` or *Settings → Devices → Other 
 
 ## Motherboard fans
 
-Linux only and experimental. Enabled with `[devices] motherboard = true` or *Settings → Devices → Motherboard fans*. On Windows camless can only read the headers' speeds so far, see the last point.
+Experimental. Enabled with `[devices] motherboard = true` or *Settings → Devices → Motherboard fans*. The first five points are Linux; Windows works another way, see the last three.
 
 - **Driver discovery.** Drives Super I/O hwmon drivers (`nct6775`, `it87`, `f71882fg`, `w83627ehf`) on the platform bus via `/sys/class/hwmon`. Chips are named by driver (`motherboard-nct6798`, `motherboard-nct6798#2`) in stable device order rather than volatile `hwmonN` indices.
 - **Takeover and restore.** Headers stay under BIOS control until assigned a curve. Before taking a header, camless records its original mode in `~/.local/state/camless/taken-fans`, acquires `taken-fans.lock` (ensuring only one camless instance controls headers) and switches `pwmN_enable` to `1` (manual). Headers that refuse manual mode are skipped until restart.
 - **Hand-back and crash recovery.** Removing a curve, turning the setting off, stopping the service or launching another fan tool restores each header's saved mode (falling back to automatic `2`, then full speed `0`). If camless crashes, headers keep their last duty until the next camless start restores them from `taken-fans` or the PC reboots.
 - **Conflict detection.** Yields to FanControl, LibreHardwareMonitor, OpenHardwareMonitor, Argus Monitor, SpeedFan, CoolerControl and `thinkfan`. Does not detect lm-sensors' `fancontrol` shell script; do not run both together.
 - **Permissions.** `install.sh` installs `/etc/udev/rules.d/72-camless-fans.rules`, granting the installing user write access to `pwm1`..`pwm9` and `pwm1_enable`..`pwm9_enable` only (no chip curve registers). The BIOS stops guarding any header camless controls, so keep pump curves safe.
-- **Windows: speeds only.** With PawnIO installed and its signed `LpcIO.bin` (from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules/releases/latest)) placed next to `camless.exe`, `camless report` and `camless sensors` list the fan speeds the board's Super I/O chip counts (Nuvoton NCT6779D and NCT679xD, most ITE IT86xxE and IT87xxE). Nothing is set and the app does not show them yet. Without the file camless touches no Super I/O port. See [protocol notes](protocol.md#motherboard-fan-speeds-on-windows).
+- **Windows: the chip itself.** Windows has no driver for these chips, so camless reads and writes the Super I/O chip through PawnIO and its signed `LpcIO.bin` (from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules/releases/latest)) placed next to `camless.exe`, the way LibreHardwareMonitor and FanControl do. Without the file camless touches no Super I/O port. With it, `camless report` and `camless sensors` list the fan speeds the chip counts (Nuvoton NCT6779D and NCT679xD, most ITE IT86xxE and IT87xxE) and set nothing. With the setting on, the headers also show in the app. camless sets headers on Nuvoton chips only; on ITE chips it reads speeds.
+- **Windows: scan first.** camless cannot tell which header a fan is on, or whether the chip lets a header go. *Settings → Devices → Fan headers → Scan* runs each header at 100 % for 6 s, then at 50 % for 6 s, never lower, and watches which speed reading follows. Only a header a fan followed takes a curve; the others stay with the BIOS and say so on their card. Results are kept in `header-scans.json` in the service's folder. Scan again after moving a fan. Other curves keep running during a scan, and it ends early if the liquid gets critical.
+- **Windows: hand-back.** As on Linux: the mode and duty each header had are saved to `taken-fans` in the service's folder before the first write and written back when the curve is removed, the setting is turned off, the service stops, another fan program starts, or at the next start after a crash. See [protocol notes](protocol.md#motherboard-fans-on-windows).
 
 ## GPU fans
 
@@ -183,6 +185,7 @@ Listens on `127.0.0.1:30641` by default (loopback only).
 | `GET /v1/games` | Saved game sessions newest first (`{"sessions": [...]}`). Active game is in `/v1/status` |
 | `GET /v1/board` | Windows, with `LpcIO.bin` next to `camless.exe`: the motherboard's fan speeds, read from its Super I/O chip when asked, at most once in 10 s (`camless_core::status::BoardFans`). 404 otherwise |
 | `GET /v1/monitoring` | CAM Web Integration monitoring payload (`cpus`, `gpus`, `kraken`, `ram`) |
+| `POST /v1/board/scan` | `{"device": "<id>"}` starts a scan of a motherboard's fan headers, `{"stop": true}` ends it. `header_scan` in `/v1/status` says how it goes. Requires `Content-Type: application/json` |
 | `POST /v1/stop` | Stops the service cleanly. Requires `Content-Type: application/json` |
 | `POST /v1/lcd/frame` | Pushes one raw RGBA or RGB565 big-endian frame (`Content-Type: application/octet-stream`) in `frames` mode. Returns 202, 409 (no matching LCD) or 429 (queue full) |
 

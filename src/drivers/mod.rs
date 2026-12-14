@@ -311,6 +311,13 @@ pub trait Driver {
         false
     }
 
+    /// Whether camless sets a channel of this device only after a scan of its headers
+    /// saw a fan follow it. For a board whose fan chip camless writes itself: nothing
+    /// else says which of the chip's outputs a header is wired to.
+    fn needs_scan(&self) -> bool {
+        false
+    }
+
     /// Host-driven duties, by fan id.
     fn set_duties(&mut self, duties: &[(&str, u8)]) -> Result<()>;
 

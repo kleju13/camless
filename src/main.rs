@@ -10,6 +10,7 @@ mod mcp;
 mod q565;
 mod report;
 mod requirements;
+mod scan;
 mod sensors;
 mod state;
 mod web;

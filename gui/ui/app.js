@@ -259,6 +259,123 @@
     }
   }
 
+  /* ------------------------------------------------- motherboard headers */
+
+  /* On Windows camless writes the board's fan chip itself, and nothing says which
+     header a fan is on or whether the chip lets a header go. So a header gets a curve
+     only after a scan ran it at full speed, then at half, and saw a speed reading
+     follow. */
+  const headerText = (hw) => (!hw ? ''
+    : hw.read_only ? 'Speed only: camless cannot set this header'
+    : !hw.needs_scan ? ''
+    : !hw.scan ? 'Not scanned yet: the BIOS runs this header'
+    : hw.scan.moved ? ''
+    : 'No fan followed in the scan: the BIOS runs this header');
+  const boards = () => S.devices().filter((d) => d.connected && d.fans.some((f) => f.needs_scan || f.read_only) && /^motherboard/.test(d.id));
+  const scanOf = (id) => { const x = S.status && S.status.header_scan; return x && x.device === id ? x : null; };
+  // Two phases of six seconds a header, as the service holds them.
+  const scanSeconds = (d) => d.fans.filter((f) => f.needs_scan).length * 12;
+
+  function boardHint(d) {
+    const can = d.fans.filter((f) => f.needs_scan);
+    if (!can.length) return 'camless reads these fan speeds and cannot set them: it sets headers on Nuvoton NCT67xx chips only so far.';
+    const run = scanOf(d.id);
+    if (run && run.running) return `Scanning: header ${Math.min(run.done + 1, run.of)} of ${run.of}.`;
+    const seen = can.filter((f) => f.scan);
+    if (!seen.length) return 'Not scanned yet. camless sets a header only after a scan saw a fan follow it; until then the BIOS runs them all.';
+    const ok = seen.filter((f) => f.scan.moved).length;
+    return `A fan followed ${ok} of ${can.length} headers in the last scan. ${ok < can.length ? 'The BIOS runs the others. ' : ''}Scan again after you move a fan to another header.`;
+  }
+
+  // One row for each board the service drives, made again as boards come and go.
+  function boardRows() {
+    const host = h('<div class="cam-rows" style="display:contents"></div>');
+    let key = null;
+    const upd = () => {
+      const list = boards();
+      const k = JSON.stringify(list.map((d) => [d.id, d.name, boardHint(d)]));
+      if (k === key) return;
+      key = k;
+      host.replaceChildren(...list.map((d) => {
+        const r = row(`Fan headers: ${d.name}`, esc(boardHint(d)), d.fans.some((f) => f.needs_scan) ? button('Scan…', { small: true, onClick: () => scanDialog(d.id) }) : null);
+        // Not the panel's first row, whatever `:first-child` says inside this box.
+        r.style.borderTop = '1px solid var(--panel-line)';
+        return r;
+      }));
+    };
+    track(S.on('state', upd));
+    upd();
+    return host;
+  }
+
+  function scanDialog(id) {
+    const d0 = S.device(id);
+    if (!d0) return;
+    const lead = h('<p class="cam-hint cam-lead"></p>');
+    const table = h('<table class="cam-table cam-scan"><thead><tr><th>Header</th><th class="num">Speed now</th><th class="num">Set to</th><th>Scan</th></tr></thead><tbody></tbody></table>');
+    const note = h('<p class="cam-hint" role="status"></p>');
+    let asked = false;
+    const m = modal({
+      title: `Scan the fan headers: ${d0.name}`,
+      wide: true,
+      render(body) {
+        body.append(lead, table, note);
+        track(S.on('state', upd));
+      },
+      actions: [
+        { label: 'Close' },
+        { label: 'Start scan', primary: true, onClick: () => { toggleScan(); return false; } },
+      ],
+    });
+    const goBtn = m.buttons[1];
+
+    async function toggleScan() {
+      const run = scanOf(id);
+      goBtn.disabled = true;
+      if (run && run.running) await act('board/scan', { stop: true });
+      else if (await act('board/scan', { device: id })) asked = true;
+      goBtn.disabled = false;
+      upd();
+    }
+
+    function result(f, run) {
+      if (f.read_only) return 'Speed only';
+      if (run && run.running && run.channel === f.id) return `Running at ${run.duty}%…`;
+      if (!f.scan) return run && run.running ? 'Waiting' : 'Not scanned yet';
+      const x = f.scan;
+      const speeds = x.full_rpm != null && x.half_rpm != null ? `${K.rpm(x.full_rpm)} RPM at 100%, ${K.rpm(x.half_rpm)} at 50%` : 'no speed read';
+      if (!x.moved) return `No fan followed (${speeds})`;
+      return `Follows: ${speeds}${x.reading ? `, read at ${x.reading}` : ''}`;
+    }
+
+    function upd() {
+      const d = S.device(id), run = scanOf(id);
+      const running = !!(run && run.running);
+      const fans = (d && d.connected ? d : d0).fans;
+      const secs = scanSeconds(d || d0);
+      lead.textContent = `camless runs each header at 100% for 6 seconds, then at 50% for 6 seconds, and watches which speed reading follows. No fan is stopped, and every header gets back what it had. A header a fan follows can then take a curve; the others stay with the BIOS. About ${secs < 90 ? `${secs} seconds` : `${Math.round(secs / 60)} minutes`}. Close other fan programs first, and leave the PC idle: the fans get loud and then quiet in turn.`;
+      const body = table.tBodies[0];
+      body.replaceChildren(...fans.map((f) => {
+        const tr = h('<tr><td></td><td class="num"></td><td class="num"></td><td class="name"></td></tr>');
+        const now = run && running && run.channel === f.id;
+        tr.classList.toggle('on', !!now);
+        tr.children[0].textContent = S.fanName(`${id}/${f.id}`);
+        tr.children[1].textContent = f.rpm == null ? '--' : `${K.rpm(f.rpm)} RPM`;
+        tr.children[2].textContent = f.duty == null ? '--' : `${f.duty}%`;
+        tr.children[3].textContent = result(f, run);
+        return tr;
+      }));
+      goBtn.textContent = running ? 'Stop' : fans.some((f) => f.scan) ? 'Scan again' : 'Start scan';
+      goBtn.hidden = !fans.some((f) => f.needs_scan);
+      if (!d || !d.connected) note.innerHTML = '<span class="cam-err">The motherboard is not available now. Motherboard fans may be off, or another fan program has the headers.</span>';
+      else if (run && run.error) note.innerHTML = `<span class="cam-err">The scan ended early and kept nothing: ${esc(run.error)}.</span>`;
+      else if (running) note.textContent = `Header ${Math.min(run.done + 1, run.of)} of ${run.of}. Stop gives the header back at once.`;
+      else if (asked && run) note.textContent = 'Done. Headers a fan followed can take a curve on the Cooling page, where you can also name them.';
+      else note.textContent = '';
+    }
+    upd();
+  }
+
   /* ----------------------------------------------------------------- shell */
 
   // Games is experimental: in the bar only once it is turned on in Settings.
@@ -1161,11 +1278,15 @@
     off.addEventListener('click', (e) => { if (e.target.closest('[data-a=edit]') && cur()) curveDialog(cur().name); });
     $('.cam-ch-edit').addEventListener('click', () => { if (cur()) curveDialog(cur().name); });
 
+    // What stands in the way of a curve here, under the channel's name.
+    const stateText = (f) => (f.missing && S.status ? 'Not found now' : f.hw && f.hw.connected === false ? 'No fan detected' : headerText(f.hw));
+
     function subText(f) {
       const parts = [];
       if (lightId) parts.push(fanText(lightId, false));
       if (f.minDuty) parts.push(f.hw?.gpu_control ? `Manual minimum ${f.minDuty}%, 0% returns control to the card` : `Never below ${f.minDuty}%`);
       if (f.hw && f.hw.connected === false) parts.push('No fan detected');
+      if (headerText(f.hw)) parts.push(headerText(f.hw));
       if (f.missing && S.status) parts.push('Not found now');
       return parts.join(', ');
     }
@@ -1185,7 +1306,7 @@
       more.title = 'Name, curve and limits';
       // The fan model and the floor are for the tooltip; a port with no fan must be seen.
       name.title = subText(f);
-      sub.textContent = f.missing && S.status ? 'Not found now' : f.hw && f.hw.connected === false ? 'No fan detected' : '';
+      sub.textContent = stateText(f);
       sub.hidden = !sub.textContent;
       pc.set(p);
       const shown = p !== 'none' && p !== 'advanced';
@@ -1246,6 +1367,10 @@
           : request != null ? `Requested ${request}%${gpu.retried ? ' · retried' : ''}` : '';
         sub.hidden = !sub.textContent;
         dutyB.parentElement.title = 'Fan speed reported by the GPU driver';
+      } else if (f) {
+        // A scan changes what a motherboard header can do while the card is open.
+        const t = stateText(f);
+        if (sub.textContent !== t) { sub.textContent = t; sub.hidden = !t; name.title = subText(f); }
       }
       dutyB.textContent = duty == null ? '--' : Math.round(duty);
       const reads = c && c.kind === 'graph' ? S.value(c.sensor) : null;
@@ -4183,11 +4308,17 @@
         editCfg((x) => setDevice(x, 'other_brands', v));
       },
     }));
-    // Off by default: the BIOS drives the headers. Linux only, so far.
-    const board = S.config && linux() && row('Motherboard fans', 'camless also sets the motherboard’s fan headers you give a curve, experimental: a CPU fan, case fans, or an AIO pump on a header. The BIOS keeps the others, and gets each header back when camless stops. While another fan program runs, such as FanControl or CoolerControl, camless leaves the headers to it.', toggle({
+    // Off by default: the BIOS drives the headers.
+    const boardHintText = linux()
+      ? 'camless also sets the motherboard’s fan headers you give a curve, experimental: a CPU fan, case fans, or an AIO pump on a header. The BIOS keeps the others, and gets each header back when camless stops. While another fan program runs, such as FanControl or CoolerControl, camless leaves the headers to it.'
+      : 'camless also reads the motherboard’s fan headers, and on boards with a Nuvoton NCT67xx fan chip sets the ones you give a curve, experimental. It needs PawnIO and <code>LpcIO.bin</code> in camless’s folder, listed above. A header takes a curve only after a scan saw a fan follow it. The BIOS keeps the others, and gets each header back when camless stops. While another fan program runs, such as FanControl, camless leaves the headers to it.';
+    const boardAsk = linux()
+      ? 'camless then sets each header you give a curve, through the kernel’s driver for the board’s fan chip, and hands it back to the BIOS when it stops. A header that runs a pump should keep a curve that never goes low: the BIOS no longer protects it. Nobody has reported camless working on a motherboard yet.'
+      : 'camless then reads the board’s fan chip through PawnIO, the way LibreHardwareMonitor and FanControl do. It sets nothing until you scan the headers here in Settings, and after that only the headers a fan followed and you gave a curve. Each header goes back to the BIOS when camless stops. A header that runs a pump should keep a curve that never goes low: the BIOS no longer protects it. Nobody has reported camless setting a motherboard’s fans on Windows yet.';
+    const board = S.config && row('Motherboard fans', boardHintText, toggle({
       checked: !!(S.config.devices && S.config.devices.motherboard), label: 'Motherboard fans',
       onChange: async (v) => {
-        if (v && !(await confirmBox({ title: 'Drive the motherboard’s fan headers', text: 'camless then sets each header you give a curve, through the kernel’s driver for the board’s fan chip, and hands it back to the BIOS when it stops. A header that runs a pump should keep a curve that never goes low: the BIOS no longer protects it. Nobody has reported camless working on a motherboard yet.', ok: 'Turn on' }))) { go(); return; }
+        if (v && !(await confirmBox({ title: linux() ? 'Drive the motherboard’s fan headers' : 'Read and drive the motherboard’s fan headers', text: boardAsk, ok: 'Turn on' }))) { go(); return; }
         editCfg((x) => setDevice(x, 'motherboard', v));
       },
     }));
@@ -4205,6 +4336,7 @@
       !devRows.length && !unsupported.length ? row(S.status ? 'No devices found' : 'The service is not running', null, null) : null,
       brands,
       board,
+      board && !linux() ? boardRows() : null,
       gpu,
       row('Hardware report', 'A device camless does not drive yet, a wrong reading, or an LCD that stays dark: a report opens a GitHub issue with what a fix needs. You see all of it first.', button('Create report', { small: true, onClick: reportDialog })),
       row('Firmware updates', `camless shows firmware versions but does not install updates. To update, open NZXT CAM${linux() ? ' on Windows' : ''} once.`, null),
