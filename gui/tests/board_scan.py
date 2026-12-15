@@ -48,6 +48,13 @@ def check(page):
     # The cards say why a header takes no curve yet.
     page.goto("https://camless.test/#cooling")
     page.get_by_text("Not scanned yet: the BIOS runs this header", exact=True).first.wait_for()
+    # The card's link opens the scan.
+    page.get_by_role("button", name="Scan the headers").first.click()
+    page.get_by_role("dialog").get_by_text("No fan is stopped", exact=False).wait_for()
+    page.get_by_role("dialog").get_by_role("button", name="Close", exact=True).last.click()
+    # A preset does nothing before a scan, so the card points at the scan instead.
+    assert page.get_by_text("Pick a preset to control it", exact=False).count() == 0
+    assert page.get_by_role("button", name="Scan the headers").count() == 2
     # A header camless only reads has no card, only its speed.
     page.get_by_text("2,900 RPM, speed only", exact=True).wait_for()
     assert page.locator(".cam-ch").count() == 2
@@ -92,9 +99,32 @@ def check(page):
     dialog.get_by_role("button", name="Close", exact=True).last.click()
     row.get_by_text("A fan followed 1 of 2 headers in the last scan.", exact=False).wait_for()
 
+    # A header no fan followed has no card: an empty one says so, one with a reading shows it.
     page.goto("https://camless.test/#cooling")
-    page.get_by_text("No fan followed in the scan: the BIOS runs this header", exact=True).wait_for()
+    page.get_by_text("no fan found", exact=True).wait_for()
+    assert page.locator(".cam-ch").count() == 1
     assert page.get_by_text("Not scanned yet: the BIOS runs this header", exact=True).count() == 0
+    fans[1]["rpm"] = 1900
+    page.get_by_text("1,900 RPM, run by the BIOS", exact=True).wait_for()
+
+    # A card goes when its owner hides it, and Show brings it back.
+    page.get_by_role("button", name="Fan 1 settings").click()
+    page.get_by_role("dialog").get_by_role("button", name="Hide", exact=True).click()
+    page.get_by_text("Fan 1 is hidden.", exact=False).wait_for()
+    page.locator(".cam-inactive", has_text="Fan 1 hidden").wait_for()
+    assert page.locator(".cam-ch").count() == 0
+    page.reload()
+    page.locator(".cam-inactive", has_text="Fan 1 hidden").get_by_role("button", name="Show").click()
+    page.locator(".cam-ch").wait_for()
+    assert page.locator(".cam-inactive", has_text="hidden").count() == 0
+
+    # A header that lost its fan keeps its card while it has a curve, so the curve can be taken off.
+    config["curve"] = [dict(name="Hold", kind="fixed", duty=60)]
+    config["fan"] = [dict(channel=f"{BOARD}/fan2", curve="Hold")]
+    page.reload()
+    page.get_by_text("No fan followed in the scan: the BIOS runs this header", exact=True).wait_for()
+    assert page.locator(".cam-ch").count() == 2
+    assert page.get_by_text("run by the BIOS", exact=False).count() == 0
     assert not errors, errors
 
 
