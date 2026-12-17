@@ -288,8 +288,7 @@ pub struct LcdInfo {
     pub width: u16,
     pub height: u16,
     pub round: bool,
-    /// Takes streamed pictures: web pages and frames. Some coolers take pictures only
-    /// into flash memory, which camless does not write; they keep their own display.
+    /// camless can stream web pages and frames without risking writes to flash.
     #[serde(default = "yes")]
     pub frames: bool,
 }

@@ -47,6 +47,13 @@ checked = ["fans", "lighting"]
 source = "its owner, on Reddit, on camless 0.5.1-beta.1 and beta.2, and https://github.com/kleju13/camless/issues/68"
 
 [[device]]
+usb = "1e71:2012"
+name = "RGB Controller (H5 Flow)"
+firmware = ["1.5.0"]
+checked = ["lighting"]
+source = "https://github.com/kleju13/camless/issues/121#issuecomment-7804184548"
+
+[[device]]
 usb = "1e71:2021"
 name = "RGB Controller (2023)"
 firmware = ["1.5.0"]
@@ -79,7 +86,7 @@ usb = "1e71:3008"
 name = "Kraken Z3 (Z53, Z63, Z73)"
 firmware = ["5.11.0"]
 checked = ["pump", "fans", "lighting", "lcd"]
-source = "https://github.com/kleju13/camless/issues/106"
+source = "https://github.com/kleju13/camless/issues/106 and https://github.com/kleju13/camless/issues/121 (Z53, built-in display rotation)"
 
 [[device]]
 usb = "1e71:201d"

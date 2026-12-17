@@ -703,7 +703,7 @@ impl Daemon {
                         LcdMode::Liquid => lcd.show_builtin(),
                         LcdMode::Frames | LcdMode::Web if !frames => {
                             notes.push(format!(
-                                "lcd {id}: this cooler takes pictures only into its flash memory, which camless does not write, so it keeps its own display"
+                                "lcd {id}: streaming could write to flash on this cooler, so camless keeps the built-in display"
                             ));
                             lcd.show_builtin()
                         }

@@ -5,8 +5,9 @@
 //!   ports and two or six LED channels. The Smart Device V2 came in NZXT's cases from
 //!   mid-2019, such as the H510 Elite, H510i, H710i and H210i (liquidctl).
 //! - HUE 2 (`2001`) and HUE 2 Ambient (`2002`): four and two LED channels, no fans.
-//! - RGB Controller (`2012`, `2021`), from 2023, which came with the Kraken Elite 2023:
-//!   three LED channels, no fans.
+//! - RGB Controller (`2012`, `2021`): three LED channels, no fan speed control.
+//!   An H5 Flow owner confirmed F140 and F120 lighting on the RGB channels
+//!   of the `2012` with firmware 1.5.0 (camless #121).
 //! - NZXT Motherboard (`201d`, reported on an N7 Z790 in #105): four NZXT RGB channels,
 //!   no fans (the board's fan headers are on its Super I/O chip). Its HID descriptor
 //!   has the RGB Controller's output reports (`10 12 20 22 24 26 2a f2 fe e2 f4`, no
@@ -34,13 +35,12 @@
 //! #541, which logged liquidctl's writes to a `2011` and its replies, and #690, the RGB
 //! Controller, run on one; the Linux `nzxt-smart2` driver; and the `camless report` of
 //! a `2020` (firmware 1.7.0) and a `2021` (1.5.0) on one PC. Nexus drives none of them,
-//! so they are experimental. Verified on hardware only for that `2020`'s fans and
-//! lights and that `2021`'s lights, by their owner, on Reddit (camless 0.5.1-beta.1
-//! and beta.2), and for a HUE 2 Ambient's lights on firmware 2.6.0 and another
-//! `2020`'s, by their owner (camless #68, 0.5.1), and for the `201d`'s lights on an
-//! N7 Z790 with firmware 1.1.0: all four channels, colors and effects, each on the
-//! header CAM gives the same number (camless #105, 0.6.2-beta.2). The rest is not
-//! verified.
+//! so they start out experimental. A Reddit user verified the `2020`'s fans and
+//! lights and the `2021`'s lights on camless 0.5.1-beta.1 and beta.2. Another
+//! owner verified lighting on a HUE 2 Ambient (firmware 2.6.0) and a second
+//! `2020` (#68, 0.5.1). On an N7 Z790 (`201d`, firmware 1.1.0), colors and effects
+//! worked on all four channels and the header numbers matched CAM (#105,
+//! 0.6.2-beta.2). See hardware/verified.toml for the full list.
 
 use super::control_hub::{self, duties_report, Status};
 use super::{hid, hue2, Driver, Found, Model, Reading, NZXT_VID};

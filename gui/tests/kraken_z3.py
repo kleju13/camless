@@ -27,6 +27,9 @@ def check(page):
 
     page.route("https://camless.test/**", route)
     page.goto("https://camless.test/#lighting")
+    page.get_by_text("Only the built-in liquid temperature screen").wait_for()
+    assert not page.get_by_text("Web page", exact=True).count()
+    assert not page.get_by_text("Frames from a program", exact=True).count()
     page.get_by_role("button", name="Rotate 90°").click()
     page.wait_for_function("document.querySelector('.cam-rot canvas')?.width > 0")
     # Sample both fittings outside the circular screen, in clockwise order.

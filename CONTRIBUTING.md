@@ -60,7 +60,7 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ### Kraken Z3 display in the Windows beta
 
-For [#62](https://github.com/kleju13/camless/issues/62), use the built-in diagnostic with one connected Z53, Z63 or Z73. It requires the desktop beta, the local API and NZXT CAM in its default Program Files folder. Run both windows as a regular user.
+We already have a [Z53 recording on firmware 5.11.0](docs/protocol.md#z53-web-display) for [#62](https://github.com/kleju13/camless/issues/62). No repeat is needed. If asked to record a different setup, use the built-in diagnostic with one connected Z53, Z63 or Z73. It requires the desktop beta, the local API and NZXT CAM in its default Program Files folder. Run both windows as a regular user.
 
 1. Quit CAM from the tray. Leave the PC idle and close other fan control apps.
 2. In camless, open **Settings → Devices → Capture NZXT CAM**. Review the prompt and choose **Download and record**. The app downloads temporary Python and Frida runtimes (about 75 MB), verifies both SHA-256 hashes and prepares the recorder before stopping the service. Software curves pause. CAM can change cooling and lighting.

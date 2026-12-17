@@ -84,7 +84,7 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 
 ## Kraken X3, Z3, 2023 and Elite 2023
 
-`1e71:2007`, `2014` (X3, unverified); `3008` (Z3, verified fw 5.11.0, #106); `300e` (Kraken 2023, verified fw 2.0.0, #29, #68); `300c` (Elite 2023, verified fw 2.1.0, #42, #64).
+`1e71:2007`, `2014` (X3, unverified); `3008` (Z3, verified fw 5.11.0, #106 and #121); `300e` (Kraken 2023, verified fw 2.0.0, #29, #68); `300c` (Elite 2023, verified fw 2.1.0, #42, #64).
 
 - Shares init, firmware, status layout and 40-point curve format (with safety floor) with Elite V2.
 - **Status:** Z3 and 2023 models answer `74 01`. X3 does not; read periodic `75` reports (every 0.5 s).
@@ -93,13 +93,32 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 - **LCD:** Settings `30 02` and liquid screen `38 01 02 00` match Elite V2. Frames are rotated on the host.
   - **Kraken 2023 (fw 2, 240×240):** `36 01 00 01 06`, header format `06`, raw RGB565BE, then `36 02` (liquidctl `_send_2023_data_fw2`). First frame of a stream is sent twice (required after init).
   - **Elite 2023 (fw 2+, 640×640):** Same sequence with format `09` (`Rgb888Le`, BGR byte order; from Nexus `PushDirectFrame`, confirmed in #42).
-  - **Z3 fittings (#121):** The [Kraken Z series manual, section 3.1](https://gzhls.at/blob/ldb/b/6/a/e/b8f75de2d94e213aa240b4524ad513651898.pdf#page=15) shows the default fittings on the right. The preview used to put them at the bottom like an Elite. With clockwise display turns the preview now shows right, top, left, bottom. The 90° steps still need confirmation on hardware. No change to the HID setting.
-  - **Z3 and 2023 models on fw 1:** camless offers only the built-in display. No confirmed flash-free streaming path on Z3. The [Z53 capture in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7795152350) contains 49 pairs on endpoint 02 (20-byte header with type 03, then 103424 bytes) but no HID writes. A capture started after CAM opens the HID interface can miss the handle. Returning to liquid temperature after power loss does not identify the storage medium. Check for LCD commands around transfers, especially bucket setup, deletion and switching, before considering any change.
+  - **Z3 fittings (#121):** The [Kraken Z series manual, section 3.1](https://gzhls.at/blob/ldb/b/6/a/e/b8f75de2d94e213aa240b4524ad513651898.pdf#page=15) shows the default fittings on the right. The preview used to put them at the bottom like an Elite. With clockwise display turns the preview now shows right, top, left, bottom. A [Z53 owner](https://github.com/kleju13/camless/issues/121#issuecomment-7804184548) confirmed the preview with the tubes at the bottom at 270° in 0.6.3-beta.1, and confirmed AER lighting on the Z53 header. The HID rotation setting did not change.
+  - **Z3 (including fw 5.11.0) and 2023 models on fw 1:** Built-in display only. For the Z3 capture and why web pages remain unavailable, see [Z53 web display](#z53-web-display).
 - **Source disagreements:**
   - **Curves:** Nexus sends newer tuples everywhere (or switches at fw 2.1.1). camless follows liquidctl/Linux (`01 00 00` for X3/Z3, `01 01 00` for 2023 models, confirmed on Elite 2023 fw 2.1.0 in #42).
   - **Kraken 2023 RGB565 endianness:** liquidctl uses big-endian, Nexus little-endian. CAM's format 6 is `Rgb565Be`, so camless follows liquidctl.
   - **Memory bucket deletion:** Nexus deletes all 16 buckets before streaming to Elite 2023. camless skips this to avoid flash writes (if frames are rejected while a stored image is displayed, that is the likely cause).
   - **LCD replies:** Elite 2023 fw 2 returns `05` in byte 14 on success (vs `01` on Elite 2024) and report `ff` with command bytes at `[14..15]` on refusal. camless waits up to 200 ms, accepts any `37`/`39` reply, and treats `ff` as refusal only for LCD commands on these models.
+
+### Z53 web display
+
+The [first KrakenDial recording](https://github.com/kleju13/camless/issues/62#issuecomment-7795152350) contained 49 pairs of bulk transfers on endpoint `02` (20-byte header with type `03`, then 103424 bytes). It missed the HID writes. Attaching after CAM opens the HID interface can miss its handle.
+
+The [second recording](https://github.com/kleju13/camless/issues/62#issuecomment-7804292062) from the Windows 0.6.3-beta.1 diagnostic on the same Z53 (`1e71:3008`, firmware 5.11.0) shows CAM querying all 16 image slots with `30 04 nn`. All 31 transfers follow the same sequence. The recorder saves HID prefixes and bulk lengths only, so the image format comes from the first recording.
+
+| Step | Observed on USB (`nn` is the slot) |
+|---|---|
+| Delete twice | `32 02 nn`, then `32 02 nn` again |
+| Set up the slot | `32 01 nn <nn+1> <offset LE16> 65 00 01` for 101 pages of 1024 bytes each |
+| Begin and send | `36 01 nn 00`, then 20 and 103424 bytes on endpoint `02` |
+| End and display | `36 02`, then `38 01 04 nn` |
+
+Slots run from `00` through `0f`, then `00` through `0e`. The same slot reused the same offset. Offsets did not follow slot order (slot 0 started at page 909, slot 6 at page 0). See [liquidctl's command definitions](https://github.com/liquidctl/liquidctl/blob/292dc561361cfbc0cdee155c26662131fe160989/liquidctl/driver/kraken3.py#L1039-L1180) and [Nexus's Z3 implementation](https://github.com/hello-nexus/nexus-service/blob/88c96ba10ed1f161f41670c3b559f891abc3133c/src/Peripherals/Nzxt/KrakenHub.cs#L2294-L2405).
+
+An alternative that reuses a filled slot has its own problems. Nexus reports that the Z3 acknowledges the write but never shows the new image. A [Z73 owner using OpenKraken 0.4.1](https://github.com/davidboulay/OpenKraken/issues/8) reported repeated slot setup failures and reconnects on firmware 5.11.0 with its optimized stream. Static uploads still worked.
+
+[Nexus describes the slots as flash-backed](https://github.com/hello-nexus/nexus-service/blob/88c96ba10ed1f161f41670c3b559f891abc3133c/src/Peripherals/Nzxt/KrakenProtocol.cs#L41-L43). Neither the USB traffic nor the return to liquid temperature after power loss identifies the physical storage on a Z53. camless does not replay these writes. Revisit this if a Z3 trace shows direct transfers without slot operations, or a hardware or firmware source establishes that the entire sequence avoids flash.
 
 ## Kraken X2 and M22
 
@@ -163,7 +182,7 @@ Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Contr
 
 ## RGB Controller (2023)
 
-`1e71:2012` (experimental), `2021` (verified fw 1.5.0, Reddit). 3 LED channels, no fans. Follows liquidctl `Nzxt2023RgbController` (PR #690).
+`1e71:2012` (H5 Flow, [#121](https://github.com/kleju13/camless/issues/121#issuecomment-7804184548)) and `2021` (Reddit), both verified on firmware 1.5.0. The `2012` controlled F140 and F120 lighting separately from the Z53’s AER fans. Three LED channels, no fan speed control. Follows liquidctl `Nzxt2023RgbController` (PR #690).
 
 - **Init:** Firmware `10 01` → `11 01` and accessories `20 03` → `21 03`. No fan init.
 - **Lighting:** `2A 04 <ch> <ch> <mode> <speed:2>` + GRB colors + zero padding to byte 55 + `<02 backward> <count> <mode flag> 08 03` (channels `01`, `02`, `04`).

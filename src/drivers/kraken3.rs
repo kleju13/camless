@@ -8,11 +8,12 @@
 //! (`KrakenModel.cs`, `KrakenProtocol.cs`, `KrakenHub.cs`). docs/protocol.md says
 //! where they disagree and which one this follows.
 //! Verified on hardware for the Kraken Z3's pump and fan curves, RGB header and LCD
-//! display, by its owner (camless #106, firmware 5.11.0), for the Kraken 2023's pump
-//! and fan curves, by its owner (camless #29, firmware not reported), and again with
-//! its LCD on firmware 2.0.0 by another owner (camless #68), and for the Elite 2023's
-//! pump and fan curves and LCD stream, by its owner (camless #42 and #64, firmware
-//! 2.1.0). The X3 is not verified.
+//! display (camless #106, firmware 5.11.0). A Z53 owner confirmed pump and fan
+//! control, AER lighting and the 270° preview on the same firmware (#121).
+//! The Kraken 2023's owner verified pump and fan curves (#29, firmware not reported).
+//! Another owner verified the curves and LCD on firmware 2.0.0 (#68).
+//! The Elite 2023's owner verified pump and fan curves and LCD streaming
+//! (#42 and #64, firmware 2.1.0). The X3 is not verified.
 
 use super::kraken_elite_v2::{self as elite, Status};
 use super::{hid, hue2, Driver, FanReading, Found, Lcd, Model, Reading, NZXT_VID};
@@ -30,7 +31,7 @@ pub const Z3: Model = Model::hid(NZXT_VID, 0x3008, "kraken-z3", "Kraken Z3", ope
 pub const KRAKEN_2023: Model = Model::hid(NZXT_VID, 0x300e, "kraken-2023", "Kraken Base (2023)", open);
 pub const ELITE_2023: Model = Model::hid(NZXT_VID, 0x300c, "kraken-elite-2023", "Kraken Elite (2023)", open);
 
-/// How a picture reaches the screen without the memory buckets, which are flash.
+/// How a picture reaches the screen without writing potentially persistent buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stream {
     /// Only through the buckets, so camless leaves the cooler on its own display.
@@ -77,6 +78,8 @@ static Z3_KIND: Kind = Kind {
     fan: Some([0x02, 0x00, 0x00]),
     asks: true,
     lights: &[Light { id: "rgb", name: "RGB header", channel: 0b001, leds: 40 }],
+    // CAM deletes and recreates a bucket per web frame on the Z53 (#62).
+    // No direct transfer has been demonstrated on Z3.
     lcd: Some((320, Stream::None)),
 };
 
@@ -296,7 +299,7 @@ impl Kraken3 {
         let side = self.kind.lcd.map_or(0, |(s, _)| s);
         let stream = self.stream();
         let format = match stream {
-            Stream::None => bail!("this cooler takes pictures only into its flash memory, which camless does not write"),
+            Stream::None => bail!("streaming could write to flash on this cooler"),
             Stream::Rgb565 => FORMAT_RGB565,
             Stream::Bgr888 => FORMAT_BGR888,
         };
@@ -534,6 +537,7 @@ mod tests {
         assert_eq!(stream_on(&ELITE_2023_KIND, fw(1)), Stream::None);
         assert_eq!(stream_on(&ELITE_2023_KIND, None), Stream::None);
         assert_eq!(stream_on(&Z3_KIND, fw(2)), Stream::None);
+        assert_eq!(stream_on(kind(0x3008), Some((5, 11, 0))), Stream::None);
         assert_eq!(stream_on(&X3_KIND, fw(2)), Stream::None);
     }
 

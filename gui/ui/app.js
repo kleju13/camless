@@ -2230,7 +2230,7 @@
     const cv = el.querySelector('canvas'), cap1 = el.querySelector('.cam-light-prev p');
     const ctl = el.querySelector('.cam-light-ctl');
     const L = () => S.lcdOf(dev);
-    // Some coolers take pictures only into flash memory, which camless does not write.
+    // Keep the built-in display unless the driver supports streaming without flash writes.
     const stills = () => { const d = S.device(dev); return !!(d && d.lcd && d.lcd.frames === false); };
     const mode = choice({
       options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
@@ -2274,7 +2274,7 @@
       rUrl.hidden = rFps.hidden = l.mode !== 'web';
       const api = Object.assign({}, API_DEFAULT, S.config && S.config.api);
       rMode.hint(stills()
-        ? 'The cooler draws this screen itself. It shows other pictures only from its flash memory, and camless does not write there, so web pages and frames are not offered.'
+        ? 'Only the built-in liquid temperature screen is available. Streaming web pages or frames could write to the cooler’s flash memory.'
         : l.mode === 'liquid'
         ? 'The cooler draws this screen itself, so it stays on when camless is closed.'
         : l.mode === 'web'
@@ -4287,7 +4287,7 @@
       const sv = S.server;
       const ready = S.devices().some((d) => d.connected && d.id.split('#')[0] === 'kraken-z3');
       start.disabled = !ready || !!sv.service_busy || !!S.status?.header_scan?.running;
-      r.hint(esc(sv.capture.message || (ready ? 'Record how CAM sends web pages to the LCD. Review the ZIP before attaching it to issue #62.' : 'Connect a Kraken Z3 to record CAM display commands.')));
+      r.hint(esc(sv.capture.message || (ready ? 'Record only if requested for troubleshooting. Review the ZIP before sharing it.' : 'Connect a Kraken Z3 to record CAM display commands.')));
     };
     track(S.on('state', refresh));
     refresh();
