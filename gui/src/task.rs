@@ -170,6 +170,10 @@ fn administrator() -> bool {
 
 /// Whether this process has administrator rights now.
 fn elevated_now() -> bool {
+    elevation() == Some(true)
+}
+
+pub(crate) fn elevation() -> Option<bool> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -177,12 +181,12 @@ fn elevated_now() -> bool {
     unsafe {
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
+            return None;
         }
         let (mut elevated, mut len) = (TOKEN_ELEVATION { TokenIsElevated: 0 }, 0);
         let read = GetTokenInformation(token, TokenElevation, &mut elevated as *mut _ as *mut c_void, size_of::<TOKEN_ELEVATION>() as u32, &mut len) != 0;
         CloseHandle(token);
-        read && elevated.TokenIsElevated != 0
+        read.then_some(elevated.TokenIsElevated != 0)
     }
 }
 
@@ -193,7 +197,7 @@ fn in_program_files(exe: &Path) -> bool {
     program_files().is_some_and(|dir| is_inside(exe, &dir))
 }
 
-fn program_files() -> Option<PathBuf> {
+pub(crate) fn program_files() -> Option<PathBuf> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -300,7 +304,7 @@ fn unescape(s: &str) -> String {
 
 /// Windows' System32, as Windows names it: this also runs as administrator, and a
 /// variable such as `%SystemRoot%` is whatever the user's programs set it to.
-fn system32() -> PathBuf {
+pub(crate) fn system32() -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 260];

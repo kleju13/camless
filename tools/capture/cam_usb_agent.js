@@ -3,6 +3,8 @@
 // Observation only; the calls themselves are not changed.
 'use strict';
 
+// The optional desktop diagnostic keeps only Z3 display commands and frame sizes.
+const z3 = globalThis.camlessZ3 === true;
 const devices = new Map(); // handle string -> short device name
 
 function hex(ptr, len, max) {
@@ -28,6 +30,7 @@ Interceptor.attach(k32.getExportByName('CreateFileW'), {
   onLeave(ret) {
     if (this.path && /vid_1e71/i.test(this.path)) {
       const name = shortName(this.path);
+      if (z3 && !/^hid:3008(?:&mi_01)?$/.test(name)) return;
       devices.set(ret.toString(), name);
       send({ t: Date.now(), ev: 'open', handle: ret.toString(), dev: name });
     }
@@ -45,11 +48,12 @@ Interceptor.attach(ntdll.getExportByName('NtWriteFile'), {
     const dev = devices.get(args[0].toString());
     if (!dev) return;
     const len = args[6].toUInt32();
-    send({ t: Date.now(), ev: 'write', dev, len, data: hex(args[5], len, 80) });
+    if (z3 && (len < 2 || len > 65 || ![0x30, 0x32, 0x36, 0x38].includes(args[5].readU8()))) return;
+    send({ t: Date.now(), ev: 'write', dev, len, data: hex(args[5], len, z3 ? 12 : 80) });
   },
 });
 
-Interceptor.attach(ntdll.getExportByName('NtReadFile'), {
+if (!z3) Interceptor.attach(ntdll.getExportByName('NtReadFile'), {
   onEnter(args) {
     this.dev = devices.get(args[0].toString());
     if (!this.dev) return;
@@ -74,6 +78,12 @@ function hookWinUsb(m) {
   Interceptor.attach(m.getExportByName('WinUsb_WritePipe'), {
     onEnter(args) {
       const len = args[3].toUInt32();
+      if (z3) {
+        if ((args[1].toUInt32() & 0xff) === 2 && (len === 20 || len > 1000)) {
+          send({ t: Date.now(), ev: 'bulk', pipe: 2, len });
+        }
+        return;
+      }
       const msg = { t: Date.now(), ev: 'bulk', pipe: args[1].toUInt32() & 0xff, len, data: hex(args[2], len, 32) };
       // Keep a few whole frames to check an encoder against.
       if (len > 1000 && framesDumped < 4) {

@@ -1,0 +1,78 @@
+"""Simulated Windows Z3 and a second cooler in the same webview."""
+from copy import deepcopy
+from urllib.parse import urlsplit
+
+from monitoring import STATUS, serve, sync_playwright
+
+
+def check(page):
+    errors, requests = [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.set_default_timeout(4000)
+    status = deepcopy(STATUS)
+    dev = status["devices"][0]
+    dev.update(id="kraken-z3#2", name="Kraken Z3", lcd=dict(width=320, height=320, round=True, frames=False))
+    status["devices"] = [dev]
+    state = dict(platform="windows", update={}, capture=dict(message="", can_finish=False), config=dict(failsafe_duty=70), status=status, can_start=True)
+
+    def route(req):
+        path = urlsplit(req.request.url).path
+        if path == "/api/state":
+            req.fulfill(json=state)
+        elif path.startswith("/api/capture/"):
+            requests.append(path)
+            req.fulfill(json={})
+        else:
+            serve(req, status)
+
+    page.route("https://camless.test/**", route)
+    page.goto("https://camless.test/#lighting")
+    page.get_by_role("button", name="Rotate 90°").click()
+    page.wait_for_function("document.querySelector('.cam-rot canvas')?.width > 0")
+    # Sample both fittings outside the circular screen, in clockwise order.
+    def positions():
+        return page.locator(".cam-rot canvas").evaluate_all("""cs => cs.map(c => {
+          const g = c.getContext('2d'), x = c.width / 2, y = c.height / 2;
+          const r = Math.min(x,y)/1.42;
+          const a = [0,1,2,3].map(i => {
+            const t = i*Math.PI/2, u=Math.cos(t), v=Math.sin(t);
+            return g.getImageData(x+r*(1.12*u-.33*v),y+r*(1.12*v+.33*u),1,1).data[3];
+          });
+          return Math.max(...a) > 0 ? a.indexOf(Math.max(...a)) : -1;
+        })""")
+
+    page.wait_for_timeout(150)
+    assert positions() == [0, 3, 2, 1], positions()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    dev["id"] = "kraken-elite-v2"
+    page.evaluate("S.poll()")
+    page.get_by_role("button", name="Rotate 90°").click()
+    page.wait_for_timeout(150)
+    assert positions() == [1, 0, 3, 2], positions()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    dev["id"] = "kraken-z3"
+    page.goto("https://camless.test/#settings")
+    page.evaluate("S.poll()")
+    button = page.get_by_role("button", name="Capture NZXT CAM")
+    button.click()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    assert not requests
+    button.click()
+    page.get_by_role("button", name="Download and record").click()
+    state.update(status=None, service_busy="capturing", capture=dict(message="Recording", can_finish=True))
+    page.evaluate("S.poll()")
+    assert button.is_disabled()
+    page.get_by_role("button", name="Finish capture").click()
+    assert requests == ["/api/capture/start", "/api/capture/stop"], requests
+    state.update(status=status, service_busy=None, capture=dict(message="Saved kraken-z3-test.zip", can_finish=False))
+    page.evaluate("S.poll()")
+    assert button.is_enabled()
+    assert page.get_by_text("Saved kraken-z3-test.zip").is_visible()
+    assert not errors, errors
+
+
+if __name__ == "__main__":
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        check(browser.new_page(device_scale_factor=1.5))
+        browser.close()

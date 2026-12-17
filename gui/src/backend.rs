@@ -252,6 +252,16 @@ impl Backend {
                 let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.import_file(body)
             }
+            ("POST", "capture/start" | "capture/stop") if self.sandbox || self.ui_dir.is_some() => {
+                return Reply::error(409, "capture requires the installed desktop UI");
+            }
+            #[cfg(windows)]
+            ("POST", "capture/start") if service::capture::enabled() => self.service(Action::Capture),
+            #[cfg(windows)]
+            ("POST", "capture/stop") if service::capture::enabled() => {
+                service::capture::cancel();
+                Ok(json!({}))
+            }
             ("POST", "service/start") => self.service(Action::Start),
             ("POST", "service/stop") => self.service(Action::Stop),
             ("POST", "service/restart") => self.service(Action::Restart),
@@ -363,7 +373,12 @@ impl Backend {
         let task = if self.sandbox { task::State::default() } else { task::state() };
         let (autostart, admin_task, can_start, requirements) = self.system_state(task.busy);
 
+        #[cfg(windows)]
+        let capture = (!self.sandbox && self.ui_dir.is_none() && service::capture::enabled()).then(service::capture::state);
+        #[cfg(not(windows))]
+        let capture = Value::Null;
         json!({
+            "capture": capture,
             "app_version": env!("CARGO_PKG_VERSION"),
             // The page words what differs: administrator rights, the tray, Start with Windows.
             "platform": if cfg!(windows) { "windows" } else { "linux" },
@@ -625,7 +640,7 @@ impl Backend {
         if self.sandbox {
             bail_refused("the sandbox does not start or stop the service")?;
         }
-        if matches!(action, Action::Restart) {
+        if !matches!(action, Action::Stop | Action::Start) {
             if let Some(ext) = self.lock().external_service_config.clone() {
                 bail_refused(format!(
                     "the running service uses {ext}, outside camless's config folders; start camless-gui with --config to manage or restart it"
@@ -684,6 +699,9 @@ impl Backend {
     fn install_update(&self) -> Answer {
         if self.sandbox {
             bail_refused("the sandbox does not install updates")?;
+        }
+        if service::state().busy == Some("capturing") {
+            bail_refused("finish the CAM capture before updating")?;
         }
         update::install()?;
         Ok(json!({}))
@@ -1177,6 +1195,9 @@ mod tests {
     #[test]
     fn the_sandbox_touches_nothing_outside_the_config() {
         let (b, _) = fixture("camless-gui-sandbox");
+        for path in ["/api/capture/start", "/api/capture/stop"] {
+            assert_eq!(call(&b, "POST", path, json!({})).0, 409);
+        }
         for action in ["start", "stop", "restart"] {
             assert_eq!(call(&b, "POST", &format!("/api/service/{action}"), json!({})).0, 409);
         }

@@ -58,6 +58,19 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ## Capturing CAM
 
+### Kraken Z3 display in the Windows beta
+
+For [#62](https://github.com/kleju13/camless/issues/62), use the built-in diagnostic with one connected Z53, Z63 or Z73. It requires the desktop beta, the local API and NZXT CAM in its default Program Files folder. Run both windows as a regular user.
+
+1. Quit CAM from the tray. Leave the PC idle and close other fan control apps.
+2. In camless, open **Settings → Devices → Capture NZXT CAM**. Review the prompt and choose **Download and record**. The app downloads temporary Python and Frida runtimes (about 75 MB), verifies both SHA-256 hashes and prepares the recorder before stopping the service. Software curves pause. CAM can change cooling and lighting.
+3. When CAM opens, show a web page on the LCD for about 30 seconds. Quit CAM from its tray icon. Recording stops after at most 90 seconds, but camless waits for CAM to exit before restarting the service. Check **Settings → Service** and the fan speeds afterwards.
+4. Open **Settings → Profiles and backup → Config folder**. Review `cam.jsonl` in the new `kraken-z3-*.zip` before sharing it. It contains relative times, selected Z3 display command prefixes and transfer lengths. No images are saved or uploaded. If the app reports missing commands or frames, share that message instead.
+
+The recorder observes CAM through Frida. A trace can still miss a handle opened before the recorder attaches. A successful export means transfer commands and frame activity were seen together. It does not show whether the screen uses flash.
+
+### Manual developer capture
+
 `tools/capture/` logs NZXT CAM's HID reports and WinUSB transfers passively using Python and `frida`:
 
 ```powershell

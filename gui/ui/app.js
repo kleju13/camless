@@ -673,6 +673,11 @@
     }
     if (S.st.saveError) out.push({ kind: 'error', html: `<b>The last change was not saved.</b><span class="cam-err">${esc(S.st.saveError)}</span>` });
     const status = S.status;
+    if (sv.service_busy === 'capturing') {
+      out.push({ kind: 'info', html: `<b>Kraken Z3 capture</b> ${esc(sv.capture.message)}`,
+        button: sv.capture.can_finish ? { label: 'Finish capture', onClick: () => act('capture/stop', {}) } : null });
+      return out;
+    }
     if (!status) {
       const apiOff = S.config && S.config.api && S.config.api.enabled === false;
       if (sv.service_busy) out.push({ kind: 'info', html: `<b>${cap(sv.service_busy)} the camless service…</b>${linux() ? '' : ' If Windows asks for administrator rights, answer Yes for CPU temperature.'}` });
@@ -2203,11 +2208,12 @@
   function drawHeadInstalled(cv, dev, time, o) {
     if (!D.visible(cv)) return;
     const opts = headOpts(dev, time, { shadow: o.shadow, shadowColor: 'rgba(0,0,0,.4)' });
-    D.paint(cv, [o.orientation, opts], (ctx, w, hh) => {
+    // With the picture upright, the fittings move opposite the display rotation.
+    // The Z series starts on the right, the other heads at the bottom (protocol.md).
+    const tubes = (dev.split('#')[0] === 'kraken-z3' ? 0 : 90) - o.orientation;
+    D.paint(cv, [tubes, opts], (ctx, w, hh) => {
       const r = Math.min(w, hh) / 2 / 1.42;
-      // With the picture held upright, the tubes are at the bottom at 0° and go the
-      // other way round from the picture's clockwise turn: see docs/protocol.md.
-      D.cached(ctx, `tubes|${r}|${o.orientation}`, w / 2, hh / 2, r * 1.45, (c, x, y) => drawTubes(c, x, y, r, 90 - o.orientation));
+      D.cached(ctx, `tubes|${r}|${tubes}`, w / 2, hh / 2, r * 1.45, (c, x, y) => drawTubes(c, x, y, r, tubes));
       D.head(ctx, w / 2, hh / 2, r, opts);
     });
   }
@@ -4266,6 +4272,28 @@
 
   /* -------------------------------------------------------------- settings */
 
+  // Remain visible while the daemon is stopped and the device list is empty.
+  function captureRow() {
+    const start = button('Capture NZXT CAM', { small: true, onClick: async () => {
+      const ok = await confirmBox({
+        title: 'Record Kraken Z3 display commands?',
+        text: 'Quit NZXT CAM from its tray icon first. Keep the PC idle.<br><br>camless downloads temporary copies of Python and Frida (75 MB) from python.org and PyPI and verifies both. Frida observes USB calls inside NZXT CAM.<br><br>The camless service stops and its software curves pause. CAM opens and can change cooling and lighting. Show a web page on the LCD for 30 seconds, then quit CAM from the tray so camless can resume.<br><br>Recording ends after 90 seconds. The local ZIP contains Z3 display commands, transfer sizes and relative times. No pictures are saved. Nothing is uploaded.',
+        ok: 'Download and record',
+      });
+      if (ok) await act('capture/start', {});
+    } });
+    const r = row('Kraken Z3 diagnostics', '', start);
+    const refresh = () => {
+      const sv = S.server;
+      const ready = S.devices().some((d) => d.connected && d.id.split('#')[0] === 'kraken-z3');
+      start.disabled = !ready || !!sv.service_busy || !!S.status?.header_scan?.running;
+      r.hint(esc(sv.capture.message || (ready ? 'Record how CAM sends web pages to the LCD. Review the ZIP before attaching it to issue #62.' : 'Connect a Kraken Z3 to record CAM display commands.')));
+    };
+    track(S.on('state', refresh));
+    refresh();
+    return r;
+  }
+
   function settings(page) {
     const host = h('<div class="cam-settings"></div>');
     page.appendChild(host);
@@ -4392,6 +4420,7 @@
       board,
       board && !linux() ? boardRows() : null,
       gpu,
+      !linux() && !sv.sandbox && sv.capture && (sv.capture.message || S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3')) ? captureRow() : null,
       row('Hardware report', 'A device camless does not drive yet, a wrong reading, or an LCD that stays dark: a report opens a GitHub issue with what a fix needs. You see all of it first.', button('Create report', { small: true, onClick: reportDialog })),
       row('Firmware updates', `camless shows firmware versions but does not install updates. To update, open NZXT CAM${linux() ? ' on Windows' : ''} once.`, null),
     ]));
@@ -4471,7 +4500,8 @@
     const upd = () => {
       const sv = S.server, st = S.status, info = st && st.service, busy = sv.service_busy;
       let hint;
-      if (busy) hint = `${cap(busy)}…`;
+      if (busy === 'capturing') hint = esc(sv.capture.message);
+      else if (busy) hint = `${cap(busy)}…`;
       else if (!st) hint = 'Not running, so curves that camless sets are not applied. Curves stored on a cooler keep running.';
       else if (!info) hint = 'Running. This service is older than the app, so it does not say whether it has administrator rights.';
       else if (linux()) hint = info.cpu_sensor_error ? `Running, but CPU temperature is off: ${esc(sentence(info.cpu_sensor_error))}` : 'Running as you, with the devices through camless’s udev rules.';

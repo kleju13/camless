@@ -9,6 +9,9 @@
 //! udev rules give that user the devices. The app starts it as the systemd user
 //! service that linux/install.sh sets up, or without it when there is none.
 
+#[cfg(windows)]
+pub mod capture;
+
 use crate::client;
 #[cfg(windows)]
 use crate::task;
@@ -23,6 +26,8 @@ pub enum Action {
     Start,
     Stop,
     Restart,
+    #[cfg(windows)]
+    Capture,
 }
 
 impl Action {
@@ -31,6 +36,8 @@ impl Action {
             Action::Start => "starting",
             Action::Stop => "stopping",
             Action::Restart => "restarting",
+            #[cfg(windows)]
+            Action::Capture => "capturing",
         }
     }
 }
@@ -72,10 +79,16 @@ pub fn spawn(action: Action, config: PathBuf) -> Result<()> {
         if let Some(b) = s.busy {
             bail!("the service is already {b}");
         }
+        #[cfg(windows)]
+        if action == Action::Capture {
+            capture::begin();
+        }
         *s = State { busy: Some(action.doing()), note: None };
     }
     std::thread::Builder::new().name("service".into()).spawn(move || {
         let result = match action {
+            #[cfg(windows)]
+            Action::Capture => capture::run(&addr, &config),
             Action::Start => start(&addr, &config),
             Action::Stop => stop(&addr),
             Action::Restart => stop(&addr).and_then(|_| start(&addr, &config)),
@@ -86,6 +99,9 @@ pub fn spawn(action: Action, config: PathBuf) -> Result<()> {
             Ok(note) => s.note = note,
             Err(e) => s.note = Some(format!("{e:#}")),
         }
+    }).map_err(|e| {
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).busy = None;
+        e
     })?;
     Ok(())
 }

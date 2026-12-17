@@ -61,7 +61,7 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 - **LCD:**
   - Info: `30 01` → `31 01`, brightness at `[0x18]`, orientation at `[0x1A]`.
   - Settings: `30 02 01 <brightness> 00 00 01 <quarter turns>`. Orientation only rotates the built-in display; camless rotates streamed frames itself (verified on Elite 2024 fw 1.2.0, reported in krakendial#15).
-  - Tube orientation note (for UI preview): with the image upright, tubes sit at the bottom at 0° on Elite 2024 and on the right at 90° on Kraken Base (#68), implying 180° = top and 270° = left (not yet measured on Z3 or Elite 2023).
+  - Tube orientation note (for UI preview): with the image upright, tubes sit at the bottom at 0° on Elite 2024 and on the right at 90° on Kraken Base (#68), implying 180° = top and 270° = left (not yet measured on Elite 2023, see below for Z3).
   - Built-in liquid screen: `38 01 02 00`.
   - Streaming per frame (captured from CAM 4.76.6 on fw 1.2.0, ~40 ms/frame):
     1. `36 01 00 01 08`
@@ -93,7 +93,8 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 - **LCD:** Settings `30 02` and liquid screen `38 01 02 00` match Elite V2. Frames are rotated on the host.
   - **Kraken 2023 (fw 2, 240×240):** `36 01 00 01 06`, header format `06`, raw RGB565BE, then `36 02` (liquidctl `_send_2023_data_fw2`). First frame of a stream is sent twice (required after init).
   - **Elite 2023 (fw 2+, 640×640):** Same sequence with format `09` (`Rgb888Le`, BGR byte order; from Nexus `PushDirectFrame`, confirmed in #42).
-  - **Z3 and 2023 models on fw 1:** Only support flash memory buckets, so camless offers only the built-in display.
+  - **Z3 fittings (#121):** The [Kraken Z series manual, section 3.1](https://gzhls.at/blob/ldb/b/6/a/e/b8f75de2d94e213aa240b4524ad513651898.pdf#page=15) shows the default fittings on the right. The preview used to put them at the bottom like an Elite. With clockwise display turns the preview now shows right, top, left, bottom. The 90° steps still need confirmation on hardware. No change to the HID setting.
+  - **Z3 and 2023 models on fw 1:** camless offers only the built-in display. No confirmed flash-free streaming path on Z3. The [Z53 capture in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7795152350) contains 49 pairs on endpoint 02 (20-byte header with type 03, then 103424 bytes) but no HID writes. A capture started after CAM opens the HID interface can miss the handle. Returning to liquid temperature after power loss does not identify the storage medium. Check for LCD commands around transfers, especially bucket setup, deletion and switching, before considering any change.
 - **Source disagreements:**
   - **Curves:** Nexus sends newer tuples everywhere (or switches at fw 2.1.1). camless follows liquidctl/Linux (`01 00 00` for X3/Z3, `01 01 00` for 2023 models, confirmed on Elite 2023 fw 2.1.0 in #42).
   - **Kraken 2023 RGB565 endianness:** liquidctl uses big-endian, Nexus little-endian. CAM's format 6 is `Rgb565Be`, so camless follows liquidctl.
