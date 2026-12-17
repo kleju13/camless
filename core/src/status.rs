@@ -350,3 +350,33 @@ pub struct Unsupported {
     pub pid: u16,
     pub product: String,
 }
+
+/// Only the LCD fields needed for the Z3 power-cycle diagnostic. The USB
+/// replies also contain a device identifier, which must stay in the driver.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Z3Memory {
+    pub firmware: [u8; 3],
+    pub usable_kib: u32,
+    pub max_flash_size: u16,
+    pub slots: [Option<Z3Slot>; 16],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Z3Slot {
+    pub asset: u8,
+    pub status: u8,
+    pub start_kib: u16,
+    pub size_kib: u16,
+    pub asset_type: u8,
+    pub graphics: u8,
+}
+
+/// Only for the local comparison. The shared ZIP contains Z3Memory alone.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Z3Sample {
+    pub device_hash: [u8; 32],
+    pub memory: Z3Memory,
+}

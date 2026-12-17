@@ -130,7 +130,22 @@ The [Z63 cold start](https://github.com/liquidctl/collected-device-data/tree/eec
 
 - Photos of a [Z53](https://i.ytimg.com/vi/T6TriCh6F9I/maxresdefault.jpg), [Z63](https://habr.com/ru/companies/timeweb/articles/766452/) and [Z73](https://i.redd.it/5yyxkxc7o9yc1.jpg) show the same Kraken Z-HS Rev 3/A board marking. The Z63 has an Etron EM63A325BK and the Z73 an [ISSI IS42S32800J](https://www.issi.com/WW/pdf/42-45S32800J.pdf#page=1), both 32 MiB SDRAM. The Z53 photo does not resolve the memory marking. We do not know the board revision in #62.
 - Sixteen such images occupy 1616 KiB. The STM32F469NEH6 visible on the Z73 has 512 KiB of internal flash. Programming even one uncompressed image there would typically take about 414 ms before erase time (25856 words at 16 µs each, [ST datasheet, table 50](https://www.st.com/resource/en/datasheet/stm32f469ne.pdf#page=128)).
-- In the second Z53 recording the interval between observing the bulk payload call and the display request was 13 to 16 ms across 31 frames (median 14 ms). These are host observations. They cannot rule out buffering, other storage or flash writes for slot metadata.
+- In the second Z53 recording the interval between observing the bulk payload call and the display request was 13 to 16 ms across 31 frames (median 14 ms). The shortest interval between payload calls was 1130 ms. These are host observations. There is time for background writes between frames, including slot metadata.
+
+#### Z3 firmware and the read-only memory check
+
+The [CAM 4.76.9 installer](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.76.9/NZXT.CAM.installer.yaml) matches the SHA-256 in the linked manifest. In `@nzxt/cam-core/dist/firmware-update.exe`, the name `krakenz3_v5.11_0x2008_0x3008_157924_3919899167_2719072862.bin` precedes a 157924-byte payload at file offset `0x41a177`. SHA-256 is `37eed9e23e50b0e7a0f41414f02ea3e08d86eab5c8cdbaee5fc0b6f461b092b7`. Two copies in `index.node` match byte for byte. The version metadata is 5.11.0. The payload has high entropy, no recognizable plaintext Cortex-M vector table and an encryption field in the updater's naming scheme. We could not identify the firmware handlers for slot operations or establish what they persist. This was static inspection only. Never run the updater as part of the diagnostic.
+
+The reply parsers in that version of `index.node` (RVAs `0x13b8dd2` and `0x13b7e28`) distinguish the following fields. Offsets start at the report ID. Multibyte fields are little endian.
+
+| Query | Reply | Fields used |
+|---|---|---|
+| `30 01` | `31 01` | Usable KiB at 15..18, slot count at 19, width and height at 20..23, max flash size at 27..28, busy at 29 |
+| `30 04 nn` | `31 04` | Slot at 14, asset at 15, status at 16, start and size in KiB at 17..20, asset type at 21, graphic count at 22 |
+
+The [Windows beta check](../CONTRIBUTING.md#check-kraken-z3-lcd-memory) uses only those queries on the service's existing HID handle. It rejects busy, missing, truncated or mismatched replies. Bytes 2..13 identify the unit. Only a local SHA-256 of those bytes is used to match the two readings, and the ZIP omits it. Offline replay of the Z63 captures above gave 0 occupied entries on cold start and 16 in `CAM-launch-and-exit.pcapng`. They are different units. Neither replay verifies the Z53 on firmware 5.11.0.
+
+A matching table after a full power cut warrants investigating persistent storage or reconstruction at startup. A cleared table supports volatile storage but cannot rule out writes followed by invalidation. The app relies on the owner to confirm the power cut and keep CAM from restarting. It cannot read image contents or prove that identical entries still point to the same pictures.
 
 #### What can be tested
 

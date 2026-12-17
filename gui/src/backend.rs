@@ -252,8 +252,13 @@ impl Backend {
                 let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.import_file(body)
             }
-            ("POST", "capture/start" | "capture/stop") if self.sandbox || self.ui_dir.is_some() => {
+            ("POST", "capture/start" | "capture/stop" | "capture/memory") if self.sandbox || self.ui_dir.is_some() => {
                 return Reply::error(409, "capture requires the installed desktop UI");
+            }
+            #[cfg(windows)]
+            ("POST", "capture/memory") if service::capture::enabled() => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.memory_check(body)
             }
             #[cfg(windows)]
             ("POST", "capture/start") if service::capture::enabled() => self.service(Action::Capture),
@@ -377,8 +382,13 @@ impl Backend {
         let capture = (!self.sandbox && self.ui_dir.is_none() && service::capture::enabled()).then(service::capture::state);
         #[cfg(not(windows))]
         let capture = Value::Null;
+        #[cfg(windows)]
+        let memory_pending = capture.is_some() && service::memory::pending(&path);
+        #[cfg(not(windows))]
+        let memory_pending = false;
         json!({
             "capture": capture,
+            "memory_pending": memory_pending,
             "app_version": env!("CARGO_PKG_VERSION"),
             // The page words what differs: administrator rights, the tray, Start with Windows.
             "platform": if cfg!(windows) { "windows" } else { "linux" },
@@ -634,6 +644,17 @@ impl Backend {
         config::create_profile(&path, &name, &file.setup())?;
         self.invalidate_disk_cache();
         Ok(json!({ "name": name }))
+    }
+
+    #[cfg(windows)]
+    fn memory_check(&self, body: &[u8]) -> Answer {
+        #[derive(Deserialize)]
+        struct Request { step: service::memory::Step }
+        let request: Request = parse(body)?;
+        if self.lock().external_service_config.is_some() {
+            bail_refused("Use the local camless configuration for this check.")?;
+        }
+        Ok(service::memory::check(&self.path(), request.step)?)
     }
 
     fn service(&self, action: Action) -> Answer {
@@ -1195,7 +1216,7 @@ mod tests {
     #[test]
     fn the_sandbox_touches_nothing_outside_the_config() {
         let (b, _) = fixture("camless-gui-sandbox");
-        for path in ["/api/capture/start", "/api/capture/stop"] {
+        for path in ["/api/capture/start", "/api/capture/stop", "/api/capture/memory"] {
             assert_eq!(call(&b, "POST", path, json!({})).0, 409);
         }
         for action in ["start", "stop", "restart"] {

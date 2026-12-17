@@ -323,6 +323,17 @@ impl Kraken3 {
 }
 
 impl Driver for Kraken3 {
+    fn z3_memory(&mut self) -> Result<camless_core::status::Z3Sample> {
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        // Share the normal HID handle and bound the whole read, including all 16 slots.
+        let end = Instant::now() + Duration::from_millis(400);
+        super::kraken3_memory::snapshot(|cmd| {
+            anyhow::ensure!(Instant::now() < end, "LCD memory check timed out");
+            hid::write(&self.hid, cmd)?;
+            hid::read_prefix_within(&self.hid, &[0x31, cmd[1]], end.saturating_duration_since(Instant::now()))
+        })
+    }
+
     fn describe(&self) -> Device {
         let fan = |id: &str, name: &str, pump: bool| FanChannel {
             id: id.into(),

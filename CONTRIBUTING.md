@@ -58,6 +58,17 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ## Capturing CAM
 
+### Check Kraken Z3 LCD memory
+
+For [#62](https://github.com/kleju13/camless/issues/62) on Windows beta 0.6.3-beta.2, use **Settings → Devices → Check LCD memory** with one Kraken Z3 on firmware 5.11.0. Keep the local API enabled and run the window as a regular user. The check reads the table of 16 image slots without sending images or changing slots. It runs in the service, with no recorder download.
+
+1. Disable automatic startup for NZXT CAM. Keep the PC idle and close other fan control apps. If camless is running, choose **Settings → Service → Stop** before opening CAM. This pauses software curves. Show KrakenDial in CAM for 30 seconds. Quit CAM from the tray, start the camless service again and check the fan speeds.
+2. Click **Check LCD memory → Save first reading**. If the table is already empty, the app saves a ZIP immediately. Skip step 3.
+3. Shut down Windows, switch the power supply off for 60 seconds, then power up without starting CAM. Open camless and choose **Settings → Devices → Compare LCD memory**. Confirm only after a full power cut. If CAM started in between, use **Discard** and start over.
+4. Choose **Open config folder**. Review `lcd-memory.json` in `kraken-z3-memory-*.zip` before sharing the ZIP. It contains firmware, memory sizes, slot metadata and a comparison when available. It contains no pictures or device hash. The local `kraken-z3-before.json` includes the hash and is removed after comparison or discard. Nothing is uploaded.
+
+The [protocol notes](docs/protocol.md#z3-firmware-and-the-read-only-memory-check) explain why this check cannot establish whether the cooler writes to flash.
+
 ### Kraken Z3 display in the Windows beta
 
 We already have a [Z53 recording on firmware 5.11.0](docs/protocol.md#z53-web-display) for [#62](https://github.com/kleju13/camless/issues/62). No repeat is needed. If asked to record a different setup, use the built-in diagnostic with one connected Z53, Z63 or Z73. It requires the desktop beta, the local API and NZXT CAM in its default Program Files folder. Run both windows as a regular user.

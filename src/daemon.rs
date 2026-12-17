@@ -50,6 +50,8 @@ const LIQUID_CRITICAL_C: f32 = 55.0;
 const MAX_FAILURES: u32 = 3;
 
 pub enum Event {
+    /// One diagnostic request, serialized with polling on the same HID handle.
+    Z3Memory { deadline: Instant, reply: SyncSender<anyhow::Result<camless_core::status::Z3Sample>> },
     /// One Q565-encoded frame for the LCD of `device`, which must be in frames or web
     /// mode.
     Frame { device: String, q565: Vec<u8> },
@@ -59,9 +61,10 @@ pub enum Event {
 }
 
 impl Event {
-    fn device(&self) -> &str {
+    fn device(&self) -> Option<&str> {
         match self {
-            Event::Frame { device, .. } | Event::ReadyFrame { device, .. } => device,
+            Event::Frame { device, .. } | Event::ReadyFrame { device, .. } => Some(device),
+            Event::Z3Memory { .. } => None,
         }
     }
 }
@@ -313,6 +316,11 @@ impl Daemon {
                 Ok(first) => {
                     for ev in drain_latest_frames(first, events) {
                         match ev {
+                            Event::Z3Memory { deadline, reply } => {
+                                if Instant::now() < deadline {
+                                    let _ = reply.send(self.z3_memory());
+                                }
+                            }
                             Event::Frame { device, q565 } => self.frame(&device, &q565, false),
                             Event::ReadyFrame { device, q565, rotated } => self.frame(&device, &q565, rotated),
                         }
@@ -323,6 +331,17 @@ impl Daemon {
             }
         }
         self.shutdown();
+    }
+
+    fn z3_memory(&mut self) -> anyhow::Result<camless_core::status::Z3Sample> {
+        anyhow::ensure!(self.scan.is_none(), "fan scan running");
+        let running = drivers::vendor::running_processes();
+        anyhow::ensure!(!running.is_empty() && !running.contains("nzxt cam.exe"), "close CAM first");
+        let mut found = self.slots.iter_mut().filter(|s| s.found.model.slug == drivers::kraken3::Z3.slug);
+        let Some(slot) = found.next() else { anyhow::bail!("no Z3") };
+        anyhow::ensure!(found.next().is_none() && slot.info.connected, "connect exactly one Z3");
+        let Some(dev) = slot.dev.as_mut() else { anyhow::bail!("Z3 disconnected") };
+        dev.z3_memory()
     }
 
     fn tick(&mut self) {
@@ -1276,8 +1295,11 @@ impl Daemon {
 fn drain_latest_frames(first: Event, events: &Receiver<Event>) -> Vec<Event> {
     let mut latest = vec![first];
     while let Ok(ev) = events.try_recv() {
-        let dev = ev.device();
-        if let Some(slot) = latest.iter_mut().find(|e| e.device() == dev) {
+        let Some(dev) = ev.device() else {
+            latest.push(ev);
+            continue;
+        };
+        if let Some(slot) = latest.iter_mut().find(|e| e.device() == Some(dev)) {
             *slot = ev;
         } else {
             latest.push(ev);
@@ -1454,6 +1476,7 @@ mod tests {
         let bytes: Vec<(&str, &[u8])> = drained
             .iter()
             .map(|e| match e {
+                Event::Z3Memory { .. } => unreachable!(),
                 Event::Frame { device, q565 } => (device.as_str(), q565.as_slice()),
                 Event::ReadyFrame { device, q565, .. } => (device.as_str(), q565.as_ref()),
             })

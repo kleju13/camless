@@ -69,6 +69,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "camless"
-version = "0.6.3-beta.1"
+version = "0.6.3-beta.2"
 dependencies = [
  "anyhow",
  "camless-core",
@@ -271,6 +280,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "sha2",
  "tiny_http",
  "toml 0.8.2",
  "windows-sys 0.61.2",
@@ -278,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "camless-core"
-version = "0.6.3-beta.1"
+version = "0.6.3-beta.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -288,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "camless-gui"
-version = "0.6.3-beta.1"
+version = "0.6.3-beta.2"
 dependencies = [
  "anyhow",
  "camless-core",
@@ -304,6 +314,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "wry",
+ "zip",
 ]
 
 [[package]]
@@ -498,6 +509,17 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
 
 [[package]]
 name = "derive_more"
@@ -3986,6 +4008,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "zip"
+version = "4.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "indexmap",
+ "memchr",
 ]
 
 [[package]]

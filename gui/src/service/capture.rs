@@ -89,7 +89,7 @@ fn prepare(dir: &Path) -> Result<()> {
 }
 
 // The API going away is not evidence that the daemon has released its USB handles.
-fn processes() -> Result<(bool, bool)> {
+pub(super) fn processes() -> Result<(bool, bool)> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     unsafe {
@@ -114,6 +114,11 @@ fn processes() -> Result<(bool, bool)> {
 }
 
 fn check(addr: &str, config: &Path) -> Result<()> {
+    check_device(addr, config)?;
+    cancelled()
+}
+
+pub(super) fn check_device(addr: &str, config: &Path) -> Result<()> {
     ensure!(!processes()?.0, "Quit NZXT CAM from its tray icon first.");
     let status: Status = serde_json::from_str(&client::get(addr, "/v1/status")?)?;
     ensure!(Path::new(&status.config_path) == config && status.config_error.is_none(), "Check your active configuration first.");
@@ -121,7 +126,7 @@ fn check(addr: &str, config: &Path) -> Result<()> {
     let mut devices = status.devices.iter().filter(|d| d.id.split('#').next() == Some("kraken-z3"));
     ensure!(devices.next().is_some_and(|d| d.connected) && devices.next().is_none(), "Connect exactly one Kraken Z3 first.");
     ensure!(!matches!(update::state().busy, Some("downloading" | "installing")), "Finish the update first.");
-    cancelled()
+    Ok(())
 }
 
 struct Recorder(Child);

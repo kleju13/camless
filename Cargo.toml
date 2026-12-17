@@ -3,7 +3,7 @@ members = [".", "core", "gui"]
 
 [package]
 name = "camless"
-version = "0.6.3-beta.1"
+version = "0.6.3-beta.2"
 edition = "2021"
 description = "A small replacement for NZXT CAM: pump, fan, lighting and LCD control for NZXT devices"
 license = "AGPL-3.0-or-later"
@@ -16,6 +16,8 @@ libloading = "0.8"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Compare the same Z3 across boots without exporting the device identifier.
+sha2 = "0.10"
 toml = "0.8"
 tiny_http = "0.12"
 # Decodes the frames a browser renders for an LCD in web mode.

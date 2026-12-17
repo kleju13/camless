@@ -4273,6 +4273,67 @@
   /* -------------------------------------------------------------- settings */
 
   // Remain visible while the daemon is stopped and the device list is empty.
+  function memoryRow() {
+    const power = 'Disable automatic startup for NZXT CAM. Shut down Windows, switch the power supply off for 60 seconds, then power up and return here without opening CAM. A restart alone is not enough.';
+    let busy = false;
+    async function run(step) {
+      busy = true;
+      refresh();
+      try {
+        const result = await S.api('POST', 'capture/memory', { step });
+        if (step === 'discard') return;
+        const c = result.comparison;
+        if (!c) {
+          modal({ title: 'First reading saved', render(body) {
+            body.textContent = result.occupied + ' of 16 slots occupied. ' + power;
+          }, actions: [{ label: 'Done', primary: true }] });
+          return;
+        }
+        const summary = c.occupied_after == null
+          ? 'All 16 slots were already empty. No need to shut down.'
+          : c.occupied_before + ' slots were occupied before power off and ' + c.occupied_after
+            + ' after power up. ' + c.unchanged_occupied_slots + ' occupied entries stayed the same.';
+        modal({ title: 'LCD memory report saved', render(body) {
+          body.appendChild(h(`<p class="cam-hint cam-lead">${esc(summary)} This check cannot prove whether the cooler writes to flash.<br><br>Review <b>${esc(result.file)}</b> in the config folder before sharing it. Nothing was uploaded.</p>`));
+        }, actions: [{ label: 'Done' }, { label: 'Open config folder', primary: true, onClick: () => act('open-folder', {}) }] });
+      } catch (e) { toast(e.message); }
+      finally { busy = false; await S.poll(); refresh(); }
+    }
+
+    const read = button('Check LCD memory', { small: true, onClick: async () => {
+      const after = S.server.memory_pending;
+      const ok = await confirmBox(after ? {
+        title: 'Compare after a full power cut?',
+        text: power + '<br><br>Continue only if the Kraken lost power and CAM has not run since. Otherwise discard the first reading and start again.',
+        ok: 'I powered off. Compare',
+      } : {
+        title: 'Check Kraken Z3 LCD memory?',
+        text: 'Keep the PC idle. If you have not run KrakenDial yet, use Settings → Service → Stop before opening NZXT CAM. Show KrakenDial for 30 seconds, quit CAM from the tray, then start the camless service again.<br><br>camless reads the LCD slot table without sending pictures. It keeps a device hash locally to match the second reading. The report contains slot details and firmware version, with no pictures or device hash. Nothing is uploaded.',
+        ok: 'Save first reading',
+      });
+      if (ok) await run(after ? 'after' : 'before');
+    } });
+    const discard = button('Discard', { small: true, onClick: async () => {
+      if (await confirmBox({ title: 'Discard the first reading?', text: 'This removes the local reading. Saved ZIP reports stay in the config folder.', ok: 'Discard reading' })) await run('discard');
+    } });
+    const r = row('Kraken Z3 LCD memory', '', [discard, read]);
+    function refresh() {
+      const sv = S.server;
+      const devices = S.devices().filter((d) => d.id.split('#')[0] === 'kraken-z3');
+      const ready = devices.length === 1 && devices[0].connected && devices[0].firmware === '5.11.0';
+      discard.hidden = !sv.memory_pending;
+      read.lastElementChild.textContent = sv.memory_pending ? 'Compare LCD memory' : 'Check LCD memory';
+      discard.disabled = busy || !!sv.service_busy;
+      read.disabled = discard.disabled || !ready || !!S.status?.header_scan?.running;
+      r.hint(esc(busy ? 'Checking…' : !ready ? 'Connect one Kraken Z3 with firmware 5.11.0.'
+        : sv.memory_pending ? 'First reading saved. ' + power
+          : 'Compare image slots before and after a full power cut. Use only if asked for diagnostics.'));
+    }
+    track(S.on('state', refresh));
+    refresh();
+    return r;
+  }
+
   function captureRow() {
     const start = button('Capture NZXT CAM', { small: true, onClick: async () => {
       const ok = await confirmBox({
@@ -4420,6 +4481,7 @@
       board,
       board && !linux() ? boardRows() : null,
       gpu,
+      !linux() && !sv.sandbox && sv.capture && (sv.memory_pending || S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3')) ? memoryRow() : null,
       !linux() && !sv.sandbox && sv.capture && (sv.capture.message || S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3')) ? captureRow() : null,
       row('Hardware report', 'A device camless does not drive yet, a wrong reading, or an LCD that stays dark: a report opens a GitHub issue with what a fix needs. You see all of it first.', button('Create report', { small: true, onClick: reportDialog })),
       row('Firmware updates', `camless shows firmware versions but does not install updates. To update, open NZXT CAM${linux() ? ' on Windows' : ''} once.`, null),

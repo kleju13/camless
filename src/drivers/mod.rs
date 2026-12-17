@@ -28,6 +28,7 @@ pub mod hyte_np50;
 pub mod ibuypower_minihub;
 pub mod kraken2;
 pub mod kraken3;
+mod kraken3_memory;
 pub mod kraken_elite_v2;
 pub mod lianli;
 pub mod lianli_galahad2;
@@ -348,6 +349,10 @@ pub trait Driver {
     /// now, such as one whose curve was removed. `used` are the fans it still drives.
     fn release_unused(&mut self, _used: &[&str]) -> Result<()> {
         Ok(())
+    }
+
+    fn z3_memory(&mut self) -> Result<camless_core::status::Z3Sample> {
+        anyhow::bail!("not a Kraken Z3")
     }
 
     fn lcd(&mut self) -> Option<&mut dyn Lcd> {

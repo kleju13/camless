@@ -11,6 +11,8 @@
 
 #[cfg(windows)]
 pub mod capture;
+#[cfg(windows)]
+pub mod memory;
 
 use crate::client;
 #[cfg(windows)]

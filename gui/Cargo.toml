@@ -1,6 +1,6 @@
 [package]
 name = "camless-gui"
-version = "0.6.3-beta.1"
+version = "0.6.3-beta.2"
 edition = "2021"
 description = "Desktop app for camless: monitoring, cooling, lighting and the LCD, from the tray"
 license = "AGPL-3.0-or-later"
@@ -23,6 +23,8 @@ tray-icon = "0.26"
 wry = { version = "0.57", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+# The two LCD memory snapshots are a small, uncompressed archive.
+zip = { version = "4.6", default-features = false }
 # The window. tray-icon and wry both run on its event loop.
 winit = "0.30"
 windows-sys = { version = "0.61", features = [

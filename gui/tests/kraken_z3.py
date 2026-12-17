@@ -19,6 +19,17 @@ def check(page):
         path = urlsplit(req.request.url).path
         if path == "/api/state":
             req.fulfill(json=state)
+        elif path == "/api/capture/memory":
+            step = req.request.post_data_json["step"]
+            requests.append(step)
+            state["memory_pending"] = step == "before"
+            if step == "before":
+                req.fulfill(json={"occupied": 16})
+            elif step == "discard":
+                req.fulfill(json={})
+            else:
+                req.fulfill(json={"file": "kraken-z3-memory-123.zip", "comparison": {
+                    "occupied_before": 16, "occupied_after": 0, "unchanged_occupied_slots": 0}})
         elif path.startswith("/api/capture/"):
             requests.append(path)
             req.fulfill(json={})
@@ -71,6 +82,25 @@ def check(page):
     page.evaluate("S.poll()")
     assert button.is_enabled()
     assert page.get_by_text("Saved kraken-z3-test.zip").is_visible()
+    read = page.get_by_role("button", name="Check LCD memory")
+    assert read.is_disabled()
+    dev["firmware"] = "5.11.0"
+    page.evaluate("S.poll()")
+    read.click()
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    assert len(requests) == 2
+    read.click()
+    page.get_by_role("button", name="Save first reading").click()
+    page.get_by_text("16 of 16 slots occupied.", exact=False).wait_for()
+    page.get_by_role("button", name="Done", exact=True).click()
+    page.reload()
+    page.get_by_role("button", name="Discard", exact=True).wait_for()
+    page.get_by_role("button", name="Compare LCD memory").click()
+    page.get_by_role("button", name="I powered off. Compare").click()
+    page.get_by_text("kraken-z3-memory-123.zip").wait_for()
+    page.get_by_role("button", name="Done", exact=True).click()
+    assert requests[2:] == ["before", "after"]
+    assert not page.get_by_role("button", name="Discard", exact=True).count()
     assert not errors, errors
 
 

@@ -54,6 +54,7 @@ const MAX_CLIENT_REPLY: u64 = 16 << 20;
 const BUSY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 21\r\nConnection: close\r\n\r\ntoo many connections\n";
 
 struct ApiContext {
+    last_z3_read: Mutex<Option<Instant>>,
     hosts: [String; 3],
     shared: Arc<Mutex<Snapshot>>,
     history: Arc<Mutex<History>>,
@@ -192,6 +193,7 @@ fn spawn_on(
     let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {listen}"))?;
     let bound = listener.local_addr().unwrap_or(addr);
     let ctx = Arc::new(ApiContext {
+        last_z3_read: Mutex::new(None),
         hosts: [
             format!("127.0.0.1:{}", bound.port()),
             format!("localhost:{}", bound.port()),
@@ -536,6 +538,33 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             }
             ctx.stop.store(true, Ordering::SeqCst);
             write_empty(stream, 202)
+        }
+        ("POST", "/v1/lcd/z3-memory") if cfg!(test) || (cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")) => {
+            if !req.headers("Content-Type").eq(["application/json"]) {
+                return write_empty(stream, 415);
+            }
+            if !req.headers("Content-Length").eq(["2"]) || req.headers("Transfer-Encoding").next().is_some()
+                || !matches!(read_exact_body(stream, &req.body_prefix, 2)?, Ok(body) if body == b"{}")
+            {
+                return write_empty(stream, 400);
+            }
+            {
+                let mut last = ctx.last_z3_read.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                    return write_text(stream, 409, "wait five seconds before checking again");
+                }
+                *last = Some(Instant::now());
+            }
+            let (reply, result) = std::sync::mpsc::sync_channel(1);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            if ctx.frames.try_send(Event::Z3Memory { deadline, reply }).is_err() {
+                return write_empty(stream, 503);
+            }
+            match result.recv_timeout(Duration::from_millis(1500)) {
+                Ok(Ok(sample)) => respond_json(stream, &sample),
+                Ok(Err(_)) => write_text(stream, 409, "could not read the complete LCD slot table"),
+                Err(_) => write_empty(stream, 503),
+            }
         }
         ("POST", "/v1/board/scan") => {
             // JSON only, as for `/v1/stop`: no web page can start a scan.
@@ -960,6 +989,27 @@ mod tests {
 
         drop(partial);
         drop(withheld);
+    }
+
+    #[test]
+    fn memory_check_only_accepts_a_fixed_query_and_limits_repeats() {
+        let (addr, rx, stop) = start_test_api(None);
+        let post = |ct: &str, body: &str| {
+            let req = format!("POST /v1/lcd/z3-memory HTTP/1.0\r\nHost: {addr}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            raw_exchange(addr, req.as_bytes())
+        };
+        assert_eq!(post("text/plain", "{}").0, 415);
+        assert_eq!(post("application/json", "[1]").0, 400);
+        assert!(rx.try_recv().is_err());
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| post("application/json", "{}"));
+            let Event::Z3Memory { reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+            reply.send(Err(anyhow::anyhow!("no hardware"))).unwrap();
+            assert_eq!(worker.join().unwrap().0, 409);
+        });
+        assert_eq!(post("application/json", "{}").0, 409);
+        assert!(rx.try_recv().is_err());
+        stop.store(true, Ordering::SeqCst);
     }
 
     #[test]
