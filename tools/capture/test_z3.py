@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zipfile
 
+from inspect_z3 import read_trace, summarize
 from z3 import Trace
 
 
@@ -24,6 +25,53 @@ class CaptureTest(unittest.TestCase):
     def frame(self):
         for size in (20, 103424):
             self.send(ev="bulk", len=size, pipe=2, data="private", saved="private.png")
+
+    def report(self, prefix):
+        data = bytes.fromhex(prefix).ljust(12, b"\0")
+        self.send(ev="write", dev="hid:3008", data=data.hex(" "), len=64)
+
+    def slot_frame(self, show="38 01 04 00"):
+        # First slot from #62, including its nonzero start page.
+        for cmd in ("32 02 00", "32 02 00", "32 01 00 01 8d 03 65 00 01", "36 01 00"):
+            self.report(cmd)
+        self.frame()
+        self.report("36 02")
+        self.report(show)
+
+    def test_slot_frames_and_explicit_flash_commands_are_distinct(self):
+        self.slot_frame()
+        self.report("32 04")
+        self.report("32 05")
+        self.slot_frame("38 01 04 01")
+        self.assertEqual(self.trace.export(self.path), 0)
+        result = "\n".join(summarize(read_trace(self.path)))
+        self.assertIn("Matching Z53 slot sequences: 1. Unmatched: 1.", result)
+        self.assertIn("Slot setup (32 01): 2. Slot delete (32 02): 4.", result)
+        self.assertIn("Flash splash save (32 04): 1. Flash delete (32 05): 1.", result)
+
+    def test_incomplete_or_interrupted_frames_stay_unmatched(self):
+        self.frame()
+        self.slot_frame()
+        self.assertEqual(self.trace.export(self.path), 0)
+        events = list(read_trace(self.path))
+        events.insert(-2, bytes.fromhex("36 03"))
+        self.assertIn("Matching Z53 slot sequences: 0. Unmatched: 2.", summarize(events)[0])
+
+    def test_inspector_rejects_unexpected_zip_contents(self):
+        with zipfile.ZipFile(self.path, "w") as archive:
+            archive.writestr("cam.jsonl", "")
+            archive.writestr("frame.bin", "pixels")
+        with self.assertRaises(ValueError):
+            list(read_trace(self.path))
+
+    def test_inspector_rejects_empty_oversized_and_truncated_data(self):
+        short = dict(ev="write", dev="hid:3008", len=64, data="32 04")
+        for content in ("", " " * 513, json.dumps(short)):
+            with self.subTest(length=len(content)):
+                with zipfile.ZipFile(self.path, "w") as archive:
+                    archive.writestr("cam.jsonl", content)
+                with self.assertRaises(ValueError):
+                    list(read_trace(self.path))
 
     def test_frames_without_hid_are_incomplete(self):
         for _ in range(49):

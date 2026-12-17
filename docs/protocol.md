@@ -118,7 +118,15 @@ Slots run from `00` through `0f`, then `00` through `0e`. The same slot reused t
 
 An alternative that reuses a filled slot has its own problems. Nexus reports that the Z3 acknowledges the write but never shows the new image. A [Z73 owner using OpenKraken 0.4.1](https://github.com/davidboulay/OpenKraken/issues/8) reported repeated slot setup failures and reconnects on firmware 5.11.0 with its optimized stream. Static uploads still worked.
 
-[Nexus describes the slots as flash-backed](https://github.com/hello-nexus/nexus-service/blob/88c96ba10ed1f161f41670c3b559f891abc3133c/src/Peripherals/Nzxt/KrakenProtocol.cs#L41-L43). Neither the USB traffic nor the return to liquid temperature after power loss identifies the physical storage on a Z53. camless does not replay these writes. Revisit this if a Z3 trace shows direct transfers without slot operations, or a hardware or firmware source establishes that the entire sequence avoids flash.
+#### Image slots and the flash splash screen
+
+The LCD reply parser in NZXT CAM [4.8.0](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.8.0/NZXT.CAM.installer.yaml) and [4.76.9](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.76.9/NZXT.CAM.installer.yaml) distinguishes slot operations from saving a splash image. In both versions of `index.node`, report `33` dispatches on byte 1. Subcommands `01`, `02` and `03` are setup, delete and move. Subcommands `04` and `05` are save to splash flash and delete flash. The corresponding request family is `32`. The two display modes `FlashSavedGraphic` and `MemoryBucket` are also distinct.
+
+The beta recorder keeps all `32` subcommands. The Z53 trace has **31 setups, 62 slot deletions and zero explicit splash saves or flash deletions**. To check a diagnostic ZIP without connecting to a cooler, run `python -B tools/capture/inspect_z3.py path/to/kraken-z3-example.zip`. Unmatched payloads need manual inspection. The diagnostic only records selected commands, so it cannot establish that an unfamiliar transfer is safe.
+
+The [Z63 cold start](https://github.com/liquidctl/collected-device-data/tree/eec3d02607fa9d399678e5fd466981bf6b5db1f3/NZXT%20Kraken%20Z63/02%20-%20capture%20initialization%20-%20inglor) on firmware 5.0.0 shows all 16 slots empty before the first upload. [Three other Z63 launches](https://github.com/liquidctl/collected-device-data/tree/eec3d02607fa9d399678e5fd466981bf6b5db1f3/NZXT%20Kraken%20Z63/03%20-%20additional%20captures%20-%20astowe1080) show occupied slots. In all four captures the LCD info reply (`31 01`) reports usable memory of 24320 at bytes 15..18 and a separate maximum flash size of 255 at bytes 27..28 (little endian, offsets from the report ID). These are different devices from the Z53 in #62.
+
+[Nexus describes the slots as flash-backed](https://github.com/hello-nexus/nexus-service/blob/88c96ba10ed1f161f41670c3b559f891abc3133c/src/Peripherals/Nzxt/KrakenProtocol.cs#L41-L43). A separate splash command and an empty slot table after power loss still leave open how the firmware stores slot data. camless does not replay these writes. Revisit this if a Z3 trace shows direct transfers without slot operations, or a hardware or firmware source establishes that the entire sequence avoids flash.
 
 ## Kraken X2 and M22
 
