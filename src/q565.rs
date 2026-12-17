@@ -141,6 +141,13 @@ pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
 }
 
+/// Expand one RGB565 pixel to full-range RGB by repeating the high bits.
+#[inline]
+pub fn rgb888(p: u16) -> [u8; 3] {
+    let (r, g, b) = ((p >> 11) as u8, (p >> 5 & 63) as u8, (p & 31) as u8);
+    [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
+}
+
 /// RGBA bytes to RGB565.
 pub fn rgb565_from_rgba(rgba: &[u8]) -> Vec<u16> {
     rgba.chunks_exact(4).map(|px| rgb565(px[0], px[1], px[2])).collect()

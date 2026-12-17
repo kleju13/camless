@@ -147,6 +147,7 @@ camless run [config]         apply config and run curves (--verbose, --demo, --f
 camless lcd liquid           restore the LCD's built-in liquid temperature screen
 camless lcd test [seconds]   stream a test pattern to the LCD (default 20 s)
 camless lcd page URL         render a web page at LCD size and save a PNG (-o FILE, --for SECONDS)
+camless lcd page URL --z3    preview the 320x320 Z3 palette in a PNG without sending anything to the LCD
 ```
 
 `camless run --demo` runs with a simulated cooler and hub without touching any USB device.

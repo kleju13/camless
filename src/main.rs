@@ -14,6 +14,7 @@ mod scan;
 mod sensors;
 mod state;
 mod web;
+mod z3;
 
 use anyhow::{bail, Context, Result};
 use camless_core::cam_import;
@@ -61,6 +62,7 @@ Options:
   -o FILE                      import-cam: write to FILE instead of stdout;
                                lcd page: the PNG (default lcd-page.png)
   --for SECONDS                lcd page: how long to render (default 6)
+  --z3                         lcd page: preview the 320x320 Z3 palette on disk only
 
 {NOTES}";
 
@@ -147,6 +149,11 @@ fn main() -> Result<()> {
         }
         out
     };
+    if flag("--z3")
+        && !(args.first().map(String::as_str) == Some("lcd") && positional.first() == Some(&"page"))
+    {
+        bail!("--z3 is only for camless lcd page URL");
+    }
     let config_path = || positional.first().map(PathBuf::from).unwrap_or_else(config::default_path);
     match args.first().map(String::as_str) {
         Some("status") => status(&config_path()),
@@ -182,7 +189,12 @@ fn main() -> Result<()> {
             let url = positional.get(1).context("lcd page takes a URL")?;
             let secs = option("--for").map(|s| s.parse()).transpose().context("--for takes seconds")?;
             let out = option("-o").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("lcd-page.png"));
-            lcd_page(url, &out, Duration::from_secs(secs.unwrap_or(6)))
+            lcd_page(
+                url,
+                &out,
+                Duration::from_secs(secs.unwrap_or(6)),
+                flag("--z3"),
+            )
         }
         Some("lcd") if positional.first() == Some(&"test") => {
             let secs = positional.get(1).map(|s| s.parse()).transpose().context("lcd test takes seconds")?;
@@ -559,7 +571,7 @@ fn fps_watch(duration: Duration) -> Result<()> {
 
 /// Renders `url` as the LCD would show it, with this machine's sensor readings, and
 /// saves the last frame after it went through the LCD's 16-bit encoding.
-fn lcd_page(url: &str, out: &Path, duration: Duration) -> Result<()> {
+fn lcd_page(url: &str, out: &Path, duration: Duration, z3_preview: bool) -> Result<()> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         bail!("{url} is not an http or https URL");
     }
@@ -571,8 +583,19 @@ fn lcd_page(url: &str, out: &Path, duration: Duration) -> Result<()> {
         ..Default::default()
     };
     let (tx, rx) = mpsc::sync_channel(4);
-    let page = web::Page { url: url.into(), fps: 10, width: 640, height: 640, round: true };
-    eprintln!("rendering {} at 640×640 for {} s", web::lcd_url(url), duration.as_secs());
+    let side = if z3_preview { z3::SIDE } else { 640 };
+    let page = web::Page {
+        url: url.into(),
+        fps: 10,
+        width: side,
+        height: side,
+        round: true,
+    };
+    eprintln!(
+        "rendering {} at {side}×{side} for {} s",
+        web::lcd_url(url),
+        duration.as_secs()
+    );
     let renderer = web::Renderer::start("preview", page, Arc::new(Mutex::new(snapshot)), tx);
     let until = Instant::now() + duration;
     let (mut last, mut frames) = (None, 0);
@@ -588,13 +611,12 @@ fn lcd_page(url: &str, out: &Path, duration: Duration) -> Result<()> {
         bail!("no frame in {} s{}", duration.as_secs(), state.error.map(|e| format!(": {e}")).unwrap_or_default());
     };
     let (w, h, pixels) = q565::decode(&q565).context("decoding the last frame")?;
-    let rgb: Vec<u8> = pixels
-        .iter()
-        .flat_map(|&p| {
-            let (r, g, b) = ((p >> 11) as u8, (p >> 5 & 0x3f) as u8, (p & 0x1f) as u8);
-            [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
-        })
-        .collect();
+    let rgb = if z3_preview {
+        anyhow::ensure!((w, h) == (side, side), "unexpected Z3 preview dimensions");
+        z3::preview(&pixels)?
+    } else {
+        pixels.into_iter().flat_map(q565::rgb888).collect()
+    };
     let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(out)?), w.into(), h.into());
     enc.set_color(png::ColorType::Rgb);
     enc.write_header()?.write_image_data(&rgb)?;

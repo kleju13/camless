@@ -152,6 +152,8 @@ For Claude Desktop (`claude_desktop_config.json`):
 - Appends `?kraken=1` to the URL, injects `window.nzxt.v1` (`width`, `height`, `shape`, `targetFps`) and calls `window.nzxt.v1.onMonitoringDataUpdate` every second.
 - Streams frames at up to `fps` (refreshing static pages once per second). If loading fails, falls back to liquid temperature and retries every 10 seconds. Test a page without hardware via `camless lcd page URL`.
 
+For a [Kraken Z3 preview](protocol.md#z53-web-display), run `camless lcd page URL --z3 -o z3.png`. This renders the page at 320×320 and limits it to 255 visible colors. Web streaming on the Z3 remains disabled.
+
 ### Browser isolation and debugging pipes
 
 camless communicates with the browser over inherited pipes (`--remote-debugging-pipe`, `--remote-debugging-io-pipes` on Windows) rather than an open `127.0.0.1` DevTools port. Its headless window is placed off-screen.
