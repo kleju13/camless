@@ -2,6 +2,11 @@
 
 # camless
 
+[![Latest release](https://img.shields.io/github/v/release/kleju13/camless)](https://github.com/kleju13/camless/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/kleju13/camless/ci.yml?branch=main&label=CI)](https://github.com/kleju13/camless/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/kleju13/camless)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/kleju13)
+
 A lightweight replacement for NZXT CAM. It controls fan and pump curves, lighting and the Kraken LCD in two native binaries (about 6 MB total, compared to CAM's ~500 MB Electron install).
 
 **[Project page](https://kleju.dev/camless.html?lang=en)**: background on camless and KrakenDial, plus CPU usage benchmarks against CAM.
@@ -106,7 +111,9 @@ Device protocol knowledge comes primarily from [liquidctl](https://github.com/li
 
 ## Support
 
-camless is free and open source under AGPL-3.0, with no paywalls or locked features. If it's useful to you and you want to support ongoing development, you can leave a one-time tip on [Ko-fi](https://ko-fi.com/kleju13).
+camless is free and open source under AGPL-3.0, with no paywalls or locked features. If it's useful to you and you want to support ongoing development, you can leave a one-time tip on Ko-fi:
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kleju13)
 
 ## License
 
