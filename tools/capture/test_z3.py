@@ -30,12 +30,17 @@ class CaptureTest(unittest.TestCase):
         data = bytes.fromhex(prefix).ljust(12, b"\0")
         self.send(ev="write", dev="hid:3008", data=data.hex(" "), len=64)
 
+    def reply(self, report, fields="01", size=64, dev="hid:3008", **extra):
+        self.send(ev="read", dev=dev, report=report, fields=fields, len=size, **extra)
+
     def slot_frame(self, show="38 01 04 00"):
         # First slot from #62, including its nonzero start page.
         for cmd in ("32 02 00", "32 02 00", "32 01 00 01 8d 03 65 00 01", "36 01 00"):
             self.report(cmd)
+        self.reply("37 01")
         self.frame()
         self.report("36 02")
+        self.reply("37 02")
         self.report(show)
 
     def test_slot_frames_and_explicit_flash_commands_are_distinct(self):
@@ -48,13 +53,14 @@ class CaptureTest(unittest.TestCase):
         self.assertIn("Matching Z53 slot sequences: 1. Unmatched: 1.", result)
         self.assertIn("Slot setup (32 01): 2. Slot delete (32 02): 4.", result)
         self.assertIn("Flash splash save (32 04): 1. Flash delete (32 05): 1.", result)
+        self.assertIn("Reply 37 02, byte 14 = 01: 2", result)
 
     def test_incomplete_or_interrupted_frames_stay_unmatched(self):
         self.frame()
         self.slot_frame()
         self.assertEqual(self.trace.export(self.path), 0)
         events = list(read_trace(self.path))
-        events.insert(-2, bytes.fromhex("36 03"))
+        events.insert(-3, bytes.fromhex("36 03"))
         self.assertIn("Matching Z53 slot sequences: 0. Unmatched: 2.", summarize(events)[0])
 
     def test_inspector_rejects_unexpected_zip_contents(self):
@@ -95,6 +101,7 @@ class CaptureTest(unittest.TestCase):
         self.write("36 01 01")
         self.frame()
         self.write("36 02")
+        self.reply("37 02", data="private")
         self.send(ev="read", dev="hid:3008", data="private", len=7)
         self.send(ev="bulk", pipe=3, len=1024)
         self.assertEqual(self.trace.export(self.path), 0)
@@ -103,8 +110,50 @@ class CaptureTest(unittest.TestCase):
             content = z.read("cam.jsonl")
         self.assertNotIn(b"private", content)
         rows = [json.loads(line) for line in content.splitlines()]
-        self.assertEqual([r["ev"] for r in rows], ["write", "bulk", "bulk", "write"])
-        self.assertEqual([r.get("data") for r in rows], ["36 01 01", None, None, "36 02"])
+        self.assertEqual([r["ev"] for r in rows], ["write", "bulk", "bulk", "write", "read"])
+        self.assertEqual([r.get("data") for r in rows], ["36 01 01", None, None, "36 02", None])
+
+    def test_only_selected_reply_fields_survive(self):
+        self.reply("31 01", "00")
+        self.reply("31 03", "04 0b")
+        self.reply("31 03", "02")
+        self.reply("31 04", "00 01 02 8d 03 65 00 01 01")
+        self.reply("33 02", "09", dev="hid:3008&mi_01")
+        self.reply("75 01", "", data="private", t=self.trace.epoch_ms + 53)
+        self.reply("33 01", "05")
+        self.reply("39 01", "11")
+        self.reply("ff 00", "32 02")
+        self.assertEqual(self.trace.rows[5], dict(ms=53, ev="read", dev="hid:3008", len=64, report="75 01", fields=""))
+        self.assertEqual(len(self.trace.rows), 9)
+        for report, fields, size in [
+                ("31 01", "01", 29), ("31 03", "04", 64), ("31 03", "02 ff", 64),
+                ("31 04", "00 01 02 8d 03 65 00 01 01", 22), ("33 01", "ff", 14),
+                ("37 02", "01", 66), ("39 01", "zz", 64), ("75 02", "ff", 64),
+                ("ff 00", "72 01", 64), ("ff 00", "32 01", 15), ("ff zz", "32 01", 64),
+                ("33 04", "01", 64), ("37 02", "01" * 64, 64), ("37 02", None, 64)]:
+            self.reply(report, fields, size)
+        self.reply("37 01", dev="hid:3012")
+        self.assertEqual(len(self.trace.rows), 9)
+
+    def test_transfer_needs_a_reply_in_context(self):
+        self.reply("37 01")
+        self.report("36 01 00")
+        self.reply("75 02", "")
+        self.frame()
+        self.report("36 02")
+        self.reply("39 01")
+        self.assertEqual(self.trace.export(self.path), 8)
+        self.assertFalse(self.path.exists())
+        self.reply("37 02", "10")  # Keep a refusal as evidence too.
+        self.assertEqual(self.trace.export(self.path), 0)
+        self.assertIn("Reply 37 02, byte 14 = 10: 1", summarize(read_trace(self.path)))
+
+    def test_single_delete_and_legacy_write_only_zip(self):
+        self.slot_frame()
+        rows = [r for r in self.trace.rows[1:] if r["ev"] != "read"]
+        with zipfile.ZipFile(self.path, "w") as archive:
+            archive.writestr("cam.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+        self.assertIn("Matching Z53 slot sequences: 1. Unmatched: 0.", summarize(read_trace(self.path))[0])
 
     def test_commands_in_gaps_between_frames_are_not_pairs(self):
         self.frame()

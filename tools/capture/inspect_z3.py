@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import zipfile
 
+from z3 import reply_fields
+
 
 def read_trace(path):
     # The beta recorder writes at most 8192 small JSON lines. Never extract files.
@@ -30,6 +32,11 @@ def read_trace(path):
                     raise ValueError("invalid event length")
                 if row.get("ev") == "bulk" and row.get("pipe") == 2 and (size == 20 or 1000 < size <= 4194304):
                     yield size
+                elif row.get("ev") == "read" and row.get("dev") == "hid:3008":
+                    reply = reply_fields(row)
+                    if reply is None:
+                        raise ValueError("invalid reply fields")
+                    yield reply
                 elif row.get("ev") == "write" and row.get("dev") == "hid:3008" and 2 <= size <= 65:
                     data = bytes.fromhex(row["data"])
                     if len(data) != min(size, 12):
@@ -40,16 +47,18 @@ def read_trace(path):
 
 
 def z53_slot(events):
-    # One uninterrupted sequence as recorded in #62. Offsets vary by slot.
-    if len(events) != 8:
+    # One preparation delete on an empty slot, two deletes on reuse in #62.
+    if len(events) < 7:
         return None
-    delete, repeat, setup, start, header, pixels, end, show = events
-    if not all(isinstance(c, bytes) and len(c) == 12 for c in (delete, repeat, setup, start, end, show)):
+    delete, setup, start, header, pixels, end, show = events[-7:]
+    if not all(isinstance(c, bytes) and len(c) == 12 for c in (delete, setup, start, end, show)):
         return None
     slot = setup[2]
     if slot >= 16 or (header, pixels) != (20, 103424):
         return None
-    if delete != repeat or delete != bytes([0x32, 2, slot]) + bytes(9):
+    if delete != bytes([0x32, 2, slot]) + bytes(9):
+        return None
+    if len(events) == 8 and isinstance(events[0], bytes) and events[0].startswith(b"\x32\x02") and events[0] != delete:
         return None
     if setup[:4] != bytes([0x32, 1, slot, slot + 1]) or setup[6:] != b"\x65\x00\x01" + bytes(3):
         return None
@@ -60,17 +69,25 @@ def z53_slot(events):
 
 def summarize(events):
     events = list(events)
+    replies = [e for e in events if isinstance(e, dict)]
+    events = [e for e in events if not isinstance(e, dict)]
     counts = Counter(int.from_bytes(e[:2], "big") for e in events if isinstance(e, bytes))
     frames = [i for i, e in enumerate(events) if isinstance(e, int) and e > 1000]
-    slots = [z53_slot(events[i - 5:i + 3]) if i >= 5 else None for i in frames]
+    slots = [z53_slot(events[max(0, i - 5):i + 3]) if i >= 4 and i + 2 < len(events) else None for i in frames]
     matched = len(frames) - slots.count(None)
-    return [
+    result = [
         f"Bulk payloads: {len(frames)}. Matching Z53 slot sequences: {matched}. Unmatched: {len(frames) - matched}.",
         "Slots in payload order (? = unmatched): " + " ".join("?" if n is None else str(n) for n in slots),
         f"Slot setup (32 01): {counts[0x3201]}. Slot delete (32 02): {counts[0x3202]}.",
         f"Flash splash save (32 04): {counts[0x3204]}. Flash delete (32 05): {counts[0x3205]}.",
         "Counts cover observed commands only. They cannot establish whether slots use flash.",
     ]
+    if replies:
+        reports = Counter(r["report"] for r in replies)
+        statuses = Counter((r["report"], r["fields"]) for r in replies if r["report"][:2] in ("33", "37", "39"))
+        result.append("Reports seen: " + ", ".join(f"{key} x{n}" for key, n in sorted(reports.items())))
+        result.extend(f"Reply {key}, byte 14 = {status}: {n}" for (key, status), n in sorted(statuses.items()))
+    return result
 
 
 if __name__ == "__main__":

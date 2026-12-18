@@ -60,7 +60,9 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ### Check Kraken Z3 LCD memory
 
-For [#62](https://github.com/kleju13/camless/issues/62) on Windows beta 0.6.3-beta.4, use **Settings → Devices → Check LCD memory** with one Kraken Z3 on firmware 5.11.0. Keep the local API enabled and run the window as a regular user. The check reads the table of 16 image slots without sending images or changing slots. It runs in the service, with no recorder download.
+The [Z53 memory check in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7839818384) is complete. For the new recording, skip to [Kraken Z3 display](#kraken-z3-display-in-the-windows-beta).
+
+To check memory separately, use **Settings → Devices → Check LCD memory** with one Kraken Z3 on firmware 5.11.0 in the Windows beta. Keep the local API enabled and run the window as a regular user. The check reads the table of 16 image slots without sending images or changing slots. It runs in the service, with no recorder download.
 
 1. Disable automatic startup for NZXT CAM. Keep the PC idle and close other fan control apps. If camless is running, choose **Settings → Service → Stop** before opening CAM. This pauses software curves. Show KrakenDial in CAM for 30 seconds. Quit CAM from the tray, start the camless service again and check the fan speeds.
 2. Click **Check LCD memory → Save first reading**. If you see an error, choose **Copy error**, review the text and share it in the issue. Stop here. If you get a ZIP right away, all slots were empty. Skip to step 4. Only power off if the app says **First reading saved**.
@@ -71,14 +73,14 @@ The [protocol notes](docs/protocol.md#z3-firmware-and-the-read-only-memory-check
 
 ### Kraken Z3 display in the Windows beta
 
-We already have a [Z53 recording on firmware 5.11.0](docs/protocol.md#z53-web-display) for [#62](https://github.com/kleju13/camless/issues/62). No repeat is needed. If asked to record a different setup, use the built-in diagnostic with one connected Z53, Z63 or Z73. It requires the desktop beta, the local API and NZXT CAM in its default Program Files folder. Run both windows as a regular user.
+Beta 0.6.3-beta.5 adds the cooler's replies to the [Z53 recording](docs/protocol.md#z53-web-display) for [#62](https://github.com/kleju13/camless/issues/62). No LCD memory check or power cycle is needed. Use one connected Z53, Z63 or Z73, the Windows desktop beta with the local API enabled and NZXT CAM in its default Program Files folder. Run both windows as a regular user.
 
 1. Quit CAM from the tray. Leave the PC idle and close other fan control apps.
 2. In camless, open **Settings → Devices → Capture NZXT CAM**. Review the prompt and choose **Download and record**. The app downloads temporary Python and Frida runtimes (about 75 MB), verifies both SHA-256 hashes and prepares the recorder before stopping the service. Software curves pause. CAM can change cooling and lighting.
-3. When CAM opens, show a web page on the LCD for about 30 seconds. Quit CAM from its tray icon. Recording stops after at most 90 seconds, but camless waits for CAM to exit before restarting the service. Check **Settings → Service** and the fan speeds afterwards.
-4. Open **Settings → Profiles and backup → Config folder**. Review `cam.jsonl` in the new `kraken-z3-*.zip` before sharing it. It contains relative times, selected Z3 display command prefixes and transfer lengths. No images are saved or uploaded. If the app reports missing commands or frames, share that message instead.
+3. When CAM opens, show KrakenDial or another updating web page on the LCD for about 30 seconds. Quit CAM from its tray icon. Recording stops after at most 90 seconds, but camless waits for CAM to exit before restarting the service. Check **Settings → Service** and the fan speeds afterwards.
+4. Open **Settings → Profiles and backup → Config folder → Open folder**. Review `cam.jsonl` in the new `kraken-z3-*.zip` before sharing it. It contains relative times, selected Z3 display commands and replies, transfer lengths and the timing of sensor reports. It excludes device identifiers, sensor readings and images. Nothing is uploaded automatically. If the app reports a problem, share that message instead.
 
-The recorder observes CAM through Frida. A trace can still miss a handle opened before the recorder attaches. A successful export means transfer commands and frame activity were seen together. It does not show whether the screen uses flash.
+The recorder observes CAM through Frida. It can miss a handle opened before it attaches. Export requires a frame with nearby transfer commands and at least one corresponding transfer reply. A reply can report an error. The recording cannot establish whether the cooler writes to flash.
 
 ### Manual developer capture
 

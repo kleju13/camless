@@ -4348,8 +4348,8 @@
   function captureRow() {
     const start = button('Capture NZXT CAM', { small: true, onClick: async () => {
       const ok = await confirmBox({
-        title: 'Record Kraken Z3 display commands?',
-        text: 'Quit NZXT CAM from its tray icon first. Keep the PC idle.<br><br>camless downloads temporary copies of Python and Frida (75 MB) from python.org and PyPI and verifies both. Frida observes USB calls inside NZXT CAM.<br><br>The camless service stops and its software curves pause. CAM opens and can change cooling and lighting. Show a web page on the LCD for 30 seconds, then quit CAM from the tray so camless can resume.<br><br>Recording ends after 90 seconds. The local ZIP contains Z3 display commands, transfer sizes and relative times. No pictures are saved. Nothing is uploaded.',
+        title: 'Record CAM commands and Kraken Z3 replies?',
+        text: 'Quit NZXT CAM from its tray icon first. Keep the PC idle.<br><br>camless downloads temporary copies of Python and Frida (75 MB) from python.org and PyPI and verifies both. Frida observes USB calls inside NZXT CAM.<br><br>The camless service stops and its software curves pause. CAM opens and can change cooling and lighting. Show a web page on the LCD for 30 seconds, then quit CAM from the tray so camless can resume.<br><br>Recording ends after 90 seconds. The local ZIP contains display commands, selected reply fields, transfer sizes and timing, including when sensor reports arrive. It excludes pictures, sensor readings and device identifiers. Nothing is uploaded.',
         ok: 'Download and record',
       });
       if (ok) await act('capture/start', {});

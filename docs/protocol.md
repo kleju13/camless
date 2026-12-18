@@ -118,6 +118,23 @@ Slots run from `00` through `0f`, then `00` through `0e`. The same slot reused t
 
 An alternative that reuses a filled slot has its own problems. Nexus reports that the Z3 acknowledges the write but never shows the new image. A [Z73 owner using OpenKraken 0.4.1](https://github.com/davidboulay/OpenKraken/issues/8) reported repeated slot setup failures and reconnects on firmware 5.11.0 with its optimized stream. Static uploads still worked.
 
+#### Capturing the replies
+
+The [Windows beta.5 recorder](../CONTRIBUTING.md#kraken-z3-display-in-the-windows-beta) observes CAM with the camless service stopped. It records completed HID reads from the Z3, including overlapped reads completed through `GetOverlappedResult` or `GetOverlappedResultEx`. Other completion paths may be missed. Times are relative to the recorder start and describe host observations. They do not measure write latency inside the cooler.
+
+Each `read` row has the two-byte `report` header and the following hex `fields`. Offsets include the report ID. Bytes 2..13 identify the device and never enter a recording. The recorder skips bulk payloads and keeps their lengths.
+
+| Report | Fields kept |
+|---|---|
+| `31 01` | Busy flag at 29 |
+| `31 03` | Display mode at 14 and, for mode 4, slot at 15 |
+| `31 04` | Slot metadata at 14..22, as below |
+| `33 01`, `33 02`, `37 01`, `37 02`, `39 01` | Status at 14 |
+| `ff xx` | Echoed command at 14..15 for LCD families `30`, `32`, `36` and `38` |
+| `75 01`, `75 02` | Header only, to see when telemetry interrupts a sequence |
+
+The Z53 recording has `30 03` after the slot queries. The CAM 4.76.9 reply parser reads the active slot for display mode 4. This identifies the displayed slot. It cannot tell us which app created it. The interpretation still needs confirmation on firmware 5.11.0. Run `python -B tools/capture/inspect_z3.py recording.zip` to count replies separately from the outgoing sequence. Test offline with `python -B tools/capture/test_z3.py` and `node tools/capture/test_z3_agent.js`.
+
 #### Image slots and the flash splash screen
 
 The LCD reply parser in NZXT CAM [4.8.0](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.8.0/NZXT.CAM.installer.yaml) and [4.76.9](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.76.9/NZXT.CAM.installer.yaml) distinguishes slot operations from saving a splash image. In both versions of `index.node`, report `33` dispatches on byte 1. Subcommands `01`, `02` and `03` are setup, delete and move. Subcommands `04` and `05` are save to splash flash and delete flash. The corresponding request family is `32`. The two display modes `FlashSavedGraphic` and `MemoryBucket` are also distinct.
@@ -125,6 +142,8 @@ The LCD reply parser in NZXT CAM [4.8.0](https://github.com/microsoft/winget-pkg
 The beta recorder keeps all `32` subcommands. The Z53 trace has **31 setups, 62 slot deletions and zero explicit splash saves or flash deletions**. To check a diagnostic ZIP without connecting to a cooler, run `python -B tools/capture/inspect_z3.py path/to/kraken-z3-example.zip`. Unmatched payloads need manual inspection. The diagnostic only records selected commands, so it cannot establish that an unfamiliar transfer is safe.
 
 The [Z63 cold start](https://github.com/liquidctl/collected-device-data/tree/eec3d02607fa9d399678e5fd466981bf6b5db1f3/NZXT%20Kraken%20Z63/02%20-%20capture%20initialization%20-%20inglor) on firmware 5.0.0 shows all 16 slots empty before the first upload. [Three other Z63 launches](https://github.com/liquidctl/collected-device-data/tree/eec3d02607fa9d399678e5fd466981bf6b5db1f3/NZXT%20Kraken%20Z63/03%20-%20additional%20captures%20-%20astowe1080) show occupied slots. In all four captures the LCD info reply (`31 01`) reports usable memory of 24320 at bytes 15..18 and a separate maximum flash size of 255 at bytes 27..28 (little endian, offsets from the report ID). These are different devices from the Z53 in #62.
+
+Reconstructing the table from those four captures accounts for all 44 setups. Each picked the first free slot and the lowest free contiguous range large enough for the payload rounded up to KiB, excluding the 20-byte header. All 16 initially empty slots had one delete before setup. All 28 occupied slots had two, consistent with freeing space and then preparing the target. Each transfer had a `37 01` and a `37 02` with status `01`. Match the command and subcommand because `75 01` can arrive between a command and its reply.
 
 [Nexus describes the slots as flash-backed](https://github.com/hello-nexus/nexus-service/blob/88c96ba10ed1f161f41670c3b559f891abc3133c/src/Peripherals/Nzxt/KrakenProtocol.cs#L41-L43). For Z3 specifically, the evidence points to live image data in SDRAM.
 
@@ -147,7 +166,9 @@ The [Windows beta check](../CONTRIBUTING.md#check-kraken-z3-lcd-memory) uses onl
 
 The [Z53 owner reported HTTP 409 on the first reading in beta.2](https://github.com/kleju13/camless/issues/62#issuecomment-7829002928). That version hid the underlying error. The Z53 capture confirms the order of the 17 queries but contains no replies. In beta.3 the check clears queued reports, ignores late replies for other slots and retries a missing reply once within the existing 400 ms budget for the whole table. A matching refusal stops the check. Reports must include every field through byte 29 for LCD info and byte 22 for a slot. Trailing HID padding is optional. The error dialog shows the failed step without raw reports or identifiers. The four Z63 recordings above replayed in the expected order, with 0 occupied slots in one and 16 in each of the others.
 
-[The beta.3 error on the Z53](https://github.com/kleju13/camless/issues/62#issuecomment-7835306907) was `connect exactly one Z3`. Both beta.2 and beta.3 checked the connection flag on the driver's cached description. The service sets that flag only on the copy it publishes to the app. A single connected Z3 therefore failed the check before the first LCD query. A simulated Z3 reproduced the error. In beta.4 the service requires a single Z3 and uses its open driver to determine whether it is connected, just as it does when publishing status. The read still needs confirmation on the physical Z53.
+[The beta.3 error on the Z53](https://github.com/kleju13/camless/issues/62#issuecomment-7835306907) was `connect exactly one Z3`. Both beta.2 and beta.3 checked the connection flag on the driver's cached description. The service sets that flag only on the copy it publishes to the app. A single connected Z3 therefore failed the check before the first LCD query. A simulated Z3 reproduced the error. In beta.4 the service requires a single Z3 and uses its open driver to determine whether it is connected, just as it does when publishing status.
+
+The [beta.4 report from the physical Z53](https://github.com/kleju13/camless/issues/62#issuecomment-7839818384) on firmware 5.11.0 shows 16 occupied slots after CAM and zero after the reported power cut. Each slot used 101 KiB. All 31 setup offsets in the earlier capture match this separate snapshot. Computing the address as slot number times 101 KiB would put every slot inside another slot's range in that snapshot.
 
 A matching table after a full power cut warrants investigating persistent storage or reconstruction at startup. A cleared table supports volatile storage but cannot rule out writes followed by invalidation. The app relies on the owner to confirm the power cut and keep CAM from restarting. It cannot read image contents or prove that identical entries still point to the same pictures.
 

@@ -178,6 +178,7 @@ fn record(dir: &Path, cam: &Path, addr: &str, config: &Path, stopped: &mut bool)
                 Some(4) => bail!("The frames had no nearby transfer commands. No ZIP saved."),
                 Some(5) => bail!("Capture limit reached. Try a shorter recording."),
                 Some(7) => bail!("Access denied. Start both apps as a normal user."),
+                Some(8) => bail!("Saw CAM frames but missed the Kraken's transfer replies. No ZIP saved. Share this message instead."),
                 _ => bail!("The recorder failed. No ZIP saved."),
             }
         }
