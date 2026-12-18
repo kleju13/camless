@@ -2,10 +2,10 @@
 
 # camless
 
-[![Latest release](https://img.shields.io/github/v/release/kleju13/camless)](https://github.com/kleju13/camless/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/kleju13/camless/ci.yml?branch=main&label=CI)](https://github.com/kleju13/camless/actions/workflows/ci.yml)
-[![License](https://img.shields.io/github/license/kleju13/camless)](LICENSE)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/kleju13)
+[![Latest release](https://img.shields.io/github/v/release/kleju13/camless?style=for-the-badge&labelColor=0b0b0b&color=262626&logo=github&logoColor=f2efe9)](https://github.com/kleju13/camless/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/kleju13/camless/ci.yml?branch=main&label=CI&style=for-the-badge&labelColor=0b0b0b)](https://github.com/kleju13/camless/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/kleju13/camless?style=for-the-badge&labelColor=0b0b0b&color=262626)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-16a34a?style=for-the-badge&labelColor=0b0b0b&logo=ko-fi&logoColor=4ade80)](https://ko-fi.com/kleju13)
 
 A lightweight replacement for NZXT CAM. It controls fan and pump curves, lighting and the Kraken LCD in two native binaries (about 6 MB total, compared to CAM's ~500 MB Electron install).
 
