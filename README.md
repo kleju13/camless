@@ -104,6 +104,10 @@ Linux runs the same drivers via hidraw and usbfs without root. Differences from 
 
 Device protocol knowledge comes primarily from [liquidctl](https://github.com/liquidctl/liquidctl), the Linux `nzxt-kraken3` and `nzxt-smart2` drivers, and [Nexus](https://github.com/hello-nexus/nexus). Kraken LCD frames use [Q565](https://github.com/seritools/q565) by seritools, with the Kraken Elite streaming protocol captured directly from CAM. Sensor history, game sessions, ETW frame counting and the MCP server were inspired by Nexus. Full per-device credits live in [Protocol notes](docs/protocol.md).
 
+## Support
+
+camless is free and open source under AGPL-3.0, with no paywalls or locked features. If it's useful to you and you want to support ongoing development, you can leave a one-time tip on [Ko-fi](https://ko-fi.com/kleju13).
+
 ## License
 
 Copyright (C) 2026 kleju13 and camless contributors.
