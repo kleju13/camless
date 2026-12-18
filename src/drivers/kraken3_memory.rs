@@ -1,18 +1,24 @@
 //! Read only the Z3 LCD info and slot table. See docs/protocol.md, #62.
 //! Keep all requests here fixed. Neither API accepts arbitrary HID bytes.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use camless_core::status::{Z3Memory, Z3Sample, Z3Slot};
 
 pub(super) fn snapshot(mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Z3Sample> {
-    let info = query(&[0x30, 1])?;
+    let info = query(&[0x30, 1]).context("LCD info")?;
     ensure!(
-        info.len() == 64
-            && info[0..2] == [0x31, 1]
-            && super::kraken_elite_v2::parse_lcd_size(&info) == Some((320, 320))
-            && info[19] == 16,
-        "unexpected Z3 LCD geometry"
+        (30..=64).contains(&info.len()),
+        "LCD info has {} bytes, expected 30 to 64",
+        info.len()
     );
-    ensure!(info[29] == 0, "LCD busy");
+    ensure!(info[..2] == [0x31, 1], "unexpected LCD info header");
+    ensure!(info[29] == 0, "LCD busy (flag {})", info[29]);
+    ensure!(
+        super::kraken_elite_v2::parse_lcd_size(&info) == Some((320, 320)) && info[19] == 16,
+        "unexpected LCD geometry ({}x{}, {} slots)",
+        u16::from_le_bytes([info[20], info[21]]),
+        u16::from_le_bytes([info[22], info[23]]),
+        info[19]
+    );
     ensure!(
         info[2..14].iter().any(|b| *b != 0),
         "missing device identifier"
@@ -25,10 +31,21 @@ pub(super) fn snapshot(mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Resul
     };
     ensure!(memory.usable_kib > 0, "missing LCD memory size");
     for (i, slot) in memory.slots.iter_mut().enumerate() {
-        let r = query(&[0x30, 4, i as u8])?;
+        let r = query(&[0x30, 4, i as u8]).with_context(|| format!("LCD slot {i} of 0..15"))?;
         ensure!(
-            r.len() == 64 && r[..2] == [0x31, 4] && r[2..14] == info[2..14] && r[14] == i as u8,
-            "unexpected reply to LCD slot {i}"
+            (23..=64).contains(&r.len()),
+            "LCD slot {i} has {} bytes, expected 23 to 64",
+            r.len()
+        );
+        ensure!(r[..2] == [0x31, 4], "unexpected header for LCD slot {i}");
+        ensure!(
+            r[2..14] == info[2..14],
+            "device identifier mismatch at LCD slot {i}"
+        );
+        ensure!(
+            r[14] == i as u8,
+            "expected LCD slot {i}, received {}",
+            r[14]
         );
         if r[15..23].iter().all(|&b| b == 0) {
             continue;
@@ -44,7 +61,8 @@ pub(super) fn snapshot(mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Resul
         ensure!(
             entry.size_kib > 0
                 && u32::from(entry.start_kib) + u32::from(entry.size_kib) <= memory.usable_kib,
-            "invalid LCD slot {i}"
+            "invalid LCD slot {i} (start {}, size {}, usable {} KiB, asset {}, status {}, type {}, graphics {})",
+            entry.start_kib, entry.size_kib, memory.usable_kib, entry.asset, entry.status, entry.asset_type, entry.graphics
         );
         *slot = Some(entry);
     }
@@ -128,14 +146,45 @@ mod tests {
             .is_err());
             assert_eq!(n, 4);
         }
-        for len in 0..64 {
-            assert!(snapshot(|cmd| Ok(reply(cmd)[..len].to_vec())).is_err());
-            assert!(snapshot(|cmd| Ok(if cmd.len() == 3 {
-                reply(cmd)[..len].to_vec()
-            } else {
-                reply(cmd)
-            }))
+        for len in (0..30).chain([65]) {
+            assert!(snapshot(|cmd| {
+                let mut r = reply(cmd);
+                r.resize(len, 0);
+                Ok(r)
+            })
             .is_err());
         }
+        for len in (0..23).chain([65]) {
+            assert!(snapshot(|cmd| {
+                let mut r = reply(cmd);
+                if cmd.len() == 3 {
+                    r.resize(len, 0);
+                }
+                Ok(r)
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_complete_fields_without_hid_padding() {
+        let sample =
+            snapshot(|cmd| Ok(reply(cmd)[..if cmd.len() == 3 { 23 } else { 30 }].to_vec()))
+                .unwrap();
+        assert_eq!(sample.memory.slots.iter().flatten().count(), 1);
+        assert_eq!(sample.memory.slots[6].unwrap().size_kib, 400);
+    }
+
+    #[test]
+    fn mismatches_identify_the_step_without_exposing_the_id() {
+        let err = snapshot(|cmd| {
+            let mut r = reply(cmd);
+            if cmd == [0x30, 4, 7] {
+                r[2..14].fill(123);
+            }
+            Ok(r)
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "device identifier mismatch at LCD slot 7");
     }
 }

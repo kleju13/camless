@@ -4296,8 +4296,19 @@
         modal({ title: 'LCD memory report saved', render(body) {
           body.appendChild(h(`<p class="cam-hint cam-lead">${esc(summary)} This check cannot prove whether the cooler writes to flash.<br><br>Review <b>${esc(result.file)}</b> in the config folder before sharing it. Nothing was uploaded.</p>`));
         }, actions: [{ label: 'Done' }, { label: 'Open config folder', primary: true, onClick: () => act('open-folder', {}) }] });
-      } catch (e) { toast(e.message); }
-      finally { busy = false; await S.poll(); refresh(); }
+      } catch (e) {
+        if (step === 'discard') return toast(e.message);
+        const title = step === 'before' ? 'Could not save the first reading' : 'Could not compare LCD memory';
+        modal({ title, render(body) {
+          const pre = h('<pre class="cam-report" tabindex="0"></pre>');
+          pre.textContent = e.message;
+          body.append(pre, h('<p class="cam-hint">No need to power off. Review the error before sharing it.</p>'));
+        }, actions: [{ label: 'Copy error', onClick() {
+          navigator.clipboard.writeText(title + '\n' + e.message)
+            .then(() => toast('Error copied.'), () => toast('Select the error text and copy it manually.'));
+          return false;
+        } }, { label: 'Done', primary: true }] });
+      } finally { busy = false; await S.poll(); refresh(); }
     }
 
     const read = button('Check LCD memory', { small: true, onClick: async () => {

@@ -139,6 +139,46 @@ fn answer(payload: &[u8], r: &[u8]) -> Option<Reply> {
     }
 }
 
+// Only called with the two read-only requests from kraken3_memory::snapshot.
+// The service returns these errors to the UI. Never include a raw report or HID path.
+fn memory_query(
+    cmd: &[u8],
+    end: Instant,
+    mut send: impl FnMut(&[u8]) -> Result<()>,
+    mut read: impl FnMut(&mut [u8], i32) -> Result<usize>,
+) -> Result<Vec<u8>> {
+    let mut buf = [0; hid::REPORT_LEN];
+    let mut stale = None;
+    for attempt in 0..2 {
+        anyhow::ensure!(Instant::now() < end, "400 ms table read limit reached");
+        send(cmd).map_err(|_| anyhow::anyhow!("HID request failed"))?;
+        let until = if attempt == 0 { end.min(Instant::now() + Duration::from_millis(100)) } else { end };
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            let n = read(&mut buf, left.as_millis().max(1) as i32)
+                .map_err(|_| anyhow::anyhow!("HID read failed"))?;
+            if n == 0 {
+                break;
+            }
+            let r = &buf[..n];
+            match answer(cmd, r) {
+                Some(Reply::Refused) => bail!("cooler refused the request"),
+                Some(Reply::Done) => {
+                    if cmd[1] == 4 && n >= 15 && r[14] != cmd[2] {
+                        stale = Some(r[14]);
+                        continue;
+                    }
+                    return Ok(r.to_vec());
+                }
+                _ => continue, // Periodic telemetry or a different command.
+            }
+        }
+    }
+    if let Some(slot) = stale {
+        bail!("no matching reply, received slot {slot}");
+    }
+    bail!("no reply after two requests")
+}
+
 /// The stream a cooler takes on its firmware, as far as its source goes: liquidctl
 /// streams to the Kraken 2023 on firmware 2 only, Nexus to the Elite 2023 from 2 on.
 fn stream_on(kind: &Kind, firmware: Option<(u8, u8, u8)>) -> Stream {
@@ -327,11 +367,15 @@ impl Driver for Kraken3 {
         anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
         // Share the normal HID handle and bound the whole read, including all 16 slots.
         let end = Instant::now() + Duration::from_millis(400);
-        super::kraken3_memory::snapshot(|cmd| {
-            anyhow::ensure!(Instant::now() < end, "LCD memory check timed out");
-            hid::write(&self.hid, cmd)?;
-            hid::read_prefix_within(&self.hid, &[0x31, cmd[1]], end.saturating_duration_since(Instant::now()))
-        })
+        // Drop queued reports left by an earlier check before sending the first request.
+        let mut buf = [0; hid::REPORT_LEN];
+        while self.hid.read_timeout(&mut buf, 0).map_err(|_| anyhow::anyhow!("HID queue read failed"))? > 0 {
+            anyhow::ensure!(Instant::now() < end, "HID queue did not clear in 400 ms");
+        }
+        super::kraken3_memory::snapshot(|cmd| memory_query(cmd, end,
+            |req| hid::write(&self.hid, req),
+            |buf, ms| Ok(self.hid.read_timeout(buf, ms)?),
+        ))
     }
 
     fn describe(&self) -> Device {
@@ -459,6 +503,54 @@ impl Lcd for Kraken3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_read_retries_silence_and_skips_stale_slots() {
+        let mut sent = Vec::new();
+        let mut replies = [vec![], vec![0x75, 2], vec![0x31, 4], vec![0x31, 4]].into_iter();
+        let mut slot = 4;
+        let r = memory_query(&[0x30, 4, 6], Instant::now() + Duration::from_secs(1), |cmd| {
+            sent.push(cmd.to_vec());
+            Ok(())
+        }, |buf, _| {
+            let mut r = replies.next().unwrap();
+            if r.starts_with(&[0x31, 4]) {
+                r.resize(64, 0);
+                slot += 1;
+                r[14] = slot;
+            }
+            buf[..r.len()].copy_from_slice(&r);
+            Ok(r.len())
+        }).unwrap();
+        assert_eq!(sent, [[0x30, 4, 6]; 2]);
+        assert_eq!(r[14], 6);
+    }
+
+    #[test]
+    fn memory_read_limits_retries_and_redacts_hid_errors() {
+        for (case, expected, sends) in [
+            ("silent", "no reply", 2), ("refusal", "cooler refused", 1),
+            ("error", "HID read failed", 1), ("expired", "400 ms", 0),
+        ] {
+            let mut sent = 0;
+            let end = Instant::now() + Duration::from_secs(if case == "expired" { 0 } else { 1 });
+            let err = memory_query(&[0x30, 1], end, |_| { sent += 1; Ok(()) }, |buf, _| {
+                match case {
+                    "silent" => Ok(0),
+                    "refusal" => {
+                        buf[0] = 0xff;
+                        buf[14..16].copy_from_slice(&[0x30, 1]);
+                        Ok(64)
+                    }
+                    "error" => bail!("private path"),
+                    _ => unreachable!(),
+                }
+            }).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!format!("{err:#}").contains("private"));
+            assert_eq!(sent, sends);
+        }
+    }
 
     #[test]
     fn curve_headers_follow_liquidctl_and_linux() {

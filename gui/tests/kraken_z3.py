@@ -9,6 +9,7 @@ def check(page):
     errors, requests = [], []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.set_default_timeout(4000)
+    page.add_init_script("Object.defineProperty(navigator, 'clipboard', {value: {writeText: async t => window.copied = t}})")
     status = deepcopy(STATUS)
     dev = status["devices"][0]
     dev.update(id="kraken-z3#2", name="Kraken Z3", lcd=dict(width=320, height=320, round=True, frames=False))
@@ -22,6 +23,9 @@ def check(page):
         elif path == "/api/capture/memory":
             step = req.request.post_data_json["step"]
             requests.append(step)
+            if requests.count("before") == 1 and step == "before":
+                req.fulfill(status=409, json={"error": "LCD check (409): LCD slot 6: HID read failed <test>"})
+                return
             state["memory_pending"] = step == "before"
             if step == "before":
                 req.fulfill(json={"occupied": 16})
@@ -91,6 +95,14 @@ def check(page):
     assert len(requests) == 2
     read.click()
     page.get_by_role("button", name="Save first reading").click()
+    page.get_by_text("No need to power off.", exact=False).wait_for()
+    page.get_by_role("button", name="Copy error").click()
+    assert page.evaluate("window.copied") == "Could not save the first reading\nLCD check (409): LCD slot 6: HID read failed <test>"
+    assert not page.locator(".cam-report test").count()
+    page.get_by_role("button", name="Done", exact=True).click()
+    assert not page.get_by_role("button", name="Discard", exact=True).count()
+    read.click()
+    page.get_by_role("button", name="Save first reading").click()
     page.get_by_text("16 of 16 slots occupied.", exact=False).wait_for()
     page.get_by_role("button", name="Done", exact=True).click()
     page.reload()
@@ -99,7 +111,7 @@ def check(page):
     page.get_by_role("button", name="I powered off. Compare").click()
     page.get_by_text("kraken-z3-memory-123.zip").wait_for()
     page.get_by_role("button", name="Done", exact=True).click()
-    assert requests[2:] == ["before", "after"]
+    assert requests[2:] == ["before", "before", "after"]
     assert not page.get_by_role("button", name="Discard", exact=True).count()
     assert not errors, errors
 

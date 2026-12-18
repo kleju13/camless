@@ -558,12 +558,13 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             let (reply, result) = std::sync::mpsc::sync_channel(1);
             let deadline = Instant::now() + Duration::from_secs(1);
             if ctx.frames.try_send(Event::Z3Memory { deadline, reply }).is_err() {
-                return write_empty(stream, 503);
+                return write_text(stream, 503, "service could not queue the LCD check");
             }
             match result.recv_timeout(Duration::from_millis(1500)) {
                 Ok(Ok(sample)) => respond_json(stream, &sample),
-                Ok(Err(_)) => write_text(stream, 409, "could not read the complete LCD slot table"),
-                Err(_) => write_empty(stream, 503),
+                // Z3 errors contain the failed step and metadata, never raw HID data.
+                Ok(Err(e)) => write_text(stream, 409, &format!("{e:#}")),
+                Err(_) => write_text(stream, 503, "service did not finish the LCD check in time"),
             }
         }
         ("POST", "/v1/board/scan") => {
@@ -1004,10 +1005,14 @@ mod tests {
         std::thread::scope(|s| {
             let worker = s.spawn(|| post("application/json", "{}"));
             let Event::Z3Memory { reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
-            reply.send(Err(anyhow::anyhow!("no hardware"))).unwrap();
-            assert_eq!(worker.join().unwrap().0, 409);
+            reply.send(Err(anyhow::anyhow!("HID read failed").context("LCD slot 6"))).unwrap();
+            let (code, _, body) = worker.join().unwrap();
+            assert_eq!(code, 409);
+            assert_eq!(body, "LCD slot 6: HID read failed");
         });
-        assert_eq!(post("application/json", "{}").0, 409);
+        let (code, _, body) = post("application/json", "{}");
+        assert_eq!(code, 409);
+        assert!(body.contains("five seconds"));
         assert!(rx.try_recv().is_err());
         stop.store(true, Ordering::SeqCst);
     }

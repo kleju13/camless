@@ -336,7 +336,8 @@ impl Daemon {
     fn z3_memory(&mut self) -> anyhow::Result<camless_core::status::Z3Sample> {
         anyhow::ensure!(self.scan.is_none(), "fan scan running");
         let running = drivers::vendor::running_processes();
-        anyhow::ensure!(!running.is_empty() && !running.contains("nzxt cam.exe"), "close CAM first");
+        anyhow::ensure!(!running.is_empty(), "service could not check whether CAM is running");
+        anyhow::ensure!(!running.contains("nzxt cam.exe"), "quit NZXT CAM from the tray first");
         let mut found = self.slots.iter_mut().filter(|s| s.found.model.slug == drivers::kraken3::Z3.slug);
         let Some(slot) = found.next() else { anyhow::bail!("no Z3") };
         anyhow::ensure!(found.next().is_none() && slot.info.connected, "connect exactly one Z3");

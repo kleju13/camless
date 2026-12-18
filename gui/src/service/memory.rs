@@ -50,8 +50,7 @@ pub fn check(config: &Path, step: Step) -> Result<Value> {
     }
     let addr = api_addr(config).context("Enable the local API first.")?;
     capture::check_device(&addr, config)?;
-    let result = client::post_json(&addr, "/v1/lcd/z3-memory", "{}")
-        .context("Could not read all 16 slots. Check the service version, close CAM and wait five seconds before retrying.")?;
+    let result = client::post_json(&addr, "/v1/lcd/z3-memory", "{}")?;
     ensure!(
         !capture::processes()?.0,
         "CAM started during the read. Discard this test and start over."
