@@ -318,7 +318,7 @@ impl Daemon {
                         match ev {
                             Event::Z3Memory { deadline, reply } => {
                                 if Instant::now() < deadline {
-                                    let _ = reply.send(self.z3_memory());
+                                    let _ = reply.send(self.z3_memory(&drivers::vendor::running_processes()));
                                 }
                             }
                             Event::Frame { device, q565 } => self.frame(&device, &q565, false),
@@ -333,14 +333,14 @@ impl Daemon {
         self.shutdown();
     }
 
-    fn z3_memory(&mut self) -> anyhow::Result<camless_core::status::Z3Sample> {
+    fn z3_memory(&mut self, running: &HashSet<String>) -> anyhow::Result<camless_core::status::Z3Sample> {
         anyhow::ensure!(self.scan.is_none(), "fan scan running");
-        let running = drivers::vendor::running_processes();
         anyhow::ensure!(!running.is_empty(), "service could not check whether CAM is running");
         anyhow::ensure!(!running.contains("nzxt cam.exe"), "quit NZXT CAM from the tray first");
         let mut found = self.slots.iter_mut().filter(|s| s.found.model.slug == drivers::kraken3::Z3.slug);
         let Some(slot) = found.next() else { anyhow::bail!("no Z3") };
-        anyhow::ensure!(found.next().is_none() && slot.info.connected, "connect exactly one Z3");
+        anyhow::ensure!(found.next().is_none(), "multiple Kraken Z3 devices detected");
+        // publish() sets connected on a copy of info. The open driver is the source of truth.
         let Some(dev) = slot.dev.as_mut() else { anyhow::bail!("Z3 disconnected") };
         dev.z3_memory()
     }
@@ -1363,6 +1363,55 @@ mod tests {
         s.sensors = dev.sensors();
         s.dev = Some(Box::new(dev));
         s
+    }
+
+    #[test]
+    fn z3_memory_uses_the_open_driver_for_the_device_shown_as_connected() {
+        use camless_core::status::{Z3Memory, Z3Sample};
+
+        struct TestZ3;
+        impl Driver for TestZ3 {
+            fn describe(&self) -> Device {
+                Device { firmware: Some("5.11.0".into()), ..Default::default() }
+            }
+            fn sensors(&self) -> Vec<(&'static str, &'static str, Unit)> { vec![] }
+            fn poll(&mut self) -> anyhow::Result<Reading> { unreachable!() }
+            fn set_duties(&mut self, _: &[(&str, u8)]) -> anyhow::Result<()> { unreachable!() }
+            fn set_lighting(&mut self, _: &str, _: &camless_core::lighting::Lighting) -> anyhow::Result<()> { unreachable!() }
+            fn z3_memory(&mut self) -> anyhow::Result<Z3Sample> {
+                Ok(Z3Sample {
+                    device_hash: [42; 32],
+                    memory: Z3Memory { firmware: [5, 11, 0], usable_kib: 24320, max_flash_size: 255, slots: [None; 16] },
+                })
+            }
+        }
+
+        let z3 = |id: &str| {
+            let mut slot = Slot::new(Found {
+                model: &drivers::kraken3::Z3, id: id.into(), path: CString::new("test").unwrap(),
+            });
+            slot.info = TestZ3.describe();
+            slot.info.id = id.into();
+            slot.dev = Some(Box::new(TestZ3));
+            slot
+        };
+        let mut d = test_daemon(Config::default());
+        let running = HashSet::from(["camless.exe".to_string()]);
+        d.slots.push(dummy_slot("other-cooler"));
+        assert_eq!(d.z3_memory(&running).unwrap_err().to_string(), "no Z3");
+        d.slots.push(z3("kraken-z3"));
+        d.publish(Readings::default(), vec![]);
+        assert!(d.shared.lock().unwrap().status.devices[1].connected);
+        assert!(!d.slots[1].info.connected);
+        assert_eq!(d.z3_memory(&running).unwrap().memory.usable_kib, 24320);
+
+        assert!(d.z3_memory(&HashSet::new()).is_err());
+        assert!(d.z3_memory(&HashSet::from(["nzxt cam.exe".to_string()])).is_err());
+        d.slots.push(z3("kraken-z3#2"));
+        assert_eq!(d.z3_memory(&running).unwrap_err().to_string(), "multiple Kraken Z3 devices detected");
+        d.slots.pop();
+        d.slots[1].dev = None;
+        assert_eq!(d.z3_memory(&running).unwrap_err().to_string(), "Z3 disconnected");
     }
 
     #[test]

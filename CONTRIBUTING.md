@@ -60,7 +60,7 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ### Check Kraken Z3 LCD memory
 
-For [#62](https://github.com/kleju13/camless/issues/62) on Windows beta 0.6.3-beta.3, use **Settings → Devices → Check LCD memory** with one Kraken Z3 on firmware 5.11.0. Keep the local API enabled and run the window as a regular user. The check reads the table of 16 image slots without sending images or changing slots. It runs in the service, with no recorder download.
+For [#62](https://github.com/kleju13/camless/issues/62) on Windows beta 0.6.3-beta.4, use **Settings → Devices → Check LCD memory** with one Kraken Z3 on firmware 5.11.0. Keep the local API enabled and run the window as a regular user. The check reads the table of 16 image slots without sending images or changing slots. It runs in the service, with no recorder download.
 
 1. Disable automatic startup for NZXT CAM. Keep the PC idle and close other fan control apps. If camless is running, choose **Settings → Service → Stop** before opening CAM. This pauses software curves. Show KrakenDial in CAM for 30 seconds. Quit CAM from the tray, start the camless service again and check the fan speeds.
 2. Click **Check LCD memory → Save first reading**. If you see an error, choose **Copy error**, review the text and share it in the issue. Stop here. If you get a ZIP right away, all slots were empty. Skip to step 4. Only power off if the app says **First reading saved**.
