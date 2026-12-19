@@ -360,7 +360,12 @@ pub trait Driver {
         self.poll()
     }
 
-    /// Only the one-shot Windows beta diagnostic can select an existing Z3 image.
+    /// Only for the opt-in Z3 page renderer, never the public frame endpoint.
+    fn z3_page_frame(&mut self, _payload: Vec<u8>) -> Result<()> {
+        anyhow::bail!("not a Kraken Z3")
+    }
+
+    /// The one-shot Windows beta diagnostic can select an existing Z3 image.
     fn z3_screen(&mut self, _select: Option<kraken3::Screen>) -> Result<kraken3::Screen> {
         anyhow::bail!("not a Kraken Z3")
     }

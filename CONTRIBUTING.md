@@ -60,7 +60,7 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ### Test the Kraken Z3 display
 
-The Windows 0.6.3-beta.6 app and service can briefly show an image already on a Kraken Z3 with firmware 5.11.0. This is the next test for [#62](https://github.com/kleju13/camless/issues/62). There is no need to record CAM, restart Windows or cut power.
+For the new page controls, see [Kraken Z3 pages in the Windows beta](docs/how-it-works.md#kraken-z3-pages-in-the-windows-beta). The separate beta.6 check below shows an image already on the cooler. The [Z53 owner confirmed that check](https://github.com/kleju13/camless/issues/62#issuecomment-7865453678) on firmware 5.11.0. It needs no new CAM recording or power cycle.
 
 1. Keep the PC idle. Quit NZXT CAM from its tray icon and close other cooler control apps. Leave the camless service running with the local API enabled. Check the liquid temperature and pump speed. Run the camless window as a regular user.
 2. Choose **Settings → Devices → Test LCD**. An old image could contain private information or outdated readings. If that's OK, choose **Start test** and watch the Kraken. Expect a still image for about five seconds, then the built-in liquid temperature. The service continues to run the cooling curves.
@@ -72,7 +72,7 @@ The test checks whether the service can open USB interface 0, then releases it w
 
 ### Check Kraken Z3 LCD memory
 
-The [Z53 memory check in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7839818384) is complete. For the current test, see [Test the Kraken Z3 display](#test-the-kraken-z3-display).
+The [Z53 memory check in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7839818384) is complete. See [the display test](#test-the-kraken-z3-display) for the next steps.
 
 To check memory separately, use **Settings → Devices → Check LCD memory** with one Kraken Z3 on firmware 5.11.0 in the Windows beta. Keep the local API enabled and run the window as a regular user. The check reads the table of 16 image slots without sending images or changing slots. It runs in the service, with no recorder download.
 

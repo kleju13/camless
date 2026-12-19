@@ -16,7 +16,7 @@
 //! fan headers, and with `{"stop": true}` ends the one that runs; `header_scan` in
 //! the status says how it goes.
 
-use crate::daemon::{Event, Snapshot};
+use crate::daemon::{Event, Snapshot, Z3Action};
 use crate::games::Session;
 use crate::history::{self, History};
 use crate::q565;
@@ -539,17 +539,36 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             ctx.stop.store(true, Ordering::SeqCst);
             write_empty(stream, 202)
         }
-        ("POST", "/v1/lcd/z3-memory" | "/v1/lcd/z3-test")
+        ("POST", "/v1/lcd/z3-memory" | "/v1/lcd/z3-test" | "/v1/lcd/z3-web/preview"
+            | "/v1/lcd/z3-web/live" | "/v1/lcd/z3-web/stop")
             if cfg!(test) || (cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")) => {
             if !req.headers("Content-Type").eq(["application/json"]) {
                 return write_empty(stream, 415);
             }
             let display = path == "/v1/lcd/z3-test";
-            let expected: &[u8] = if display { br#"{"confirm":true}"# } else { b"{}" };
+            let expected: &[u8] = if path == "/v1/lcd/z3-memory" { b"{}" } else { br#"{"confirm":true}"# };
             if !query.is_empty() || !req.headers("Content-Length").eq([expected.len().to_string()]) || req.headers("Transfer-Encoding").next().is_some()
                 || !matches!(read_exact_body(stream, &req.body_prefix, expected.len())?, Ok(body) if body == expected)
             {
                 return write_empty(stream, 400);
+            }
+            if let Some(op) = path.strip_prefix("/v1/lcd/z3-web/") {
+                let action = match op {
+                    "preview" => Z3Action::Preview,
+                    "live" => Z3Action::Live,
+                    "stop" => Z3Action::Stop,
+                    _ => return write_empty(stream, 404),
+                };
+                let (reply, result) = std::sync::mpsc::sync_channel(1);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                if ctx.stop.load(Ordering::Relaxed) || ctx.frames.try_send(Event::Z3Web { action, deadline, reply }).is_err() {
+                    return write_text(stream, 503, "service busy");
+                }
+                return match result.recv_timeout(Duration::from_millis(1500)) {
+                    Ok(Ok(())) => respond_json(stream, &json!({ "ok": true })),
+                    Ok(Err(e)) => write_text(stream, 409, &e.to_string()),
+                    Err(_) => write_text(stream, 503, "check the Z3 web page status"),
+                };
             }
             {
                 let Ok(mut last) = ctx.last_z3_read.try_lock() else {
@@ -1042,6 +1061,35 @@ mod tests {
 
         drop(partial);
         drop(withheld);
+    }
+
+    #[test]
+    fn z3_web_commands_are_explicit_and_never_accept_a_url_or_frame() {
+        let (addr, rx, stop) = start_test_api(None);
+        let post = |action: &str, body: &str, headers: &str| {
+            let req = format!("POST /v1/lcd/z3-web/{action} HTTP/1.0\r\nHost: {addr}\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len());
+            raw_exchange(addr, req.as_bytes()).0
+        };
+        let json = "Content-Type: application/json\r\n";
+        let confirm = r#"{"confirm":true}"#;
+        assert_eq!(post("preview", confirm, "Origin: https://example.com\r\n"), 403);
+        assert_eq!(post("preview", confirm, "Content-Type: text/plain\r\n"), 415);
+        assert_eq!(post("live", "{}", json), 400);
+        assert_eq!(post("live", r#"{"confirm":null}"#, json), 400);
+        assert_eq!(post("preview", r#"{"confirm":true,"url":"http://example.com/"}"#, json), 400);
+        assert_eq!(post("preview?slot=1", confirm, json), 400);
+        assert_eq!(post("frame", confirm, json), 404);
+        assert!(rx.try_recv().is_err());
+        for (path, expected) in [("preview", Z3Action::Preview), ("live", Z3Action::Live), ("stop", Z3Action::Stop)] {
+            std::thread::scope(|s| {
+                let worker = s.spawn(|| post(path, confirm, json));
+                let Event::Z3Web { action, reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+                assert_eq!(action, expected);
+                reply.send(Ok(())).unwrap();
+                assert_eq!(worker.join().unwrap(), 200);
+            });
+        }
+        stop.store(true, Ordering::SeqCst);
     }
 
     #[test]

@@ -183,10 +183,33 @@ pub struct Device {
     /// The web page camless renders on the LCD, and how that goes.
     #[serde(default)]
     pub web: Option<WebState>,
+    /// A separately armed Windows beta page. This is not a general frame target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z3_web: Option<Z3WebState>,
     /// What the driver saw that a hardware report should carry, such as a reply it
     /// did not expect. `camless report` prints them; the app does not show them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Z3WebState {
+    pub stage: Z3Stage,
+    pub url: Option<String>,
+    pub images: u32,
+    pub fps_limit: u8,
+    /// Confirmed live image transfers over the last two seconds.
+    pub fps: f32,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Z3Stage {
+    Idle,
+    Preview,
+    Ready,
+    Live,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

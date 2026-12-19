@@ -130,7 +130,7 @@ fn read_reply(reader: impl Read, path: &str, max_bytes: u64) -> Result<String> {
     let (head, body) = text.split_once("\r\n\r\n").context("malformed reply")?;
     let code = head.split_whitespace().nth(1).unwrap_or_default();
     if !code.starts_with('2') {
-        if matches!(path, "/v1/lcd/z3-memory" | "/v1/lcd/z3-test") {
+        if matches!(path, "/v1/lcd/z3-memory" | "/v1/lcd/z3-test") || path.starts_with("/v1/lcd/z3-web/") {
             if code == "404" || body == "could not read the complete LCD slot table" {
                 bail!("Update the camless service to match this beta and restart it.");
             }

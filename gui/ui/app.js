@@ -412,7 +412,7 @@
     if (!S.server) return 'loading';
     return JSON.stringify([
       !!S.config,
-      S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames)]),
+      S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames), !!d.z3_web]),
       // A scan's verdict changes what a header's card says, and whether it has one.
       S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '') + (f.hw && f.hw.scan ? '+' : '') + (cardless(f) ? '~' : '')),
       hiddenFans(),
@@ -1158,8 +1158,9 @@
   const ringOf = (dev, time) => (S.lights().some((l) => l.id === `${dev}/ring`) ? S.renderLight(S.lightOf(`${dev}/ring`), time, 24) : null);
   function headOpts(dev, time, o = {}) {
     const liquid = S.value(`${dev}.liquid`), d = S.device(dev);
-    // A screen without streamed pictures keeps its own display, whatever the config says.
-    const own = !d || !d.lcd ? { mode: 'liquid', brightness: 100 } : d.lcd.frames === false ? { ...S.lcdOf(dev), mode: 'liquid' } : S.lcdOf(dev);
+    // A saved Z3 URL alone never starts a display session.
+    const showing = d?.z3_web && ['preview', 'live'].includes(d.z3_web.stage) && d.z3_web.images;
+    const own = !d || !d.lcd ? { mode: 'liquid', brightness: 100 } : d.lcd.frames === false && !showing ? { ...S.lcdOf(dev), mode: 'liquid' } : S.lcdOf(dev);
     // The service dims a screen it sets with every light, by the global brightness. One
     // without an entry in the config it leaves alone.
     const managed = ((S.config && S.config.lcd) || []).some((l) => l.device === dev);
@@ -2225,8 +2226,64 @@
   // KrakenDial is made for the Kraken Elite's round 640 × 640 screen.
   function dialHint(dev) {
     const d = S.device(dev), lcd = d && d.lcd;
-    const fits = !lcd || (lcd.width === 640 && lcd.height === 640 && lcd.round);
+    const fits = !lcd || !!d.z3_web || (lcd.width === 640 && lcd.height === 640 && lcd.round);
     return ` <button type="button" class="cam-link" data-a="krakendial">KrakenDial</button> has ready-made faces.${fits ? '' : ' It is made for the Kraken Elite’s round 640 × 640 screen, so on this one it may not fit.'}`;
+  }
+
+  function z3PageControls(dev) {
+    let busy = false;
+    const state = () => S.device(dev)?.z3_web;
+    const limit = () => Math.min(15, S.lcdOf(dev).fps || 10);
+    const start = button('Preview on LCD', { small: true, onClick: () => run('preview') });
+    const live = button('Start live updates', { small: true, primary: true, onClick: () => run('live') });
+    const stop = button('Stop', { small: true, onClick: () => run('stop') });
+    const r = row('Web Integration', '', [start, live, stop]);
+    async function run(action) {
+      if (busy) return;
+      const preview = action === 'preview';
+      const page = S.lcdOf(dev).url, rate = limit();
+      if (action !== 'stop') {
+        const accepted = await confirmBox({
+          title: preview ? 'Preview this page on your Kraken?' : 'Did the page and cooling look right?',
+          text: (preview
+            ? 'Keep the PC idle and quit CAM from the tray. Watch for up to two images from your page, then liquid temperature after about five seconds. Check colors, orientation, pump and fans.'
+            : `Continue only if the page looked right, liquid temperature returned and cooling stayed normal. The limit is ${rate} fps. Faster updates mean more slot writes. Closing the window keeps the page running until you press Stop or the service exits.`)
+            + '<br><br>This experimental mode uses LCD image slots. We cannot rule out flash wear. Images may stay in the cooler after you stop. Only use a page you trust.',
+          ok: preview ? 'Preview on LCD' : 'Start live updates',
+        });
+        if (!accepted || busy) return;
+        if (page !== S.lcdOf(dev).url || page !== state()?.url || rate !== limit() || rate !== state()?.fps_limit || state()?.stage !== (preview ? 'idle' : 'ready')) {
+          toast('The page or service changed. Check the LCD settings first.');
+          return;
+        }
+      }
+      busy = true;
+      refresh();
+      try {
+        await S.api('POST', 'lcd/z3-web/' + action, { confirm: true });
+        if (action === 'stop') toast('Z3 page stopped. Check the LCD.');
+      } catch (e) { toast(e.message); }
+      finally { busy = false; refresh(); }
+    }
+    function refresh() {
+      const z = state(), l = S.lcdOf(dev);
+      r.hidden = !z || l.mode !== 'web';
+      if (r.hidden) return;
+      start.hidden = z.stage !== 'idle';
+      live.hidden = z.stage !== 'ready';
+      stop.hidden = z.stage === 'idle';
+      stop.disabled = busy;
+      const saved = z.url && z.url === l.url && z.fps_limit === limit();
+      start.disabled = live.disabled = busy || !saved || !!S.server.service_busy || !!S.status?.header_scan?.running
+        || !S.device(dev)?.connected || S.devices().filter(d => d.id.split('#')[0] === 'kraken-z3').length !== 1;
+      r.hint(z.error ? `<span class="cam-bad">${esc(z.error)}</span>`
+        : !saved ? 'Waiting for the service to load the page settings…'
+        : z.stage === 'preview' ? (z.images ? 'Watch the LCD for the page and the return to liquid temperature.' : 'Opening the page…')
+        : z.stage === 'ready' ? 'Liquid temperature restored. Check the screen and cooling before starting live updates within 90 seconds.'
+        : z.stage === 'live' ? `Live · ${z.fps.toFixed(1)} fps confirmed · ${z.images} images. Unchanged images are skipped.`
+        : 'Preview first. Live updates require a second confirmation each session.');
+    }
+    return { row: r, refresh };
   }
 
   function lcdEditor(host, dev) {
@@ -2234,15 +2291,19 @@
     const cv = el.querySelector('canvas'), cap1 = el.querySelector('.cam-light-prev p');
     const ctl = el.querySelector('.cam-light-ctl');
     const L = () => S.lcdOf(dev);
-    // Keep the built-in display unless the driver supports streaming without flash writes.
+    const z3 = !linux() && !S.server.sandbox && S.device(dev)?.z3_web ? z3PageControls(dev) : null;
+    // The Z3 accepts only the beta page control, never arbitrary frames.
     const stills = () => { const d = S.device(dev); return !!(d && d.lcd && d.lcd.frames === false); };
     const mode = choice({
-      options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
+      options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(z3 ? [{ value: 'web', label: 'Web page (beta)' }] : stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
       value: L().mode, label: 'Display mode',
       onChange: (v) => S.editLcd(dev, (l) => {
         l.mode = v;
         // Web mode needs an address; KrakenDial's until another is entered.
-        if (v === 'web' && !/^https?:\/\//.test(l.url || '')) l.url = KRAKENDIAL;
+        if (v === 'web' && !/^https?:\/\//.test(l.url || '')) {
+          l.url = KRAKENDIAL;
+          if (z3) l.fps = 15;
+        }
       }),
     });
     const rMode = row('Display mode', '', mode);
@@ -2257,16 +2318,20 @@
       },
     });
     const rUrl = row('Page', '', url);
-    const fps = slider({ min: 1, max: 30, value: L().fps || 10, label: 'Frames per second', format: (v) => `${v} fps`, onInput: (v) => S.editLcd(dev, (l) => { l.fps = v; }, { live: true }), onChange: () => S.save() });
-    const rFps = row('Frame rate', 'More frames look smoother and cost the browser more CPU.', fps);
+    const fps = slider({ min: 1, max: z3 ? 15 : 30, value: L().fps || 10, label: 'Frames per second', format: (v) => `${v} fps`, onInput: (v) => S.editLcd(dev, (l) => { l.fps = v; }, { live: true }), onChange: () => S.save() });
+    const rFps = row(z3 ? 'Live frame limit' : 'Frame rate', z3
+      ? 'Adjust while live. The first images are slower while camless checks the slots. Pages with little movement send fewer images.'
+      : 'More frames look smoother and cost the browser more CPU.', fps);
     const br = slider({ min: 0, max: 100, step: 5, value: L().brightness, label: 'Brightness', format: (v) => v + '%', onInput: (v) => S.editLcd(dev, (l) => { l.brightness = v; }, { live: true }), onChange: () => S.save() });
     const rBr = row('Brightness', '', br);
     const rotVal = h('<span class="cam-small num"></span>');
     const rRot = row('Rotate display', 'Match the tubes to how the cooler is installed.', [rotVal, button('Rotate 90°', { icon: 'rotate', small: true, onClick: () => rotateDialog(dev) })]);
-    ctl.append(rMode, rUrl, rFps, rBr, rRot);
+    ctl.append(rMode, rUrl, rFps);
+    if (z3) ctl.append(z3.row);
+    ctl.append(rBr, rRot);
     function refresh() {
       const l = { ...L() };
-      if (stills()) l.mode = 'liquid';
+      if (stills() && (!z3 || l.mode !== 'web')) l.mode = 'liquid';
       mode.set(l.mode);
       if (document.activeElement !== url) url.value = l.url || '';
       br.set(l.brightness);
@@ -2275,9 +2340,12 @@
       rBr.hint(managed && all < 100 ? globalHint(l.brightness, all) : '');
       fps.set(l.fps || 10);
       rotVal.textContent = l.orientation + '°';
-      rUrl.hidden = rFps.hidden = l.mode !== 'web';
+      rUrl.hidden = l.mode !== 'web';
+      rFps.hidden = rUrl.hidden;
       const api = Object.assign({}, API_DEFAULT, S.config && S.config.api);
-      rMode.hint(stills()
+      rMode.hint(z3
+        ? `The Z3 beta can show a web page at 320 × 320. Live updates support up to 15 fps.${dialHint(dev)}`
+        : stills()
         ? 'Only the built-in liquid temperature screen is available. Streaming web pages or frames could write to the cooler’s flash memory.'
         : l.mode === 'liquid'
         ? 'The cooler draws this screen itself, so it stays on when camless is closed.'
@@ -2290,6 +2358,7 @@
     }
     function webState() {
       const l = L(), d = S.device(dev), w = d && d.web;
+      if (z3) { z3.refresh(); return; }
       if (l.mode !== 'web' || stills()) return;
       const text = !S.status ? '' : !w ? 'Starting the page…' : w.error ? `<span class="cam-bad">${esc(cap(w.error))}</span>` : w.background_frames === 1 ? 'Over a still background that the page handed over.' : w.background_frames ? `Over a background of ${w.background_frames} frames that the page handed over.` : '';
       rUrl.hint(text);

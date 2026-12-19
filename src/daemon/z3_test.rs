@@ -48,7 +48,7 @@ fn choose(memory: &Z3Memory, original: Screen) -> Result<u8> {
     chosen.context("No other matching frame. Stop the camless service, show KrakenDial in CAM for 30 seconds, quit CAM from the tray, then start the service.")
 }
 
-fn healthy(r: &Reading) -> bool {
+pub(super) fn healthy(r: &Reading) -> bool {
     r.sensors
         .iter()
         .any(|&(name, c)| name == "liquid" && (0.0..LIQUID_CRITICAL_C).contains(&c))

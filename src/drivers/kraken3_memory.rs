@@ -4,6 +4,19 @@ use anyhow::{ensure, Context, Result};
 use camless_core::status::{Z3Memory, Z3Sample, Z3Slot};
 
 pub(super) fn snapshot(mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Z3Sample> {
+    let mut sample = info(&mut query)?;
+    for i in 0..sample.memory.slots.len() {
+        sample.memory.slots[i] = slot(&sample, i, &mut query)?;
+    }
+    Ok(sample)
+}
+
+fn device_hash(report: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(&report[2..14]).into()
+}
+
+fn info(mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Z3Sample> {
     let info = query(&[0x30, 1]).context("LCD info")?;
     ensure!(
         (30..=64).contains(&info.len()),
@@ -19,63 +32,114 @@ pub(super) fn snapshot(mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Resul
         u16::from_le_bytes([info[22], info[23]]),
         info[19]
     );
-    ensure!(
-        info[2..14].iter().any(|b| *b != 0),
-        "missing device identifier"
-    );
-    let mut memory = Z3Memory {
+    ensure!(info[2..14].iter().any(|b| *b != 0), "missing device identifier");
+    let memory = Z3Memory {
         firmware: [5, 11, 0],
         usable_kib: u32::from_le_bytes(info[15..19].try_into().unwrap()),
         max_flash_size: u16::from_le_bytes([info[27], info[28]]),
         slots: [None; 16],
     };
     ensure!(memory.usable_kib > 0, "missing LCD memory size");
-    for (i, slot) in memory.slots.iter_mut().enumerate() {
-        let r = query(&[0x30, 4, i as u8]).with_context(|| format!("LCD slot {i} of 0..15"))?;
-        ensure!(
-            (23..=64).contains(&r.len()),
-            "LCD slot {i} has {} bytes, expected 23 to 64",
-            r.len()
-        );
-        ensure!(r[..2] == [0x31, 4], "unexpected header for LCD slot {i}");
-        ensure!(
-            r[2..14] == info[2..14],
-            "device identifier mismatch at LCD slot {i}"
-        );
-        ensure!(
-            r[14] == i as u8,
-            "expected LCD slot {i}, received {}",
-            r[14]
-        );
-        if r[15..23].iter().all(|&b| b == 0) {
-            continue;
-        }
-        let entry = Z3Slot {
-            asset: r[15],
-            status: r[16],
-            start_kib: u16::from_le_bytes([r[17], r[18]]),
-            size_kib: u16::from_le_bytes([r[19], r[20]]),
-            asset_type: r[21],
-            graphics: r[22],
-        };
-        ensure!(
-            entry.size_kib > 0
-                && u32::from(entry.start_kib) + u32::from(entry.size_kib) <= memory.usable_kib,
-            "invalid LCD slot {i} (start {}, size {}, usable {} KiB, asset {}, status {}, type {}, graphics {})",
-            entry.start_kib, entry.size_kib, memory.usable_kib, entry.asset, entry.status, entry.asset_type, entry.graphics
-        );
-        *slot = Some(entry);
-    }
-    use sha2::Digest;
     Ok(Z3Sample {
-        device_hash: sha2::Sha256::digest(&info[2..14]).into(),
+        device_hash: device_hash(&info),
         memory,
     })
+}
+
+fn slot(sample: &Z3Sample, i: usize, mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Option<Z3Slot>> {
+    let r = query(&[0x30, 4, i as u8]).with_context(|| format!("LCD slot {i} of 0..15"))?;
+    ensure!(
+        (23..=64).contains(&r.len()),
+        "LCD slot {i} has {} bytes, expected 23 to 64",
+        r.len()
+    );
+    ensure!(r[..2] == [0x31, 4], "unexpected header for LCD slot {i}");
+    ensure!(
+        device_hash(&r) == sample.device_hash,
+        "device identifier mismatch at LCD slot {i}"
+    );
+    ensure!(r[14] == i as u8, "expected LCD slot {i}, received {}", r[14]);
+    if r[15..23].iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
+    let entry = Z3Slot {
+        asset: r[15],
+        status: r[16],
+        start_kib: u16::from_le_bytes([r[17], r[18]]),
+        size_kib: u16::from_le_bytes([r[19], r[20]]),
+        asset_type: r[21],
+        graphics: r[22],
+    };
+    ensure!(
+        entry.size_kib > 0 && u32::from(entry.start_kib) + u32::from(entry.size_kib) <= sample.memory.usable_kib,
+        "invalid LCD slot {i} (start {}, size {}, usable {} KiB, asset {}, status {}, type {}, graphics {})",
+        entry.start_kib,
+        entry.size_kib,
+        sample.memory.usable_kib,
+        entry.asset,
+        entry.status,
+        entry.asset_type,
+        entry.graphics
+    );
+    Ok(Some(entry))
+}
+
+// Only for replacing an identical allocation in a table entirely owned by this
+// driver. Recheck identity, capacity and busy state before each replacement.
+pub(super) fn verify_slot(
+    expected: &Z3Sample,
+    index: u8,
+    before: bool,
+    mut query: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let i = usize::from(index);
+    ensure!(
+        i < expected.memory.slots.len() && expected.memory.slots[i].is_some(),
+        "unallocated Z3 image slot"
+    );
+    if before {
+        let current = info(&mut query)?;
+        ensure!(
+            current.device_hash == expected.device_hash
+                && current.memory.usable_kib == expected.memory.usable_kib
+                && current.memory.max_flash_size == expected.memory.max_flash_size,
+            "LCD identity or capacity changed"
+        );
+    }
+    ensure!(
+        slot(expected, i, query)? == expected.memory.slots[i],
+        "LCD slot {i} changed"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targeted_checks_reject_busy_foreign_and_changed_slots() {
+        let sample = snapshot(|cmd| Ok(reply(cmd))).unwrap();
+        let mut commands = Vec::new();
+        for before in [true, false] {
+            verify_slot(&sample, 6, before, |cmd| {
+                commands.push(cmd.to_vec());
+                Ok(reply(cmd))
+            })
+            .unwrap();
+        }
+        assert_eq!(commands, [vec![0x30, 1], vec![0x30, 4, 6], vec![0x30, 4, 6]]);
+        for (sub, offset) in [(1, 29), (1, 3), (1, 15), (4, 2), (4, 14), (4, 17), (4, 16)] {
+            assert!(verify_slot(&sample, 6, sub == 1, |cmd| {
+                let mut r = reply(cmd);
+                if cmd[1] == sub {
+                    r[offset] ^= 1;
+                }
+                Ok(r)
+            })
+            .is_err());
+        }
+    }
 
     // Z63 captures in liquidctl/collected-device-data. Omit the device ID.
     fn reply(command: &[u8]) -> Vec<u8> {
@@ -84,9 +148,7 @@ mod tests {
         r[1] = command[1];
         r[2..14].fill(42);
         match command {
-            [0x30, 1] => {
-                r[14..29].copy_from_slice(&[4, 0, 95, 0, 0, 16, 64, 1, 64, 1, 50, 1, 0, 255, 0])
-            }
+            [0x30, 1] => r[14..29].copy_from_slice(&[4, 0, 95, 0, 0, 16, 64, 1, 64, 1, 50, 1, 0, 255, 0]),
             [0x30, 4, i] if *i < 16 => {
                 r[14] = *i;
                 if *i == 6 {
@@ -168,9 +230,7 @@ mod tests {
 
     #[test]
     fn accepts_complete_fields_without_hid_padding() {
-        let sample =
-            snapshot(|cmd| Ok(reply(cmd)[..if cmd.len() == 3 { 23 } else { 30 }].to_vec()))
-                .unwrap();
+        let sample = snapshot(|cmd| Ok(reply(cmd)[..if cmd.len() == 3 { 23 } else { 30 }].to_vec())).unwrap();
         assert_eq!(sample.memory.slots.iter().flatten().count(), 1);
         assert_eq!(sample.memory.slots[6].unwrap().size_kib, 400);
     }

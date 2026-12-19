@@ -1,5 +1,5 @@
-//! Single Z3 display switch, using the current HID handle. No image, allocation,
-//! deletion, settings or transfer commands. See #62 and docs/protocol.md.
+//! Z3 display selection and readback on the existing HID handle. The standalone
+//! test only changes modes. Page uploads share the reply reader and mode checks.
 use super::{hid, Kraken3, STREAM_REPLY_TIMEOUT};
 use anyhow::{bail, ensure, Context, Result};
 use hidapi::HidDevice;
@@ -24,8 +24,15 @@ impl Drop for Kraken3 {
 }
 
 pub(super) fn screen(hid: &HidDevice, select: Option<Screen>) -> Result<Screen> {
+    screen_until(hid, select, Instant::now() + STREAM_REPLY_TIMEOUT)
+}
+
+pub(super) fn screen_until(hid: &HidDevice, select: Option<Screen>, end: Instant) -> Result<Screen> {
+    run(select, |cmd| exchange(hid, cmd, end))
+}
+
+pub(super) fn exchange(hid: &HidDevice, cmd: &[u8], end: Instant) -> Result<Vec<u8>> {
     let mut buf = [0; hid::REPORT_LEN];
-    let end = Instant::now() + STREAM_REPLY_TIMEOUT;
     // Do not mistake a queued response from a previous switch for a new ACK.
     while hid
         .read_timeout(&mut buf, 0)
@@ -34,23 +41,22 @@ pub(super) fn screen(hid: &HidDevice, select: Option<Screen>) -> Result<Screen> 
     {
         ensure!(Instant::now() < end, "LCD queue did not clear");
     }
-    run(select, |cmd| {
-        ensure!(Instant::now() < end, "LCD deadline passed");
-        hid::write(hid, cmd).map_err(|_| anyhow::anyhow!("LCD command failed"))?;
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            ensure!(!left.is_zero(), "LCD response timed out");
-            let n = hid
-                .read_timeout(&mut buf, left.as_millis().max(1) as i32)
-                .map_err(|_| anyhow::anyhow!("LCD read failed"))?;
-            ensure!(n > 0, "no LCD reply");
-            match super::answer(cmd, &buf[..n]) {
-                Some(super::Reply::Done) => return Ok(buf[..n].to_vec()),
-                Some(super::Reply::Refused) => bail!("unexpected LCD error report"),
-                _ => continue, // Includes 75 01 between 38 01 and 39 01 on the Z53.
-            }
+
+    ensure!(Instant::now() < end, "LCD deadline passed");
+    hid::write(hid, cmd).map_err(|_| anyhow::anyhow!("LCD command failed"))?;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "LCD response timed out");
+        let n = hid
+            .read_timeout(&mut buf, left.as_millis().max(1) as i32)
+            .map_err(|_| anyhow::anyhow!("LCD read failed"))?;
+        ensure!(n > 0, "no LCD reply");
+        match super::answer(cmd, &buf[..n]) {
+            Some(super::Reply::Done) => return Ok(buf[..n].to_vec()),
+            Some(super::Reply::Refused) => bail!("unexpected LCD error report"),
+            _ => continue, // Includes 75 01 between 38 01 and 39 01 on the Z53.
         }
-    })
+    }
 }
 
 fn run(select: Option<Screen>, mut exchange: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Screen> {

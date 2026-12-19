@@ -10,6 +10,8 @@
 //! Verified on hardware for the Kraken Z3's pump and fan curves, RGB header and LCD
 //! display (camless #106, firmware 5.11.0). A Z53 owner confirmed pump and fan
 //! control, AER lighting and the 270° preview on the same firmware (#121).
+//! In #62 the Z53 showed an existing CAM image and returned to liquid. The
+//! Windows beta's new web image uploads have no hardware confirmation.
 //! The Kraken 2023's owner verified pump and fan curves (#29, firmware not reported).
 //! Another owner verified the curves and LCD on firmware 2.0.0 (#68).
 //! The Elite 2023's owner verified pump and fan curves and LCD streaming
@@ -25,6 +27,7 @@ use hidapi::{HidApi, HidDevice};
 use std::time::{Duration, Instant};
 
 mod lcd_test;
+mod z3_page;
 pub use lcd_test::Screen;
 
 pub const X3: Model = Model::hid(NZXT_VID, 0x2007, "kraken-x3", "Kraken X3", open);
@@ -251,6 +254,7 @@ pub struct Kraken3 {
     turns: u8,
     streaming: bool,
     testing_lcd: bool,
+    z3_slots: z3_page::Slots,
 }
 
 fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
@@ -267,7 +271,7 @@ fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
     } else {
         hue2::read_accessories(&hid, kind.lights.len()).unwrap_or_default()
     };
-    Ok(Box::new(Kraken3 { model: found.model, kind, hid, usb: None, firmware, accessories, turns: 0, streaming: false, testing_lcd: false }))
+    Ok(Box::new(Kraken3 { model: found.model, kind, hid, usb: None, firmware, accessories, turns: 0, streaming: false, testing_lcd: false, z3_slots: Default::default() }))
 }
 
 impl Kraken3 {
@@ -387,11 +391,21 @@ impl Driver for Kraken3 {
         Ok(self.reading(elite::parse_status(&msg).context("invalid cooling report")?))
     }
 
+    fn z3_page_frame(&mut self, payload: Vec<u8>) -> Result<()> {
+        anyhow::ensure!(cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta."), "Windows beta only");
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        self.upload_z3_page(payload)
+    }
+
     fn z3_screen(&mut self, select: Option<Screen>) -> Result<Screen> {
         anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
         if let Some(target) = select {
             // A lost ACK can still leave the image on screen.
             self.testing_lcd = matches!(target, Screen::Slot(_));
+            if target == Screen::Liquid {
+                self.usb = None;
+                self.z3_slots.release();
+            }
         }
         lcd_test::screen(&self.hid, select)
     }

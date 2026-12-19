@@ -9,6 +9,8 @@
 //! invalid one is reported in the status and the previous config keeps running.
 
 mod z3_test;
+mod z3_web;
+pub use z3_web::Action as Z3Action;
 
 use crate::drivers::{self, Driver, Found, Reading};
 use crate::games::Games;
@@ -54,6 +56,7 @@ const MAX_FAILURES: u32 = 3;
 pub enum Event {
     /// One diagnostic request, serialized with polling on the same HID handle.
     Z3Memory { deadline: Instant, reply: SyncSender<anyhow::Result<camless_core::status::Z3Sample>> },
+    Z3Web { action: Z3Action, deadline: Instant, reply: SyncSender<anyhow::Result<()>> },
     Z3Test { deadline: Instant, reply: SyncSender<anyhow::Result<String>> },
     /// One Q565-encoded frame for the LCD of `device`, which must be in frames or web
     /// mode.
@@ -67,7 +70,7 @@ impl Event {
     fn device(&self) -> Option<&str> {
         match self {
             Event::Frame { device, .. } | Event::ReadyFrame { device, .. } => Some(device),
-            Event::Z3Memory { .. } | Event::Z3Test { .. } => None,
+            Event::Z3Memory { .. } | Event::Z3Test { .. } | Event::Z3Web { .. } => None,
         }
     }
 }
@@ -186,6 +189,8 @@ pub struct Daemon {
     elevated: bool,
     slots: Vec<Slot>,
     z3_test: Option<z3_test::Active>,
+    z3_web: Option<z3_web::Session>,
+    z3_web_error: Option<String>,
     unsupported: Vec<Unsupported>,
     first_scan: bool,
     next_scan: Instant,
@@ -252,6 +257,8 @@ impl Daemon {
             elevated: web::is_elevated(),
             slots: Vec::new(),
             z3_test: None,
+            z3_web: None,
+            z3_web_error: None,
             unsupported: Vec::new(),
             first_scan: true,
             next_scan: Instant::now(),
@@ -319,16 +326,24 @@ impl Daemon {
             if now >= next {
                 self.tick();
                 next = Instant::now() + Duration::from_millis(self.cfg.interval_ms.max(250));
-                if self.z3_test.is_some() {
+                if self.z3_test.is_some() || self.z3_web.is_some() {
                     next = next.min(Instant::now() + Duration::from_secs(1));
                 }
                 continue;
             }
             let wake = self.z3_test.as_ref().map_or(next, |t| next.min(t.until));
-            match events.recv_timeout((wake - now).min(Duration::from_millis(250))) {
+            let wake = self.z3_web.as_ref().map_or(wake, |s| wake.min(s.next));
+            match events.recv_timeout(wake.saturating_duration_since(now).min(Duration::from_millis(250))) {
                 Ok(first) => {
                     for ev in drain_latest_frames(first, events) {
                         match ev {
+                            Event::Z3Web { action, deadline, reply } => {
+                                if Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                                    let result = self.z3_action(action, &drivers::vendor::running_processes());
+                                    let _ = reply.send(result);
+                                    next = Instant::now();
+                                }
+                            }
                             Event::Z3Test { deadline, reply } => {
                                 if Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
                                     self.start_z3_test(&drivers::vendor::running_processes(), reply);
@@ -350,12 +365,22 @@ impl Daemon {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(250)),
             }
+            // Cooling and queued Stop commands take priority. Send one image
+            // between ticks on the same thread that owns the cooler's HID.
+            let now = Instant::now();
+            if now < next && self.z3_web.as_ref().is_some_and(|s| now >= s.next) && !stop.load(Ordering::Relaxed) {
+                let running = drivers::vendor::running_processes();
+                if Instant::now() < next && !stop.load(Ordering::Relaxed) {
+                    self.step_z3_web(self.has_critical_liquid(), &running, Some(now));
+                }
+            }
         }
         self.shutdown();
     }
 
     fn z3_slot(&mut self, running: &HashSet<String>) -> anyhow::Result<&mut Slot> {
         anyhow::ensure!(self.z3_test.is_none(), "LCD test already running");
+        anyhow::ensure!(self.z3_web.is_none(), "stop the Z3 web page first");
         anyhow::ensure!(self.scan.is_none(), "fan scan running");
         anyhow::ensure!(!running.is_empty(), "service could not check whether CAM is running");
         anyhow::ensure!(!running.contains("nzxt cam.exe"), "quit NZXT CAM from the tray first");
@@ -401,6 +426,9 @@ impl Daemon {
         self.drive(false);
         if self.z3_test.is_some() {
             self.check_z3_test(critical, &drivers::vendor::running_processes());
+        }
+        if self.z3_web.is_some() {
+            self.step_z3_web(critical, &drivers::vendor::running_processes(), None);
         }
         self.render_pages();
         self.lcd_watchdog();
@@ -488,6 +516,11 @@ impl Daemon {
 
     fn apply_config(&mut self, cfg: Config) {
         self.finish_z3_test(Some("configuration changed"));
+        if cfg.light_brightness != self.cfg.light_brightness || cfg.api != self.cfg.api
+            || (cfg.lcds != self.cfg.lcds && !self.adjust_z3_rate(&cfg.lcds))
+        {
+            self.stop_z3_web(None);
+        }
         if self.cfg.devices.other_brands && !cfg.devices.other_brands {
             self.yield_duties = Some(self.safe_duties());
         }
@@ -751,6 +784,7 @@ impl Daemon {
                 Some(lcd) => {
                     let shown = lcd.settings(c.brightness, (c.orientation / 90) as u8).and_then(|_| match c.mode {
                         LcdMode::Liquid => lcd.show_builtin(),
+                        LcdMode::Web if z3_web::supported(&s.info) => lcd.show_builtin(),
                         LcdMode::Frames | LcdMode::Web if !frames => {
                             notes.push(format!(
                                 "lcd {id}: streaming could write to flash on this cooler, so camless keeps the built-in display"
@@ -1188,6 +1222,7 @@ impl Daemon {
                     dev.update_status(&mut d);
                 }
                 d.error = if s.dev.is_some() { None } else { s.last_error.clone() };
+                d.z3_web = self.z3_web_status(&d);
                 d.web = self.pages.get(s.id()).map(|r| {
                     let state = r.renderer.state();
                     WebState {
@@ -1283,6 +1318,7 @@ impl Daemon {
     /// fans at the failsafe duty (fixed ones at theirs), LCDs on their own screen.
     fn shutdown(&mut self) {
         self.finish_z3_test(Some("service stopping"));
+        self.stop_z3_web(None);
         // Browsers close first, so no frame comes after the LCD's own screen.
         self.pages.clear();
         self.games.finish();
@@ -1557,7 +1593,7 @@ mod tests {
         let bytes: Vec<(&str, &[u8])> = drained
             .iter()
             .map(|e| match e {
-                Event::Z3Memory { .. } | Event::Z3Test { .. } => unreachable!(),
+                Event::Z3Memory { .. } | Event::Z3Test { .. } | Event::Z3Web { .. } => unreachable!(),
                 Event::Frame { device, q565 } => (device.as_str(), q565.as_slice()),
                 Event::ReadyFrame { device, q565, .. } => (device.as_str(), q565.as_ref()),
             })

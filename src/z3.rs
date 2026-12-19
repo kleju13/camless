@@ -1,4 +1,4 @@
-//! Offline preview of CAM's Z3 format 03 (#62). This module never opens a device.
+//! CAM's Z3 format 03 (#62), shared by the offline preview and Windows beta.
 //! The first 1024 bytes are RGBA palette entries, followed by one index per pixel.
 //! Entry zero is transparent in the Z53 capture. Our web renderer composites on black.
 
@@ -30,7 +30,7 @@ fn group(colors: &mut [Color]) -> (u8, usize, &mut [Color]) {
     (ranges[axis], axis, colors)
 }
 
-fn encode(pixels: &[u16]) -> Result<Vec<u8>> {
+pub fn encode(pixels: &[u16]) -> Result<Vec<u8>> {
     ensure!(pixels.len() == PIXELS, "expected a 320x320 Z3 image");
     let mut histogram = vec![0u32; 65536];
     for &p in pixels {

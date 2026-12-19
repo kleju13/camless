@@ -33,6 +33,18 @@ pub fn enabled() -> bool {
     env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")
 }
 
+// Only the saved page can be shown. No URL, slot or frame comes from this request.
+pub fn z3_page(config: &Path, path: &str) -> Result<serde_json::Value> {
+    let addr = super::api_addr(config).context("Enable the local API first.")?;
+    if path != "lcd/z3-web/stop" {
+        ensure!(task::elevation() == Some(false), "Run the camless window without administrator rights.");
+        ensure!(super::STATE.lock().unwrap_or_else(|e| e.into_inner()).busy.is_none(), "Finish the current service action first.");
+        check_device(&addr, config)?;
+    }
+    let response = client::post_json(&addr, &format!("/v1/{path}"), r#"{"confirm":true}"#)?;
+    Ok(serde_json::from_str(&response)?)
+}
+
 // Unlike the recorder, this check leaves the service in control throughout.
 pub fn test_lcd(config: &Path) -> Result<serde_json::Value> {
     ensure!(task::elevation() == Some(false), "Run the camless window without administrator rights.");
