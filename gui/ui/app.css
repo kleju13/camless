@@ -460,7 +460,19 @@ body.light { background: #f7f6fa; }
 .cam-rot button:hover { color: var(--t1); border-color: var(--cool); }
 .cam-rot button[aria-checked=true] { border-color: var(--tick-major); color: var(--t1); background: var(--choice-on); box-shadow: inset 0 -2px 0 var(--orchid); }
 .cam-rot button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.cam-rot canvas { width: 92px; height: 92px; max-width: 100%; }
+.cam-rot canvas { width: 92px; aspect-ratio: 1; max-width: 100%; }
+.cam-rot-fine { display: grid; grid-template-columns: 128px minmax(0, 1fr); align-items: center; gap: 16px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--panel-line); }
+.cam-rot-fine canvas { width: 128px; height: 128px; }
+.cam-rot-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cam-rot-heading .cam-input { width: 72px; text-align: right; font-variant-numeric: tabular-nums; }
+.cam-rot-heading .cam-input[aria-invalid=true] { border-color: var(--alert); }
+.cam-rot-fine .cam-slider { margin: 10px 0; }
+.cam-rot-fine .cam-slider output { display: none; }
+@container area (max-width: 420px) {
+  .cam-rot { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cam-rot-fine { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .cam-rot-fine canvas { justify-self: center; width: 100px; height: 100px; }
+}
 
 /* ------------------------------------------------------------ monitoring */
 .cam-health { display: flex; align-items: center; gap: 8px; font-size: 13px; }
@@ -927,7 +939,7 @@ body.light { background: #f7f6fa; }
   .cam-light-ctl .cam-row > .txt span { grid-row: 3; grid-column: 1; }
   .cam-ch { padding: 14px 14px 12px; }
   .cam-devpick button { min-width: 0; flex: 1 1 150px; }
-  .cam-rot, .cam-fanpick { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cam-fanpick { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* Phone width: the bar becomes a strip of names along the top. */

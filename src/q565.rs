@@ -231,6 +231,66 @@ pub fn decode(data: &[u8]) -> Option<(u16, u16, Vec<u16>)> {
     Some((w, h, out))
 }
 
+/// Rotate the finished image once, before compression. The four presets keep
+/// their lossless paths, including no extra pixel copy at zero degrees.
+pub fn encode_rotated_into(
+    width: u16, height: u16, pixels: &[u16], angle_tenths: u16, scratch: &mut Vec<u16>, out: &mut Vec<u8>,
+) {
+    if angle_tenths == 0 {
+        encode_into(width, height, pixels, out);
+    } else if angle_tenths % 900 == 0 {
+        let (w, h) = turn_pixels(width, height, pixels, (angle_tenths / 900) as u8, scratch);
+        encode_into(w, h, scratch, out);
+    } else {
+        rotate_pixels(width, height, pixels, angle_tenths, scratch);
+        encode_into(width, height, scratch, out);
+    }
+}
+
+/// Inverse-map pixel centres so the circle stays the same size and no holes
+/// appear in the text. Step across each row in fixed point, with 8-bit weights
+/// for bilinear sampling. The uncovered corners are outside the round LCD.
+fn rotate_pixels(width: u16, height: u16, pixels: &[u16], angle_tenths: u16, out: &mut Vec<u16>) {
+    const ONE: i64 = 1 << 16;
+    let (w, h) = (usize::from(width), usize::from(height));
+    assert_eq!(pixels.len(), w * h);
+    out.resize(pixels.len(), 0);
+    if pixels.is_empty() {
+        return;
+    }
+    let (sin, cos) = (f64::from(angle_tenths) / 10.0).to_radians().sin_cos();
+    let (sin, cos) = ((sin * ONE as f64).round() as i64, (cos * ONE as f64).round() as i64);
+    let (max_x, max_y) = (i64::from(width) - 1, i64::from(height) - 1);
+    let mut x0 = (max_x * (ONE - cos) - max_y * sin) / 2;
+    let mut y0 = (max_y * (ONE - cos) + max_x * sin) / 2;
+    for row in out.chunks_exact_mut(w) {
+        let (mut sx, mut sy) = (x0, y0);
+        for dst in row {
+            let (x, y) = (sx, sy);
+            sx += cos;
+            sy -= sin;
+            if x < -ONE / 2 || y < -ONE / 2 || x > max_x * ONE + ONE / 2 || y > max_y * ONE + ONE / 2 {
+                *dst = 0;
+                continue;
+            }
+            let (x, y) = (x.clamp(0, max_x * ONE), y.clamp(0, max_y * ONE));
+            let (ix, iy) = ((x >> 16) as usize, (y >> 16) as usize);
+            let (right, below) = ((ix + 1).min(w - 1), (iy + 1).min(h - 1));
+            let (a, b) = (u32::from(pixels[iy * w + ix]), u32::from(pixels[iy * w + right]));
+            let (c, d) = (u32::from(pixels[below * w + ix]), u32::from(pixels[below * w + right]));
+            let (fx, fy) = ((x >> 8) as u32 & 255, (y >> 8) as u32 & 255);
+            let channel = |shift: u32, mask: u32| {
+                let top = ((a >> shift) & mask) * (256 - fx) + ((b >> shift) & mask) * fx;
+                let bottom = ((c >> shift) & mask) * (256 - fx) + ((d >> shift) & mask) * fx;
+                ((top * (256 - fy) + bottom * fy + 32768) >> 16) as u16
+            };
+            *dst = channel(11, 31) << 11 | channel(5, 63) << 5 | channel(0, 31);
+        }
+        x0 += sin;
+        y0 += cos;
+    }
+}
+
 /// Turns raw RGB565 `pixels` clockwise by `turns` quarter turns into `out`,
 /// returning the rotated `(width, height)`.
 pub fn turn_pixels(width: u16, height: u16, pixels: &[u16], turns: u8, out: &mut Vec<u16>) -> (u16, u16) {
@@ -345,6 +405,40 @@ mod tests {
         // Only the low two bits count, as in the screen's own setting.
         assert_eq!(turn(&frame, 6), turn(&frame, 2));
         assert_eq!(turn(b"not q565", 1), None);
+    }
+
+    #[test]
+    fn precise_rotation_keeps_the_centre_and_resolves_tenths_clockwise() {
+        let mut pixels = vec![0; 241 * 241];
+        pixels[120 * 241 + 120] = 0xf81f;
+        pixels[20 * 241 + 120] = 0x07e0;
+        let mut out = Vec::new();
+        rotate_pixels(241, 241, &pixels, 376, &mut out);
+        assert_eq!(out[120 * 241 + 120], 0xf81f);
+        // A green dot 100 pixels above centre lands near (181.01, 40.77).
+        let dot = 41 * 241 + 181;
+        assert!(out[dot] > out[dot - 241] && out[dot - 241] > 0);
+        assert_eq!((out[dot] | out[dot - 241]) & !0x07e0, 0);
+        let previous = out.clone();
+        rotate_pixels(241, 241, &pixels, 377, &mut out);
+        assert!(out[dot + 1] > previous[dot + 1]);
+    }
+
+    #[test]
+    fn fractional_turn_keeps_the_visible_circle_filled_and_dimensions_fixed() {
+        let pixels = vec![0xffff; 320 * 320];
+        let (mut scratch, mut out) = (Vec::new(), Vec::new());
+        for angle in [1, 376, 899, 1361, 2250, 3599] {
+            encode_rotated_into(320, 320, &pixels, angle, &mut scratch, &mut out);
+            let (w, h, rotated) = decode(&out).unwrap();
+            assert_eq!((w, h), (320, 320));
+            for (i, &pixel) in rotated.iter().enumerate() {
+                let (x, y) = (2 * (i as i32 % 320) - 319, 2 * (i as i32 / 320) - 319);
+                if x * x + y * y <= 320 * 320 {
+                    assert_eq!(pixel, 0xffff, "angle {angle}, pixel {i}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -401,6 +401,16 @@ fn hundred() -> u8 {
 }
 
 impl Lcd {
+    /// Clockwise rotation of host-rendered frames, in tenths of a degree.
+    pub fn angle_tenths(&self) -> u16 {
+        (self.orientation * 10.0).round() as u16
+    }
+
+    /// The cooler can only turn its own screen in 90-degree steps.
+    pub fn builtin_turns(&self) -> u8 {
+        ((self.angle_tenths() + 450) / 900 % 4) as u8
+    }
+
     /// This screen with `light_brightness`, the brightness of every light, folded into
     /// its own: 50 % of 80 % is 40 %.
     pub fn at(&self, all: u8) -> Lcd {
@@ -433,15 +443,24 @@ pub struct Lcd {
     pub mode: LcdMode,
     #[serde(default = "hundred")]
     pub brightness: u8,
-    /// 0, 90, 180 or 270.
-    #[serde(default)]
-    pub orientation: u16,
+    /// Clockwise degrees. Keep the precise angle when switching to the built-in screen.
+    #[serde(default, serialize_with = "serialize_orientation")]
+    pub orientation: f64,
     /// For `mode = "web"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     /// For `mode = "web"`: frames per second, 1 to 30.
     #[serde(default = "default_fps")]
     pub fps: u8,
+}
+
+// Keep existing presets as integers so older versions can still read those profiles.
+fn serialize_orientation<S: serde::Serializer>(angle: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if angle.fract() == 0.0 {
+        serializer.serialize_u16(*angle as u16)
+    } else {
+        serializer.serialize_f64(*angle)
+    }
 }
 
 fn default_fps() -> u8 {
@@ -854,8 +873,8 @@ fn validate_setup(curves: &[CurveSpec], fans: &[Fan], lights: &[Light], lcds: &[
         if !seen.insert(&l.device) {
             bail!("lcd {} is listed twice", l.device);
         }
-        if l.orientation % 90 != 0 || l.orientation >= 360 {
-            bail!("lcd {}: orientation must be 0, 90, 180 or 270", l.device);
+        if !(0.0..360.0).contains(&l.orientation) || f64::from(l.angle_tenths()) / 10.0 != l.orientation {
+            bail!("lcd {}: orientation must be 0 to 359.9 degrees in 0.1 degree steps", l.device);
         }
         if l.brightness > 100 {
             bail!("lcd {}: brightness is 0 to 100", l.device);
@@ -1083,6 +1102,27 @@ mod tests {
         assert_eq!(c.light_brightness, 40);
         assert!(c.to_toml().unwrap().contains("light_brightness = 40"));
         assert!(Config::parse("light_brightness = 101\n").is_err());
+    }
+
+    #[test]
+    fn precise_lcd_angles_survive_profiles_and_round_only_for_the_cooler() {
+        let parse = |v: &str| Config::parse(&format!("[[lcd]]\ndevice = \"kraken\"\nmode = \"frames\"\norientation = {v}\n"));
+        for (v, tenths, turns) in [
+            ("0", 0, 0), ("37.6", 376, 0), ("45", 450, 1), ("90", 900, 1),
+            ("180", 1800, 2), ("270", 2700, 3), ("314.9", 3149, 3), ("359.9", 3599, 0),
+        ] {
+            let c = parse(v).unwrap();
+            assert_eq!(c.lcds[0].angle_tenths(), tenths);
+            assert_eq!(c.lcds[0].builtin_turns(), turns);
+            let profile = c.setup().to_toml().unwrap();
+            assert!(profile.lines().any(|line| line == format!("orientation = {v}")));
+            assert_eq!(Config::parse(&profile).unwrap(), c);
+            let json = serde_json::to_string(&c).unwrap();
+            assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), c);
+        }
+        for v in ["-0.1", "37.65", "360", "nan", "inf"] {
+            assert!(parse(v).is_err(), "{v}");
+        }
     }
 
     #[test]

@@ -2189,6 +2189,8 @@
   /* ------------------------------------------------------------------- LCD */
 
   const KRAKENDIAL = 'http://127.0.0.1:30640/';
+  // Match Lcd::builtin_turns. Switching modes leaves the precise angle saved.
+  const builtinAngle = (angle) => (Math.round(angle / 90) * 90) % 360;
   // The service's Local API when camless.toml sets none: camless_core::DEFAULT_API.
   const API_DEFAULT = { enabled: true, listen: '127.0.0.1:30641' };
 
@@ -2294,6 +2296,8 @@
     const z3 = !linux() && !S.server.sandbox && S.device(dev)?.z3_web ? z3PageControls(dev) : null;
     // The Z3 accepts only the beta page control, never arbitrary frames.
     const stills = () => { const d = S.device(dev); return !!(d && d.lcd && d.lcd.frames === false); };
+    const precise = () => L().mode !== 'liquid' && (!stills() || (!!z3 && L().mode === 'web'));
+    const angle = () => precise() ? L().orientation : builtinAngle(L().orientation);
     const mode = choice({
       options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(z3 ? [{ value: 'web', label: 'Web page (beta)' }] : stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
       value: L().mode, label: 'Display mode',
@@ -2325,7 +2329,8 @@
     const br = slider({ min: 0, max: 100, step: 5, value: L().brightness, label: 'Brightness', format: (v) => v + '%', onInput: (v) => S.editLcd(dev, (l) => { l.brightness = v; }, { live: true }), onChange: () => S.save() });
     const rBr = row('Brightness', '', br);
     const rotVal = h('<span class="cam-small num"></span>');
-    const rRot = row('Rotate display', 'Match the tubes to how the cooler is installed.', [rotVal, button('Rotate 90°', { icon: 'rotate', small: true, onClick: () => rotateDialog(dev) })]);
+    const rotate = button('Rotate', { icon: 'rotate', small: true, onClick: () => rotateDialog(dev, angle(), precise()) });
+    const rRot = row('Rotate display', '', [rotVal, rotate]);
     ctl.append(rMode, rUrl, rFps);
     if (z3) ctl.append(z3.row);
     ctl.append(rBr, rRot);
@@ -2339,7 +2344,10 @@
       const all = S.allBrightness(), managed = ((S.config && S.config.lcd) || []).some((x) => x.device === dev);
       rBr.hint(managed && all < 100 ? globalHint(l.brightness, all) : '');
       fps.set(l.fps || 10);
-      rotVal.textContent = l.orientation + '°';
+      rotVal.textContent = angle() + '°';
+      rotate.lastElementChild.textContent = precise() ? 'Rotate' : 'Rotate 90°';
+      rRot.hint(precise() ? 'Choose a preset or adjust the angle in 0.1° steps.'
+        : 'The built-in screen rotates in 90° steps.');
       rUrl.hidden = l.mode !== 'web';
       rFps.hidden = rUrl.hidden;
       const api = Object.assign({}, API_DEFAULT, S.config && S.config.api);
@@ -2353,7 +2361,7 @@
           ? `CAM's pages work here, in a hidden ${linux() ? 'Chrome, Chromium, Edge or Brave' : 'Edge'} window that takes memory and CPU.${dialHint(dev)}`
           : `A program on this PC posts frames to <code>http://${esc(api.listen)}/v1/lcd/frame</code>. When they stop, the screen goes back to the cooler’s own display.${api.enabled === false ? ' <b>Turn on Local API in Settings first.</b>' : ''}`);
       cap1.textContent = l.mode === 'liquid' ? 'Liquid temperature, drawn by the cooler' : l.mode === 'web' ? '' : 'Frames from a program';
-      cv.setAttribute('aria-label', `Screen preview: ${cap1.textContent || 'a web page'}, ${l.brightness}% brightness, rotated ${l.orientation}°`);
+      cv.setAttribute('aria-label', `Screen preview: ${cap1.textContent || 'a web page'}, ${l.brightness}% brightness, rotated ${angle()}°`);
       webState();
     }
     function webState() {
@@ -2367,30 +2375,84 @@
     track(S.on('state', webState));
     refresh();
     let time = 0;
-    track(S.on('frame', (dt) => { time += dt; drawHeadInstalled(cv, dev, time, { orientation: L().orientation }); }));
+    track(S.on('frame', (dt) => { time += dt; drawHeadInstalled(cv, dev, time, { orientation: angle() }); }));
     host.appendChild(el);
   }
 
-  function rotateDialog(dev) {
-    let pick = S.lcdOf(dev).orientation;
+  function rotateDialog(dev, initial, precise) {
+    let pick = initial;
     modal({
       title: 'Screen rotation',
-      render(body) {
+      render(body, dialog) {
         body.appendChild(h('<p class="cam-hint cam-lead">Match the tubes to how the cooler is installed.</p>'));
         const grid = h('<div class="cam-rot" role="radiogroup" aria-label="Screen rotation"></div>');
+        const presets = [0, 90, 180, 270];
         const cvs = [];
-        for (const d of [0, 90, 180, 270]) {
+        const rotationHint = () => `Clockwise in 0.1° steps. The built-in screen uses ${builtinAngle(pick)}°.`;
+        let preview, range, field, error, hint;
+        function choose(degrees, typing = false) {
+          pick = degrees;
+          presets.forEach((d, i) => grid.children[i].setAttribute('aria-checked', String(d === pick)));
+          if (!precise) return;
+          if (!typing) field.value = n1(pick);
+          range.set(pick);
+          field.removeAttribute('aria-invalid');
+          error.textContent = '';
+          dialog.buttons[1].disabled = false;
+          hint.textContent = rotationHint();
+          draw();
+        }
+        for (const d of presets) {
           const b = h(`<button type="button" role="radio" aria-checked="${d === pick}"><canvas aria-hidden="true"></canvas><span>${d}°</span></button>`);
-          b.addEventListener('click', () => { pick = d; grid.querySelectorAll('button').forEach((x, i) => x.setAttribute('aria-checked', String([0, 90, 180, 270][i] === pick))); });
+          b.addEventListener('click', () => choose(d));
           grid.appendChild(b);
           cvs.push([b.querySelector('canvas'), d]);
         }
         body.appendChild(grid);
-        const draw = () => { for (const [cv, d] of cvs) drawHeadInstalled(cv, dev, 0, { orientation: d, shadow: false }); };
+        if (precise) {
+          const section = h('<div class="cam-rot-fine"><canvas aria-hidden="true"></canvas><div><div class="cam-rot-heading"><b>Advanced rotation</b><span class="cam-num">°</span></div><p class="cam-field-err" role="alert"></p><p class="cam-hint"></p></div></div>');
+          preview = section.querySelector('canvas');
+          hint = section.querySelector('.cam-hint');
+          hint.textContent = rotationHint();
+          error = section.querySelector('.cam-field-err');
+          range = slider({ min: 0, max: 359.9, step: 0.1, value: pick, label: 'Screen angle', format: (v) => v + '°', onInput: (v) => choose(v) });
+          field = input({ value: n1(pick), label: 'Rotation in degrees', onEnter: () => dialog.buttons[1].click() });
+          field.inputMode = 'decimal';
+          field.addEventListener('input', () => {
+            const text = field.value.trim().replace(',', '.');
+            if (/^\d{1,3}(\.\d)?$/.test(text) && Number(text) < 360) {
+              choose(Number(text), true);
+            } else {
+              field.setAttribute('aria-invalid', 'true');
+              error.textContent = 'Enter 0 to 359.9 degrees with up to one decimal place.';
+              dialog.buttons[1].disabled = true;
+            }
+          });
+          field.addEventListener('keydown', (e) => {
+            if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+            e.preventDefault();
+            choose((Math.round(pick * 10) + (e.key === 'ArrowUp' ? 1 : -1) + 3600) % 3600 / 10);
+          });
+          section.querySelector('.cam-num').prepend(field);
+          error.before(range);
+          body.appendChild(section);
+          if (S.device(dev)?.z3_web) {
+            body.appendChild(h('<p class="cam-hint">Changing the angle stops live updates. Preview the page again to resume.</p>'));
+          }
+        }
+        function draw() {
+          for (const [cv, d] of cvs) drawHeadInstalled(cv, dev, 0, { orientation: d, shadow: false });
+          if (preview) drawHeadInstalled(preview, dev, 0, { orientation: pick, shadow: false });
+        }
         requestAnimationFrame(draw);
         track(S.on('state', draw));
       },
-      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => { S.editLcd(dev, (l) => { l.orientation = pick; }); toast(`Screen rotated to ${pick}°.`); } }],
+      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => {
+        // Opening the built-in screen's dialog must not round a saved web angle.
+        if (pick === initial && S.config?.lcd?.some((l) => l.device === dev)) return;
+        S.editLcd(dev, (l) => { l.orientation = pick; });
+        toast(`Screen rotation set to ${pick}°.`);
+      } }],
     });
   }
 

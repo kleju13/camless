@@ -176,7 +176,7 @@ pub fn import(dir: &Path) -> Result<Imported> {
             }
         };
         let url = if mode == LcdMode::Web { url } else { String::new() };
-        cfg.lcds.push(Lcd { device: dev.id.into(), mode, brightness, orientation: 0, url, fps: 10 });
+        cfg.lcds.push(Lcd { device: dev.id.into(), mode, brightness, orientation: 0.0, url, fps: 10 });
     }
 
     cfg.validate()?;

@@ -99,8 +99,10 @@ mode = "web"                  # liquid | frames (POST /v1/lcd/frame) | web
 url = "http://127.0.0.1:30640/"  # web mode appends ?kraken=1
 fps = 10                      # max frames per second in web mode
 brightness = 100
-orientation = 0
+orientation = 0               # clockwise degrees, 0 to 359.9 in steps of 0.1
 ```
+
+For a cooler mounted at an angle, you can set `orientation = 37.6`. Web pages and frames from the API use the exact angle. The built-in liquid temperature screen uses the nearest 90° preset. Before downgrading to an older version, save a 0°, 90°, 180° or 270° preset in web or frames mode for each profile that uses a custom angle.
 
 `camless import-cam` generates a config from CAM's files in `%APPDATA%\NZXT CAM\DataStorage\latest\user` (curves, fan nicknames, lighting and LCD mode). On Linux, pass a copy of that folder from Windows.
 

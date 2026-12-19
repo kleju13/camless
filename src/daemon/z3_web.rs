@@ -271,7 +271,7 @@ impl Daemon {
             round: true,
         };
         let (tx, rx) = sync_channel(usize::from(MAX_FPS) + 1);
-        let renderer = web::Renderer::start_rotated(&id, page, (lcd.orientation / 90) as u8, self.shared.clone(), tx);
+        let renderer = web::Renderer::start_rotated(&id, page, lcd.angle_tenths(), self.shared.clone(), tx);
         self.z3_web_error = None;
         let now = Instant::now();
         let mut playback = Playback::new(now);
@@ -451,7 +451,7 @@ mod tests {
             device: "kraken-z3".into(),
             mode: LcdMode::Web,
             brightness: 100,
-            orientation: 0,
+            orientation: 0.0,
             url: "http://127.0.0.1:30640/".into(),
             fps: 10,
         });

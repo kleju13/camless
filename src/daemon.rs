@@ -82,8 +82,8 @@ pub struct Snapshot {
     pub readings: Readings,
     pub cpu_name: String,
     pub gpu_name: Option<String>,
-    /// The connected LCD in frames mode: (device id, width, height).
-    pub frame_target: Option<(String, u16, u16)>,
+    /// The connected LCD in frames mode: (device id, width, height, clockwise tenths of a degree).
+    pub frame_target: Option<(String, u16, u16, u16)>,
 }
 
 struct Slot {
@@ -782,7 +782,7 @@ impl Daemon {
             match dev.lcd() {
                 None => notes.push(format!("lcd {id}: this device has no screen")),
                 Some(lcd) => {
-                    let shown = lcd.settings(c.brightness, (c.orientation / 90) as u8).and_then(|_| match c.mode {
+                    let shown = lcd.settings(c.brightness, c.builtin_turns()).and_then(|_| match c.mode {
                         LcdMode::Liquid => lcd.show_builtin(),
                         LcdMode::Web if z3_web::supported(&s.info) => lcd.show_builtin(),
                         LcdMode::Frames | LcdMode::Web if !frames => {
@@ -1158,17 +1158,16 @@ impl Daemon {
             let Some(s) = self.slots.iter().find(|s| s.found.id == c.device && s.dev.is_some()) else { continue };
             let Some(lcd) = s.info.lcd.as_ref().filter(|l| l.frames) else { continue };
             let page = web::Page { url: c.url.clone(), fps: c.fps, width: lcd.width, height: lcd.height, round: lcd.round };
-            let turns = (c.orientation / 90) as u8 & 3;
-            want.insert(c.device.clone(), (page, turns));
+            want.insert(c.device.clone(), (page, c.angle_tenths()));
         }
         self.pages.retain(|device, r| want.get(device).is_some_and(|(page, _)| *page == r.renderer.page));
         let mut notes = Vec::new();
-        for (device, (page, turns)) in want {
+        for (device, (page, angle_tenths)) in want {
             if let Some(r) = self.pages.get(&device) {
-                r.renderer.set_turns(turns);
+                r.renderer.set_angle(angle_tenths);
             } else {
                 notes.push(format!("{device}: opening {} for the LCD", page.url));
-                let renderer = web::Renderer::start_rotated(&device, page, turns, self.shared.clone(), self.frames.clone());
+                let renderer = web::Renderer::start_rotated(&device, page, angle_tenths, self.shared.clone(), self.frames.clone());
                 self.pages.insert(device, Rendering { renderer, logged: None, shown: false });
             }
         }
@@ -1282,7 +1281,7 @@ impl Daemon {
         let frame_target = self.cfg.lcds.iter().filter(|c| c.mode == LcdMode::Frames).find_map(|c| {
             let s = self.slots.iter().find(|s| s.found.id == c.device && s.dev.is_some())?;
             let lcd = s.info.lcd.as_ref().filter(|l| l.frames)?;
-            Some((c.device.clone(), lcd.width, lcd.height))
+            Some((c.device.clone(), lcd.width, lcd.height, c.angle_tenths()))
         });
         let mut snap = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         *snap = Snapshot {

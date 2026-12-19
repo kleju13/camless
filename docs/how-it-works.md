@@ -144,6 +144,12 @@ For Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
+## LCD rotation
+
+In *Lighting → LCD Display*, select *Web page* or *Frames from a program* and click **Rotate**. Pick a preset or enter a clockwise angle under **Advanced rotation**. The field accepts `37.6` and `37,6`. The arrow keys adjust it by 0.1°. Match the tubes in the preview to the fittings on your cooler, then click **Save**.
+
+camless rotates the complete picture, including any background the page handed over. The cooler draws the built-in liquid temperature screen itself, so it uses the nearest 90° preset. Switching back to a page or frames restores the precise angle. In the Z3 beta, changing the angle stops live updates. Preview the page again before restarting them.
+
 ## Web pages on the LCD
 
 `mode = "web"` emulates NZXT CAM's Web Integration so pages like [KrakenDial](https://github.com/kleju13/krakendial) work unmodified:
@@ -156,14 +162,14 @@ For an offline [Kraken Z3 preview](protocol.md#z53-web-display), run `camless lc
 
 ### Kraken Z3 pages in the Windows beta
 
-This experiment requires matching Windows 0.6.3-beta.7 app and service builds, one Kraken Z3 (`1e71:3008`, firmware 5.11.0), the local API and Edge or Chrome. **New image uploads have not been verified on hardware.** The cooler may keep page images after you stop. We cannot rule out flash wear from slot operations. See [the evidence and limits](protocol.md#image-slots-and-the-flash-splash-screen).
+This experiment requires matching Windows beta builds of the app and service, one Kraken Z3 (`1e71:3008`, firmware 5.11.0), the local API and Edge or Chrome. [A Z53 owner](https://github.com/kleju13/camless/issues/62#issuecomment-7868937247) confirmed live monitoring and the return to liquid temperature in beta.7. Custom angles and animation speed still need a hardware check. The cooler may keep page images after you stop. We cannot rule out flash wear from slot operations. See [the evidence and limits](protocol.md#image-slots-and-the-flash-splash-screen).
 
 1. Keep the PC idle. Quit CAM from the tray, close other cooler control apps and check liquid temperature, pump and fans. Run the camless window as a regular user with the service running.
 2. On the Kraken's LCD panel, select **Web page (beta)** and enter the address of a page you trust. For a local KrakenDial server the default is `http://127.0.0.1:30640/`. Saving the address leaves the built-in screen active.
 3. Choose **Preview on LCD**. Watch for up to two different images, then liquid temperature about five seconds after the first image. Check colors, orientation and cooling. If anything looks wrong, stop here. If liquid temperature fails to return, follow the [recovery steps](../CONTRIBUTING.md#test-the-kraken-z3-display).
 4. If everything looks right, choose **Start live updates** within 90 seconds. Set **Live frame limit** from 1 to 15 fps. You can adjust it while the page is running. Faster updates mean more slot writes. Closing the window keeps the page running. **Stop** ends the session and requests the liquid screen.
 
-The counter shows transfers confirmed by the cooler over the last two seconds. A still page can read 0 fps. Full checks make the first uploads slower. The faster path requires all 16 slots to have been allocated and verified by this driver. The selected rate is a ceiling. Physical refresh speed on the Z53 is still unknown.
+The counter shows transfers confirmed by the cooler over the last two seconds. camless sends sensor readings once a second and skips identical images. A page showing only readings can show 0.5 or 1 fps. A still page can read 0 fps. Full checks make the first uploads slower. The faster path requires all 16 slots to have been allocated and verified by this driver. The selected rate is a ceiling. Physical refresh speed on the Z53 is still unknown.
 
 The first upload needs two free slots. If CAM or a previous service instance filled the cooler, camless leaves those images alone. Disable CAM startup, shut down the PC fully, switch off the power supply for 30 seconds, then power up with CAM closed and recheck cooling. A service restart loses track of slot ownership. The page never resumes automatically.
 

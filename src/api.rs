@@ -651,7 +651,7 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             if cts.next().is_some() || ct != Some("application/octet-stream") {
                 return write_text(stream, 415, "Content-Type must be application/octet-stream");
             }
-            let Some((device, width, height)) = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).frame_target.clone() else {
+            let Some((device, width, height, angle_tenths)) = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).frame_target.clone() else {
                 return write_text(stream, 409, "no connected LCD is in frames mode");
             };
             if req.headers("Transfer-Encoding").next().is_some() {
@@ -703,8 +703,16 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
                     return write_text(stream, 400, &msg);
                 }
             };
-            // Encoded here, so the cooling loop only has to send it.
-            let code = match ctx.frames.try_send(Event::Frame { device, q565: q565::encode(width, height, &pixels) }) {
+            // Keep the driver's quarter-turn path. For a precise angle, sample on
+            // this worker and bypass the driver's rotation to avoid turning twice.
+            let frame = if angle_tenths % 900 == 0 {
+                Event::Frame { device, q565: q565::encode(width, height, &pixels) }
+            } else {
+                let mut out = Vec::new();
+                q565::encode_rotated_into(width, height, &pixels, angle_tenths, &mut Vec::new(), &mut out);
+                Event::ReadyFrame { device, q565: out.into(), rotated: true }
+            };
+            let code = match ctx.frames.try_send(frame) {
                 Ok(()) => 202,
                 // The device is still busy with earlier frames; the client should slow down.
                 Err(TrySendError::Full(_)) => 429,
@@ -938,11 +946,11 @@ mod tests {
     }
 
     fn start_test_api(
-        frame_target: Option<(&str, u16, u16)>,
+        frame_target: Option<(&str, u16, u16, u16)>,
     ) -> (SocketAddr, std::sync::mpsc::Receiver<Event>, &'static AtomicBool) {
         let mut snap = Snapshot::default();
         snap.status.version = "test".into();
-        snap.frame_target = frame_target.map(|(d, w, h)| (d.to_string(), w, h));
+        snap.frame_target = frame_target.map(|(d, w, h, angle)| (d.to_string(), w, h, angle));
         let shared = Arc::new(Mutex::new(snap));
         let history = Arc::new(Mutex::new(History::new(None)));
         let games = Arc::new(Mutex::new(Vec::new()));
@@ -1028,7 +1036,7 @@ mod tests {
 
     #[test]
     fn stalled_clients_do_not_block_status_or_stop() {
-        let (addr, _rx, stop) = start_test_api(Some(("kraken", 4, 4)));
+        let (addr, _rx, stop) = start_test_api(Some(("kraken", 4, 4, 0)));
         let host = addr.to_string();
 
         // Open two slowloris connections: one partial header, one POST withholding its frame body.
@@ -1147,8 +1155,30 @@ mod tests {
     }
 
     #[test]
+    fn precise_lcd_frames_arrive_rotated_once_in_both_input_formats() {
+        let (addr, rx, stop) = start_test_api(Some(("kraken", 3, 3, 1276)));
+        for bytes in [vec![255, 0, 0, 255], vec![0xf8, 0]] {
+            let mut body = vec![0; bytes.len() * 9];
+            body[bytes.len()..2 * bytes.len()].copy_from_slice(&bytes);
+            let mut req = format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+            req.extend_from_slice(&body);
+            assert_eq!(raw_exchange(addr, &req).0, 202);
+            let Event::ReadyFrame { device, q565, rotated: true } = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+                panic!("expected a pre-rotated frame");
+            };
+            assert_eq!(device, "kraken");
+            let (w, h, pixels) = q565::decode(&q565).unwrap();
+            assert_eq!((w, h), (3, 3));
+            // Top centre moved clockwise to the lower right.
+            assert!(pixels[8] > pixels[5] && pixels[5] > 0);
+            assert_eq!(pixels[1], 0);
+        }
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
     fn lcd_frame_validates_length_encoding_and_accepts_frames() {
-        let (addr, rx, _stop) = start_test_api(Some(("kraken", 2, 2)));
+        let (addr, rx, _stop) = start_test_api(Some(("kraken", 2, 2, 0)));
         let host = addr.to_string();
 
         // Missing Content-Length -> 411.

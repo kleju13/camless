@@ -318,7 +318,8 @@ fn check(path: &Path) -> Result<()> {
         }
     }
     for l in &cfg.lcds {
-        println!("lcd {}: {:?} at {} %, {}°", l.device, l.mode, l.at(cfg.light_brightness).brightness, l.orientation);
+        let angle = if l.mode == config::LcdMode::Liquid { f64::from(l.builtin_turns()) * 90.0 } else { l.orientation };
+        println!("lcd {}: {:?} at {} %, {}°", l.device, l.mode, l.at(cfg.light_brightness).brightness, angle);
     }
     Ok(())
 }

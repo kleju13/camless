@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ pub struct State {
 
 pub struct Renderer {
     pub page: Page,
-    turns: Arc<AtomicU8>,
+    angle_tenths: Arc<AtomicU16>,
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<State>>,
 }
@@ -63,33 +63,33 @@ impl Renderer {
         Self::spawn(device, page, 0, false, shared, events)
     }
 
-    /// Starts a renderer that pre-rotates frames by `turns` quarter turns and sends
+    /// Starts a renderer that pre-rotates frames clockwise in tenths of a degree and sends
     /// zero-copy `Event::ReadyFrame` events.
     pub fn start_rotated(
         device: &str,
         page: Page,
-        turns: u8,
+        angle_tenths: u16,
         shared: Arc<Mutex<Snapshot>>,
         events: SyncSender<Event>,
     ) -> Renderer {
-        Self::spawn(device, page, turns, true, shared, events)
+        Self::spawn(device, page, angle_tenths, true, shared, events)
     }
 
     fn spawn(
         device: &str,
         page: Page,
-        turns: u8,
+        angle_tenths: u16,
         ready_event: bool,
         shared: Arc<Mutex<Snapshot>>,
         events: SyncSender<Event>,
     ) -> Renderer {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(State::default()));
-        let turns = Arc::new(AtomicU8::new(turns & 3));
+        let angle_tenths = Arc::new(AtomicU16::new(angle_tenths));
         let job = Job {
             device: device.to_string(),
             page: page.clone(),
-            turns: turns.clone(),
+            angle_tenths: angle_tenths.clone(),
             ready_event,
             shared,
             events,
@@ -100,11 +100,11 @@ impl Renderer {
         if let Err(e) = spawned {
             state.lock().unwrap_or_else(|e| e.into_inner()).error = Some(format!("starting the renderer: {e}"));
         }
-        Renderer { page, turns, stop, state }
+        Renderer { page, angle_tenths, stop, state }
     }
 
-    pub fn set_turns(&self, turns: u8) {
-        self.turns.store(turns & 3, Ordering::Relaxed);
+    pub fn set_angle(&self, angle_tenths: u16) {
+        self.angle_tenths.store(angle_tenths, Ordering::Relaxed);
     }
 
     pub fn state(&self) -> State {
@@ -123,7 +123,7 @@ impl Drop for Renderer {
 struct Job {
     device: String,
     page: Page,
-    turns: Arc<AtomicU8>,
+    angle_tenths: Arc<AtomicU16>,
     ready_event: bool,
     shared: Arc<Mutex<Snapshot>>,
     events: SyncSender<Event>,
@@ -245,7 +245,7 @@ impl Job {
         // The page's latest frame, for duplicate-frame skipping and the handoff into
         // backdrop mode; freed once a backdrop starts.
         let mut last_png = Vec::new();
-        let mut last_turns = self.turns.load(Ordering::Relaxed) & 3;
+        let mut last_angle = self.angle_tenths.load(Ordering::Relaxed);
         let mut px_scratch = Vec::new();
         let mut rot_scratch = Vec::new();
         let mut q565_scratch = Vec::new();
@@ -261,19 +261,19 @@ impl Job {
                 return Ok(());
             }
             let now = Instant::now();
-            let turns = self.turns.load(Ordering::Relaxed) & 3;
-            if turns != last_turns {
+            let angle_tenths = self.angle_tenths.load(Ordering::Relaxed);
+            if angle_tenths != last_angle {
                 if back.active() {
                     next_tick = now;
-                    last_turns = turns;
+                    last_angle = angle_tenths;
                 } else if !last_png.is_empty() {
                     let q565 =
-                        q565_from_png_turned(&last_png, w, h, turns, &mut px_scratch, &mut rot_scratch, &mut q565_scratch)?;
+                        q565_from_png_turned(&last_png, w, h, angle_tenths, &mut px_scratch, &mut rot_scratch, &mut q565_scratch)?;
                     if self.send_frame(&q565).is_ok() {
                         times.push_back(now);
                     }
                     last = Some((q565, now));
-                    last_turns = turns;
+                    last_angle = angle_tenths;
                 }
             }
             if now >= next_data {
@@ -293,7 +293,7 @@ impl Job {
             // With a background, frames go out at the page's rate whether the page
             // changes or not.
             if back.active() && now >= next_tick {
-                if back.next_turned_into(now - ticked, turns, &mut q565_scratch) {
+                if back.next_rotated_into(now - ticked, angle_tenths, &mut q565_scratch) {
                     let q565: Arc<[u8]> = Arc::from(q565_scratch.as_slice());
                     if self.send_frame(&q565).is_ok() {
                         times.push_back(now);
@@ -337,9 +337,9 @@ impl Job {
                     let png = cdp::base64_decode(p["data"].as_str().unwrap_or_default())?;
                     if back.active() {
                         back.page_frame(&png, w, h)?;
-                    } else if png != last_png || turns != last_turns {
+                    } else if png != last_png || angle_tenths != last_angle {
                         let q565 =
-                            q565_from_png_turned(&png, w, h, turns, &mut px_scratch, &mut rot_scratch, &mut q565_scratch)?;
+                            q565_from_png_turned(&png, w, h, angle_tenths, &mut px_scratch, &mut rot_scratch, &mut q565_scratch)?;
                         if self.stopped() {
                             continue;
                         }
@@ -347,7 +347,7 @@ impl Job {
                             times.push_back(Instant::now());
                         }
                         last = Some((q565, Instant::now()));
-                        last_turns = turns;
+                        last_angle = angle_tenths;
                         last_png = png;
                     }
                     // On a fixed beat from the last ack, so the time a frame takes to
@@ -468,18 +468,13 @@ fn q565_from_png_turned(
     png_bytes: &[u8],
     w: u16,
     h: u16,
-    turns: u8,
+    angle_tenths: u16,
     px: &mut Vec<u16>,
     rot: &mut Vec<u16>,
     out: &mut Vec<u8>,
 ) -> Result<Arc<[u8]>> {
     rgb565_from_png_into(png_bytes, w, h, px)?;
-    if turns & 3 == 0 {
-        q565::encode_into(w, h, px, out);
-    } else {
-        let (tw, th) = q565::turn_pixels(w, h, px, turns, rot);
-        q565::encode_into(tw, th, rot, out);
-    }
+    q565::encode_rotated_into(w, h, px, angle_tenths, rot, out);
     Ok(Arc::from(out.as_slice()))
 }
 
@@ -1448,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn q565_from_png_turned_matches_q565_turn_for_all_orientations() {
+    fn page_rotation_preserves_presets_and_interpolates_precise_angles() {
         let mut png_bytes = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut png_bytes, 3, 2);
@@ -1464,8 +1459,14 @@ mod tests {
         let base = q565_from_png(&png_bytes, 3, 2).unwrap();
         let (mut px, mut rot, mut out) = (Vec::new(), Vec::new(), Vec::new());
         for turns in 0..4 {
-            let turned = q565_from_png_turned(&png_bytes, 3, 2, turns, &mut px, &mut rot, &mut out).unwrap();
+            let turned = q565_from_png_turned(&png_bytes, 3, 2, u16::from(turns) * 900, &mut px, &mut rot, &mut out).unwrap();
             assert_eq!(turned.as_ref(), q565::turn(&base, turns).unwrap().as_slice(), "turns={turns}");
         }
+        let custom = q565_from_png_turned(&png_bytes, 3, 2, 376, &mut px, &mut rot, &mut out).unwrap();
+        let (w, h, pixels) = q565::decode(&custom).unwrap();
+        assert_eq!((w, h), (3, 2));
+        // The green pixel at top centre now blends with the red pixel on its left.
+        let [red, green, blue] = q565::rgb888(pixels[1]);
+        assert!(red > 0 && green > red && blue < red);
     }
 }
