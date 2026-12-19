@@ -24,6 +24,9 @@ use camless_core::status::{Device, FanChannel, LcdInfo, LightChannel, Unit};
 use hidapi::{HidApi, HidDevice};
 use std::time::{Duration, Instant};
 
+mod lcd_test;
+pub use lcd_test::Screen;
+
 pub const X3: Model = Model::hid(NZXT_VID, 0x2007, "kraken-x3", "Kraken X3", open);
 /// A later X3; liquidctl and the Linux driver treat it as the same cooler.
 pub const X3_2014: Model = Model::hid(NZXT_VID, 0x2014, "kraken-x3-2014", "Kraken X3", open);
@@ -247,6 +250,7 @@ pub struct Kraken3 {
     accessories: Vec<hue2::ChannelAccessories>,
     turns: u8,
     streaming: bool,
+    testing_lcd: bool,
 }
 
 fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
@@ -263,7 +267,7 @@ fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
     } else {
         hue2::read_accessories(&hid, kind.lights.len()).unwrap_or_default()
     };
-    Ok(Box::new(Kraken3 { model: found.model, kind, hid, usb: None, firmware, accessories, turns: 0, streaming: false }))
+    Ok(Box::new(Kraken3 { model: found.model, kind, hid, usb: None, firmware, accessories, turns: 0, streaming: false, testing_lcd: false }))
 }
 
 impl Kraken3 {
@@ -274,10 +278,23 @@ impl Kraken3 {
     fn status(&mut self) -> Result<Status> {
         let msg = match hid::pending(&self.hid).into_iter().rev().find(|m| m.first() == Some(&0x75)) {
             Some(m) => m,
+            None if self.testing_lcd => {
+                hid::write(&self.hid, &[0x74, 0x01])?;
+                hid::read_prefix_within(&self.hid, &[0x75], STREAM_REPLY_TIMEOUT)?
+            }
             None if self.kind.asks => hid::request(&self.hid, &[0x74, 0x01], &[0x75])?,
             None => hid::read_prefix(&self.hid, &[0x75])?,
         };
         elite::parse_status(&msg).context("the cooler reported an invalid liquid temperature")
+    }
+
+    fn reading(&self, s: Status) -> Reading {
+        let fan = |rpm, duty| FanReading { rpm: Some(rpm), duty: Some(duty), connected: None };
+        let mut fans = vec![("pump", fan(s.pump_rpm, s.pump_duty))];
+        if self.kind.fan.is_some() {
+            fans.push(("fan", fan(s.fan_rpm, s.fan_duty)));
+        }
+        Reading { sensors: vec![("liquid", s.liquid_c)], fans }
     }
 
     fn curve(&self, fan: &str, duty_at: &dyn Fn(f32) -> u8) -> Option<Vec<u8>> {
@@ -363,6 +380,22 @@ impl Kraken3 {
 }
 
 impl Driver for Kraken3 {
+    fn z3_test_poll(&mut self) -> Result<Reading> {
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        hid::write(&self.hid, &[0x74, 1])?;
+        let msg = hid::read_prefix_within(&self.hid, &[0x75, 1], STREAM_REPLY_TIMEOUT)?;
+        Ok(self.reading(elite::parse_status(&msg).context("invalid cooling report")?))
+    }
+
+    fn z3_screen(&mut self, select: Option<Screen>) -> Result<Screen> {
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        if let Some(target) = select {
+            // A lost ACK can still leave the image on screen.
+            self.testing_lcd = matches!(target, Screen::Slot(_));
+        }
+        lcd_test::screen(&self.hid, select)
+    }
+
     fn z3_memory(&mut self) -> Result<camless_core::status::Z3Sample> {
         anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
         // Share the normal HID handle and bound the whole read, including all 16 slots.
@@ -420,12 +453,7 @@ impl Driver for Kraken3 {
 
     fn poll(&mut self) -> Result<Reading> {
         let s = self.status()?;
-        let fan = |rpm, duty| FanReading { rpm: Some(rpm), duty: Some(duty), connected: None };
-        let mut fans = vec![("pump", fan(s.pump_rpm, s.pump_duty))];
-        if self.kind.fan.is_some() {
-            fans.push(("fan", fan(s.fan_rpm, s.fan_duty)));
-        }
-        Ok(Reading { sensors: vec![("liquid", s.liquid_c)], fans })
+        Ok(self.reading(s))
     }
 
     fn set_duties(&mut self, duties: &[(&str, u8)]) -> Result<()> {

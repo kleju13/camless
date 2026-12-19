@@ -252,8 +252,15 @@ impl Backend {
                 let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.import_file(body)
             }
-            ("POST", "capture/start" | "capture/stop" | "capture/memory") if self.sandbox || self.ui_dir.is_some() => {
+            ("POST", "capture/start" | "capture/stop" | "capture/memory" | "capture/test") if self.sandbox || self.ui_dir.is_some() => {
                 return Reply::error(409, "capture requires the installed desktop UI");
+            }
+            #[cfg(windows)]
+            ("POST", "capture/test") if service::capture::enabled() => {
+                if body != br#"{"confirm":true}"# || self.lock().external_service_config.is_some() {
+                    return Reply::error(409, "Confirm the test in the app with your local configuration.");
+                }
+                service::capture::test_lcd(&self.path()).map_err(Into::into)
             }
             #[cfg(windows)]
             ("POST", "capture/memory") if service::capture::enabled() => {
@@ -1216,7 +1223,7 @@ mod tests {
     #[test]
     fn the_sandbox_touches_nothing_outside_the_config() {
         let (b, _) = fixture("camless-gui-sandbox");
-        for path in ["/api/capture/start", "/api/capture/stop", "/api/capture/memory"] {
+        for path in ["/api/capture/start", "/api/capture/stop", "/api/capture/memory", "/api/capture/test"] {
             assert_eq!(call(&b, "POST", path, json!({})).0, 409);
         }
         for action in ["start", "stop", "restart"] {

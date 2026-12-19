@@ -355,6 +355,16 @@ pub trait Driver {
         anyhow::bail!("not a Kraken Z3")
     }
 
+    /// A bounded, fresh cooling reading before and after a Z3 screen test.
+    fn z3_test_poll(&mut self) -> Result<Reading> {
+        self.poll()
+    }
+
+    /// Only the one-shot Windows beta diagnostic can select an existing Z3 image.
+    fn z3_screen(&mut self, _select: Option<kraken3::Screen>) -> Result<kraken3::Screen> {
+        anyhow::bail!("not a Kraken Z3")
+    }
+
     fn lcd(&mut self) -> Option<&mut dyn Lcd> {
         None
     }

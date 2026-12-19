@@ -58,9 +58,21 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ## Capturing CAM
 
+### Test the Kraken Z3 display
+
+The Windows 0.6.3-beta.6 app and service can briefly show an image already on a Kraken Z3 with firmware 5.11.0. This is the next test for [#62](https://github.com/kleju13/camless/issues/62). There is no need to record CAM, restart Windows or cut power.
+
+1. Keep the PC idle. Quit NZXT CAM from its tray icon and close other cooler control apps. Leave the camless service running with the local API enabled. Check the liquid temperature and pump speed. Run the camless window as a regular user.
+2. Choose **Settings → Devices → Test LCD**. An old image could contain private information or outdated readings. If that's OK, choose **Start test** and watch the Kraken. Expect a still image for about five seconds, then the built-in liquid temperature. The service continues to run the cooling curves.
+3. Check the pump, fans and LCD. Use **Copy result**, review the text and share it with what you saw. No photo or ZIP needed. If liquid temperature did not come back, stop testing and check the service and cooling. If the Kraken is your only supported LCD and cooling is normal, keep the PC idle and CAM closed. Stop the service, run `.\camless.exe lcd liquid` in PowerShell from the installation folder, then start the service again and check the LCD and fan speeds.
+
+If there is **no other matching frame**, keep the PC idle and choose **Settings → Service → Stop** before opening CAM. This pauses software curves. Show KrakenDial in CAM for 30 seconds, quit CAM from the tray, then start the camless service again. Check cooling before trying **Test LCD** once more.
+
+The test checks whether the service can open USB interface 0, then releases it without sending any image data. It separately checks display selection over HID. It does not read the image itself, create or delete slots, change the splash screen or upload results. A successful response still needs a visual check.
+
 ### Check Kraken Z3 LCD memory
 
-The [Z53 memory check in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7839818384) is complete. For the new recording, skip to [Kraken Z3 display](#kraken-z3-display-in-the-windows-beta).
+The [Z53 memory check in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7839818384) is complete. For the current test, see [Test the Kraken Z3 display](#test-the-kraken-z3-display).
 
 To check memory separately, use **Settings → Devices → Check LCD memory** with one Kraken Z3 on firmware 5.11.0 in the Windows beta. Keep the local API enabled and run the window as a regular user. The check reads the table of 16 image slots without sending images or changing slots. It runs in the service, with no recorder download.
 

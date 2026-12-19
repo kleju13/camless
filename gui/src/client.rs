@@ -109,7 +109,9 @@ fn request(addr: &str, method: &str, path: &str, json: Option<&str>) -> Result<S
         bail!("{addr:?} is not a loopback address");
     }
     let mut s = TcpStream::connect_timeout(&sock, Duration::from_millis(300))?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    // The Z3 test returns only after the service has switched back to liquid.
+    let timeout = if path == "/v1/lcd/z3-test" { 12 } else { 2 };
+    s.set_read_timeout(Some(Duration::from_secs(timeout)))?;
     write!(s, "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n")?;
     match json {
         Some(b) => write!(s, "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())?,
@@ -128,7 +130,7 @@ fn read_reply(reader: impl Read, path: &str, max_bytes: u64) -> Result<String> {
     let (head, body) = text.split_once("\r\n\r\n").context("malformed reply")?;
     let code = head.split_whitespace().nth(1).unwrap_or_default();
     if !code.starts_with('2') {
-        if path == "/v1/lcd/z3-memory" {
+        if matches!(path, "/v1/lcd/z3-memory" | "/v1/lcd/z3-test") {
             if code == "404" || body == "could not read the complete LCD slot table" {
                 bail!("Update the camless service to match this beta and restart it.");
             }

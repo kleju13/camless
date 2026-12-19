@@ -673,6 +673,10 @@
     }
     if (S.st.saveError) out.push({ kind: 'error', html: `<b>The last change was not saved.</b><span class="cam-err">${esc(S.st.saveError)}</span>` });
     const status = S.status;
+    if (sv.service_busy === 'testing LCD') {
+      out.push({ kind: 'info', html: '<b>Testing the Kraken Z3 display.</b> Watch for a still image, then the liquid temperature.' });
+      return out;
+    }
     if (sv.service_busy === 'capturing') {
       out.push({ kind: 'info', html: `<b>Kraken Z3 capture</b> ${esc(sv.capture.message)}`,
         button: sv.capture.can_finish ? { label: 'Finish capture', onClick: () => act('capture/stop', {}) } : null });
@@ -4345,6 +4349,54 @@
     return r;
   }
 
+  function lcdTestRow() {
+    let active = false;
+    const start = button('Test LCD', { small: true, onClick: async () => {
+      const ok = await confirmBox({
+        title: 'Show a previous CAM image for 5 seconds?',
+        text: 'Keep the PC idle and quit NZXT CAM from the tray first. Leave the camless service running.<br><br>The Kraken may show an older, private image from its memory. Watch the LCD for a still image and then the liquid temperature.<br><br>camless checks USB access and keeps cooling active. It sends no pictures, deletes no slots and does not upload the result.',
+        ok: 'Start test',
+      });
+      if (!ok || active) return;
+      active = true;
+      refresh();
+      let title, text;
+      try {
+        const result = await S.api('POST', 'capture/test', { confirm: true });
+        title = result.ok ? 'LCD switches confirmed' : 'LCD test incomplete';
+        text = `WinUSB: ${result.usb}\n${result.message}`;
+      } catch (e) {
+        title = 'Could not complete the LCD test';
+        text = e.message;
+      } finally {
+        active = false;
+        refresh();
+      }
+      modal({ title, render(body) {
+        const pre = h('<pre class="cam-report" tabindex="0"></pre>');
+        pre.textContent = text;
+        body.append(pre, h('<p class="cam-hint">Check the LCD and fan speeds. If you share the result, please describe what appeared and whether liquid temperature came back. No photo needed.</p>'));
+      }, actions: [{ label: 'Copy result', onClick() {
+        navigator.clipboard.writeText(title + '\n' + text)
+          .then(() => toast('Result copied.'), () => toast('Select the result and copy it manually.'));
+        return false;
+      } }, { label: 'Done', primary: true }] });
+    } });
+    const r = row('Kraken Z3 display test', '', start);
+    function refresh() {
+      const sv = S.server;
+      const devices = S.devices().filter(d => d.id.split('#')[0] === 'kraken-z3');
+      const ready = devices.length === 1 && devices[0].connected && devices[0].firmware === '5.11.0';
+      start.disabled = active || !ready || !!sv.service_busy || !!S.status?.header_scan?.running;
+      r.hint(esc(active || sv.service_busy === 'testing LCD' ? 'Watch the LCD. Cooling stays active.'
+        : !ready ? 'Connect one Kraken Z3 with firmware 5.11.0.'
+          : 'Check USB access and show a still image left by CAM for 5 seconds.'));
+    }
+    track(S.on('state', refresh));
+    refresh();
+    return r;
+  }
+
   function captureRow() {
     const start = button('Capture NZXT CAM', { small: true, onClick: async () => {
       const ok = await confirmBox({
@@ -4492,6 +4544,7 @@
       board,
       board && !linux() ? boardRows() : null,
       gpu,
+      !linux() && !sv.sandbox && sv.capture && S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3') ? lcdTestRow() : null,
       !linux() && !sv.sandbox && sv.capture && (sv.memory_pending || S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3')) ? memoryRow() : null,
       !linux() && !sv.sandbox && sv.capture && (sv.capture.message || S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3')) ? captureRow() : null,
       row('Hardware report', 'A device camless does not drive yet, a wrong reading, or an LCD that stays dark: a report opens a GitHub issue with what a fix needs. You see all of it first.', button('Create report', { small: true, onClick: reportDialog })),

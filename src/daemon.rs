@@ -8,6 +8,8 @@
 //! The config file is watched: a valid change applies within one interval, an
 //! invalid one is reported in the status and the previous config keeps running.
 
+mod z3_test;
+
 use crate::drivers::{self, Driver, Found, Reading};
 use crate::games::Games;
 use crate::history::History;
@@ -52,6 +54,7 @@ const MAX_FAILURES: u32 = 3;
 pub enum Event {
     /// One diagnostic request, serialized with polling on the same HID handle.
     Z3Memory { deadline: Instant, reply: SyncSender<anyhow::Result<camless_core::status::Z3Sample>> },
+    Z3Test { deadline: Instant, reply: SyncSender<anyhow::Result<String>> },
     /// One Q565-encoded frame for the LCD of `device`, which must be in frames or web
     /// mode.
     Frame { device: String, q565: Vec<u8> },
@@ -64,7 +67,7 @@ impl Event {
     fn device(&self) -> Option<&str> {
         match self {
             Event::Frame { device, .. } | Event::ReadyFrame { device, .. } => Some(device),
-            Event::Z3Memory { .. } => None,
+            Event::Z3Memory { .. } | Event::Z3Test { .. } => None,
         }
     }
 }
@@ -182,6 +185,7 @@ pub struct Daemon {
     /// Runs with administrator rights; read once, it cannot change.
     elevated: bool,
     slots: Vec<Slot>,
+    z3_test: Option<z3_test::Active>,
     unsupported: Vec<Unsupported>,
     first_scan: bool,
     next_scan: Instant,
@@ -247,6 +251,7 @@ impl Daemon {
             sensors,
             elevated: web::is_elevated(),
             slots: Vec::new(),
+            z3_test: None,
             unsupported: Vec::new(),
             first_scan: true,
             next_scan: Instant::now(),
@@ -307,15 +312,31 @@ impl Daemon {
         let mut next = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             let now = Instant::now();
+            if self.z3_test.as_ref().is_some_and(|t| now >= t.until) {
+                self.finish_z3_test(None);
+                continue;
+            }
             if now >= next {
                 self.tick();
                 next = Instant::now() + Duration::from_millis(self.cfg.interval_ms.max(250));
+                if self.z3_test.is_some() {
+                    next = next.min(Instant::now() + Duration::from_secs(1));
+                }
                 continue;
             }
-            match events.recv_timeout((next - now).min(Duration::from_millis(250))) {
+            let wake = self.z3_test.as_ref().map_or(next, |t| next.min(t.until));
+            match events.recv_timeout((wake - now).min(Duration::from_millis(250))) {
                 Ok(first) => {
                     for ev in drain_latest_frames(first, events) {
                         match ev {
+                            Event::Z3Test { deadline, reply } => {
+                                if Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                                    self.start_z3_test(&drivers::vendor::running_processes(), reply);
+                                    if self.z3_test.is_some() {
+                                        next = next.min(Instant::now() + Duration::from_secs(1));
+                                    }
+                                }
+                            }
                             Event::Z3Memory { deadline, reply } => {
                                 if Instant::now() < deadline {
                                     let _ = reply.send(self.z3_memory(&drivers::vendor::running_processes()));
@@ -333,7 +354,8 @@ impl Daemon {
         self.shutdown();
     }
 
-    fn z3_memory(&mut self, running: &HashSet<String>) -> anyhow::Result<camless_core::status::Z3Sample> {
+    fn z3_slot(&mut self, running: &HashSet<String>) -> anyhow::Result<&mut Slot> {
+        anyhow::ensure!(self.z3_test.is_none(), "LCD test already running");
         anyhow::ensure!(self.scan.is_none(), "fan scan running");
         anyhow::ensure!(!running.is_empty(), "service could not check whether CAM is running");
         anyhow::ensure!(!running.contains("nzxt cam.exe"), "quit NZXT CAM from the tray first");
@@ -341,8 +363,12 @@ impl Daemon {
         let Some(slot) = found.next() else { anyhow::bail!("no Z3") };
         anyhow::ensure!(found.next().is_none(), "multiple Kraken Z3 devices detected");
         // publish() sets connected on a copy of info. The open driver is the source of truth.
-        let Some(dev) = slot.dev.as_mut() else { anyhow::bail!("Z3 disconnected") };
-        dev.z3_memory()
+        anyhow::ensure!(slot.dev.is_some(), "Z3 disconnected");
+        Ok(slot)
+    }
+
+    fn z3_memory(&mut self, running: &HashSet<String>) -> anyhow::Result<camless_core::status::Z3Sample> {
+        self.z3_slot(running)?.dev.as_mut().unwrap().z3_memory()
     }
 
     fn tick(&mut self) {
@@ -373,6 +399,9 @@ impl Daemon {
         let critical = self.has_critical_liquid();
         self.engine.step(&|id| values.get(id).copied(), dt, critical);
         self.drive(false);
+        if self.z3_test.is_some() {
+            self.check_z3_test(critical, &drivers::vendor::running_processes());
+        }
         self.render_pages();
         self.lcd_watchdog();
         if self.verbose {
@@ -458,6 +487,7 @@ impl Daemon {
     }
 
     fn apply_config(&mut self, cfg: Config) {
+        self.finish_z3_test(Some("configuration changed"));
         if self.cfg.devices.other_brands && !cfg.devices.other_brands {
             self.yield_duties = Some(self.safe_duties());
         }
@@ -1252,6 +1282,7 @@ impl Daemon {
     /// Leaves the devices in a state that is safe without camless running: host-driven
     /// fans at the failsafe duty (fixed ones at theirs), LCDs on their own screen.
     fn shutdown(&mut self) {
+        self.finish_z3_test(Some("service stopping"));
         // Browsers close first, so no frame comes after the LCD's own screen.
         self.pages.clear();
         self.games.finish();
@@ -1345,7 +1376,7 @@ mod tests {
         }
     }
 
-    fn test_daemon(cfg: Config) -> Daemon {
+    pub(super) fn test_daemon(cfg: Config) -> Daemon {
         let (tx, _rx) = sync_channel(4);
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let history = Arc::new(Mutex::new(History::new(None)));
@@ -1526,7 +1557,7 @@ mod tests {
         let bytes: Vec<(&str, &[u8])> = drained
             .iter()
             .map(|e| match e {
-                Event::Z3Memory { .. } => unreachable!(),
+                Event::Z3Memory { .. } | Event::Z3Test { .. } => unreachable!(),
                 Event::Frame { device, q565 } => (device.as_str(), q565.as_slice()),
                 Event::ReadyFrame { device, q565, .. } => (device.as_str(), q565.as_ref()),
             })

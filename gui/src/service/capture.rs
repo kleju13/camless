@@ -33,6 +33,24 @@ pub fn enabled() -> bool {
     env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")
 }
 
+// Unlike the recorder, this check leaves the service in control throughout.
+pub fn test_lcd(config: &Path) -> Result<serde_json::Value> {
+    ensure!(task::elevation() == Some(false), "Run the camless window without administrator rights.");
+    let addr = super::api_addr(config).context("Enable the local API first.")?;
+    {
+        let mut state = super::STATE.try_lock().map_err(|_| anyhow::anyhow!("Service busy."))?;
+        ensure!(state.busy.is_none(), "Finish the current service action first.");
+        state.busy = Some("testing LCD");
+    }
+    let result = (|| {
+        check_device(&addr, config)?;
+        let response = client::post_json(&addr, "/v1/lcd/z3-test", r#"{"confirm":true}"#)?;
+        Ok(serde_json::from_str(&response)?)
+    })();
+    super::STATE.lock().unwrap_or_else(|e| e.into_inner()).busy = None;
+    result
+}
+
 pub fn state() -> Progress {
     INFO.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }

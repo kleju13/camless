@@ -539,21 +539,29 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             ctx.stop.store(true, Ordering::SeqCst);
             write_empty(stream, 202)
         }
-        ("POST", "/v1/lcd/z3-memory") if cfg!(test) || (cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")) => {
+        ("POST", "/v1/lcd/z3-memory" | "/v1/lcd/z3-test")
+            if cfg!(test) || (cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")) => {
             if !req.headers("Content-Type").eq(["application/json"]) {
                 return write_empty(stream, 415);
             }
-            if !req.headers("Content-Length").eq(["2"]) || req.headers("Transfer-Encoding").next().is_some()
-                || !matches!(read_exact_body(stream, &req.body_prefix, 2)?, Ok(body) if body == b"{}")
+            let display = path == "/v1/lcd/z3-test";
+            let expected: &[u8] = if display { br#"{"confirm":true}"# } else { b"{}" };
+            if !query.is_empty() || !req.headers("Content-Length").eq([expected.len().to_string()]) || req.headers("Transfer-Encoding").next().is_some()
+                || !matches!(read_exact_body(stream, &req.body_prefix, expected.len())?, Ok(body) if body == expected)
             {
                 return write_empty(stream, 400);
             }
             {
-                let mut last = ctx.last_z3_read.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(mut last) = ctx.last_z3_read.try_lock() else {
+                    return write_text(stream, 409, "LCD check already running");
+                };
                 if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
                     return write_text(stream, 409, "wait five seconds before checking again");
                 }
                 *last = Some(Instant::now());
+                if display {
+                    return test_z3_display(stream, ctx);
+                }
             }
             let (reply, result) = std::sync::mpsc::sync_channel(1);
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -687,6 +695,50 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
         }
         _ => write_empty(stream, 404),
     }
+}
+
+// Probe WinUSB on the HTTP worker, never on the fan-control thread. The Z3
+// has a separate HID interface for display selection. Do not send bulk data.
+#[cfg(not(test))]
+fn z3_usb_probe(ctx: &ApiContext) -> Result<&'static str> {
+    let running = crate::drivers::vendor::running_processes();
+    anyhow::ensure!(!running.is_empty() && !running.contains("nzxt cam.exe"), "check that NZXT CAM is closed");
+    {
+        let snap = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(!snap.status.header_scan.as_ref().is_some_and(|s| s.running), "fan scan running");
+        let mut devices = snap.status.devices.iter().filter(|d| d.id.split('#').next() == Some("kraken-z3"));
+        anyhow::ensure!(devices.next().is_some_and(|d| d.connected && d.firmware.as_deref() == Some("5.11.0"))
+            && devices.next().is_none(), "connect exactly one Z3 on firmware 5.11.0");
+    }
+    let model = &crate::drivers::kraken3::Z3;
+    let mut devices = nusb::list_devices().map_err(|_| anyhow::anyhow!("could not list USB devices"))?
+        .filter(|d| d.vendor_id() == model.vid && d.product_id() == model.pid);
+    let device = devices.next().context("Z3 USB device not found")?;
+    anyhow::ensure!(devices.next().is_none(), "multiple Kraken Z3 devices detected");
+    let Ok(dev) = device.open() else { return Ok("could not open device") };
+    let Ok(_interface) = dev.claim_interface(0) else { return Ok("could not claim interface 0") };
+    Ok("interface 0 opened")
+}
+
+fn test_z3_display(stream: &mut TcpStream, ctx: &ApiContext) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    #[cfg(not(test))]
+    let usb = match z3_usb_probe(ctx) {
+        Ok(note) => note,
+        Err(e) => return write_text(stream, 409, &e.to_string()),
+    };
+    #[cfg(test)]
+    let usb = "simulated";
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    if Instant::now() >= deadline || ctx.stop.load(Ordering::Relaxed) || ctx.frames.try_send(Event::Z3Test { deadline, reply }).is_err() {
+        return write_text(stream, 503, "could not start LCD test");
+    }
+    let (ok, message) = match result.recv_timeout(Duration::from_secs(9)) {
+        Ok(Ok(message)) => (true, message),
+        Ok(Err(e)) => (false, format!("{e:#}")),
+        Err(_) => (false, "LCD test interrupted. Check the display and service.".into()),
+    };
+    respond_json(stream, &json!({ "usb": usb, "ok": ok, "message": message }))
 }
 
 /// Whether a browser sent this for a page that is not the API's own: one with an
@@ -990,6 +1042,35 @@ mod tests {
 
         drop(partial);
         drop(withheld);
+    }
+
+    #[test]
+    fn z3_screen_test_requires_confirmation_and_rejects_concurrent_requests() {
+        let (addr, rx, stop) = start_test_api(None);
+        let post = |query: &str, ct: &str, body: &str| {
+            let req = format!("POST /v1/lcd/z3-test{query} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            raw_exchange(addr, req.as_bytes())
+        };
+        let json = "application/json";
+        let confirm = r#"{"confirm":true}"#;
+        assert_eq!(post("", "text/plain", confirm).0, 415);
+        assert_eq!(post("", json, "{}").0, 400);
+        assert_eq!(post("", json, r#"{"confirm":null}"#).0, 400);
+        assert_eq!(post("", json, r#"{"confirm":true,"slot":4}"#).0, 400);
+        assert_eq!(post("?slot=4", json, confirm).0, 400);
+        assert!(rx.try_recv().is_err());
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| post("", json, confirm));
+            let Event::Z3Test { reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+            assert_eq!(post("", json, confirm).0, 409);
+            assert!(rx.try_recv().is_err());
+            reply.send(Ok("switches confirmed".into())).unwrap();
+            let (code, _, body) = worker.join().unwrap();
+            assert_eq!(code, 200);
+            let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(data, json!({"usb":"simulated", "ok":true, "message":"switches confirmed"}));
+        });
+        stop.store(true, Ordering::SeqCst);
     }
 
     #[test]
