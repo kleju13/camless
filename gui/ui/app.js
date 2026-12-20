@@ -2248,9 +2248,10 @@
         const accepted = await confirmBox({
           title: preview ? 'Preview this page on your Kraken?' : 'Did the page and cooling look right?',
           text: (preview
-            ? 'Keep the PC idle and quit CAM from the tray. Watch for up to two images from your page, then liquid temperature after about five seconds. Check colors, orientation, pump and fans.'
-            : `Continue only if the page looked right, liquid temperature returned and cooling stayed normal. The limit is ${rate} fps. Faster updates mean more slot writes. Closing the window keeps the page running until you press Stop or the service exits.`)
-            + '<br><br>This experimental mode uses LCD image slots. We cannot rule out flash wear. Images may stay in the cooler after you stop. Only use a page you trust.',
+            ? 'Quit NZXT CAM from the tray and keep the PC idle. Use a page you trust. Watch for up to two images, then liquid temperature after about five seconds. Check colors, orientation, pump and fans.'
+            : `Continue only if the page looked right, liquid temperature returned and cooling stayed normal. The limit is ${rate} fps. Closing the window keeps the page running until you press Stop or the service exits.`)
+            + '<br><br><b>camless automatically clears and reuses LCD slots as needed.</b> This can replace images left by CAM or a previous session. Images may remain on the cooler after you stop.'
+            + '<br><br>NZXT CAM used the same slot commands for Web Integration on the tested Z53. Flash wear is possible. Faster animation can mean more writes.',
           ok: preview ? 'Preview on LCD' : 'Start live updates',
         });
         if (!accepted || busy) return;
@@ -2262,7 +2263,8 @@
       busy = true;
       refresh();
       try {
-        await S.api('POST', 'lcd/z3-web/' + action, { confirm: true });
+        const confirmation = action === 'stop' ? { confirm: true } : { confirm: true, replace_slots: true };
+        await S.api('POST', 'lcd/z3-web/' + action, confirmation);
         if (action === 'stop') toast('Z3 page stopped. Check the LCD.');
       } catch (e) { toast(e.message); }
       finally { busy = false; refresh(); }
@@ -2283,7 +2285,7 @@
         : z.stage === 'preview' ? (z.images ? 'Watch the LCD for the page and the return to liquid temperature.' : 'Opening the page…')
         : z.stage === 'ready' ? 'Liquid temperature restored. Check the screen and cooling before starting live updates within 90 seconds.'
         : z.stage === 'live' ? `Live · ${z.fps.toFixed(1)} fps confirmed · ${z.images} images. Unchanged images are skipped.`
-        : 'Preview first. Live updates require a second confirmation each session.');
+        : 'Preview may replace existing LCD images. Live updates require a second confirmation.');
     }
     return { row: r, refresh };
   }

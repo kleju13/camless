@@ -2,7 +2,10 @@
 //! queue so public frame posts and old renderer jobs can never reach the Z3.
 use super::{z3_test::healthy, Daemon, Event, LcdMode, Slot, FRAME_STALE};
 use crate::{
-    drivers::{kraken3::Screen, Driver},
+    drivers::{
+        kraken3::{Screen, SlotPolicy},
+        Driver,
+    },
     q565, web, z3,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -21,8 +24,8 @@ const CONFIRM: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    Preview,
-    Live,
+    Preview(SlotPolicy),
+    Live(SlotPolicy),
     Stop,
 }
 
@@ -42,6 +45,7 @@ pub(super) struct Session {
 
 struct Playback {
     stage: Stage,
+    slots: SlotPolicy,
     images: u32,
     last_seen: Instant,
     last_sent: Option<Instant>,
@@ -61,9 +65,10 @@ fn check_cooling(dev: &mut dyn Driver) -> Result<()> {
 }
 
 impl Playback {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, slots: SlotPolicy) -> Self {
         Self {
             stage: Stage::Preview,
+            slots,
             images: 0,
             last_seen: now,
             last_sent: None,
@@ -83,9 +88,9 @@ impl Playback {
         Ok(())
     }
 
-    fn live(&mut self, now: Instant) -> Result<()> {
+    fn live(&mut self, now: Instant, slots: SlotPolicy) -> Result<()> {
         ensure!(
-            self.stage == Stage::Ready && now < self.until,
+            self.stage == Stage::Ready && now < self.until && slots == self.slots,
             "Preview the page and check the LCD first."
         );
         self.stage = Stage::Live;
@@ -157,7 +162,7 @@ impl Playback {
         }
         // A timeout can leave the switch applied despite a lost reply.
         self.restore = true;
-        dev.z3_page_frame(payload)?;
+        dev.z3_page_frame(payload, self.slots)?;
         self.current = Some(q);
         let sent = Instant::now().max(now);
         if self.stage == Stage::Live {
@@ -231,13 +236,16 @@ impl Daemon {
     }
 
     pub(super) fn z3_action(&mut self, action: Action, running: &HashSet<String>) -> Result<()> {
-        if action == Action::Stop {
-            self.stop_z3_web(None);
-            if let Some(e) = &self.z3_web_error {
-                bail!("{e}");
+        let slots = match action {
+            Action::Stop => {
+                self.stop_z3_web(None);
+                if let Some(e) = &self.z3_web_error {
+                    bail!("{e}");
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
+            Action::Preview(policy) | Action::Live(policy) => policy,
+        };
         ensure!(
             self.cfg.api.enabled && self.cfg_error.is_none() && self.scan.is_none() && !self.has_critical_liquid(),
             "Check cooling and configuration first."
@@ -246,9 +254,9 @@ impl Daemon {
             !running.is_empty() && !running.contains("nzxt cam.exe"),
             "Quit CAM from the tray first."
         );
-        if action == Action::Live {
+        if matches!(action, Action::Live(_)) {
             let session = self.z3_web.as_mut().context("Preview the page first.")?;
-            session.playback.live(Instant::now())?;
+            session.playback.live(Instant::now(), slots)?;
             session.next = Instant::now();
             return Ok(());
         }
@@ -274,7 +282,7 @@ impl Daemon {
         let renderer = web::Renderer::start_rotated(&id, page, lcd.angle_tenths(), self.shared.clone(), tx);
         self.z3_web_error = None;
         let now = Instant::now();
-        let mut playback = Playback::new(now);
+        let mut playback = Playback::new(now, slots);
         playback.fps_limit = lcd.fps.clamp(1, MAX_FPS);
         self.z3_web = Some(Session {
             next: now,
@@ -380,10 +388,12 @@ mod tests {
         status::Unit,
     };
     use std::{cell::RefCell, ffi::CString, rc::Rc};
+    use SlotPolicy::{KeepExisting, ReplaceMatching};
 
     #[derive(Default)]
     struct Sim {
         images: Vec<Vec<u8>>,
+        policies: Vec<SlotPolicy>,
         restored: u32,
         lost: bool,
         refuse: bool,
@@ -424,8 +434,9 @@ mod tests {
             self.0.borrow_mut().restored += 1;
             Ok(Screen::Liquid)
         }
-        fn z3_page_frame(&mut self, payload: Vec<u8>) -> Result<()> {
+        fn z3_page_frame(&mut self, payload: Vec<u8>, policy: SlotPolicy) -> Result<()> {
             let mut s = self.0.borrow_mut();
+            s.policies.push(policy);
             s.images.push(payload);
             ensure!(!s.refuse, "missing ACK");
             Ok(())
@@ -471,16 +482,19 @@ mod tests {
         d.render_pages();
         assert!(d.pages.is_empty());
         assert_eq!(d.z3_web_status(&d.slots[0].info).unwrap().stage, Stage::Idle);
-        assert!(d.z3_action(Action::Live, &running).is_err());
+        assert!(d.z3_action(Action::Live(ReplaceMatching), &running).is_err());
         assert!(d
-            .z3_action(Action::Preview, &HashSet::from(["nzxt cam.exe".to_owned()]))
+            .z3_action(
+                Action::Preview(ReplaceMatching),
+                &HashSet::from(["nzxt cam.exe".to_owned()])
+            )
             .is_err());
         d.slots[0].info.firmware = Some("5.0.0".into());
-        assert!(d.z3_action(Action::Preview, &running).is_err());
+        assert!(d.z3_action(Action::Preview(ReplaceMatching), &running).is_err());
         assert!(d.z3_web_status(&d.slots[0].info).is_none());
         d.slots[0].info.firmware = Some("5.11.0".into());
         d.cfg.lcds[0].mode = LcdMode::Frames;
-        assert!(d.z3_action(Action::Preview, &running).is_err());
+        assert!(d.z3_action(Action::Preview(ReplaceMatching), &running).is_err());
         assert!(d.z3_web.is_none());
         assert!(state.borrow().images.is_empty());
     }
@@ -489,9 +503,9 @@ mod tests {
     fn two_images_then_liquid_then_only_verified_live_updates() {
         let mut dev = Fake(Default::default());
         let t = Instant::now() + Duration::from_secs(30);
-        let mut p = Playback::new(t);
+        let mut p = Playback::new(t, KeepExisting);
         let sec = Duration::from_secs;
-        assert!(p.live(t).is_err());
+        assert!(p.live(t, KeepExisting).is_err());
         p.update(&mut dev, t, frame(0xf800)).unwrap();
         p.update(&mut dev, t + sec(1), frame(0x001f)).unwrap();
         assert_eq!(p.images, 1);
@@ -501,13 +515,13 @@ mod tests {
         assert_eq!(dev.0.borrow().images[0].len(), 103424);
         assert_eq!(&dev.0.borrow().images[0][4..8], &[255, 0, 0, 255]);
         assert_eq!(&dev.0.borrow().images[1][4..8], &[0, 0, 255, 255]);
-        assert!(p.live(t + sec(4)).is_err());
+        assert!(p.live(t + sec(4), KeepExisting).is_err());
         p.update(&mut dev, t + sec(5), None).unwrap();
         assert_eq!(dev.0.borrow().restored, 1);
         assert_eq!(p.stage, Stage::Ready);
         p.update(&mut dev, t + sec(10), frame(0xffff)).unwrap();
         assert_eq!(p.images, 2);
-        p.live(t + sec(11)).unwrap();
+        p.live(t + sec(11), KeepExisting).unwrap();
         p.update(&mut dev, t + sec(12), frame(0xffff)).unwrap();
         p.update(&mut dev, t + sec(14), frame(0xffff)).unwrap();
         assert_eq!(p.images, 3);
@@ -517,12 +531,33 @@ mod tests {
     }
 
     #[test]
+    fn replacing_existing_images_requires_the_same_confirmation_for_preview_and_live() {
+        for (preview, other) in [(ReplaceMatching, KeepExisting), (KeepExisting, ReplaceMatching)] {
+            let mut dev = Fake(Default::default());
+            let t = Instant::now() + Duration::from_secs(30);
+            let mut p = Playback::new(t, preview);
+            p.update(&mut dev, t, None).unwrap();
+            assert!(dev.0.borrow().policies.is_empty());
+            p.update(&mut dev, t, frame(1)).unwrap();
+            p.update(&mut dev, t + PREVIEW, frame(2)).unwrap();
+            assert!(p.live(t + PREVIEW, other).is_err());
+            assert_eq!(p.stage, Stage::Ready);
+            assert_eq!(dev.0.borrow().policies, [preview]);
+            p.live(t + PREVIEW, preview).unwrap();
+            p.update(&mut dev, t + PREVIEW, frame(2)).unwrap();
+            p.update(&mut dev, t + PREVIEW + Duration::from_secs(1), frame(2))
+                .unwrap();
+            assert_eq!(dev.0.borrow().policies, [preview, preview]);
+        }
+    }
+
+    #[test]
     fn live_limit_tracks_the_slider_without_bursts_or_repeating_a_still() {
         let mut dev = Fake(Default::default());
         let t = Instant::now() + Duration::from_secs(60);
-        let mut p = Playback::new(t);
+        let mut p = Playback::new(t, KeepExisting);
         p.stage = Stage::Ready;
-        p.live(t).unwrap();
+        p.live(t, KeepExisting).unwrap();
         let gap = Duration::from_nanos(66_666_667);
         let a = frame(1);
         let b = frame(2);
@@ -569,7 +604,7 @@ mod tests {
     fn invalid_frame_lost_cooling_and_expired_confirmation_do_not_write() {
         let mut dev = Fake(Default::default());
         let t = Instant::now();
-        let mut p = Playback::new(t);
+        let mut p = Playback::new(t, KeepExisting);
         assert!(p.update(&mut dev, t, Some(q565::encode(1, 1, &[0]).into())).is_err());
         dev.0.borrow_mut().lost = true;
         let err = p.update(&mut dev, t, frame(1)).unwrap_err();
@@ -578,18 +613,18 @@ mod tests {
         dev.0.borrow_mut().lost = false;
         p.update(&mut dev, t, frame(1)).unwrap();
         p.update(&mut dev, t + Duration::from_secs(6), frame(1)).unwrap();
-        assert!(p.live(t + Duration::from_secs(100)).is_err());
+        assert!(p.live(t + Duration::from_secs(100), KeepExisting).is_err());
     }
 
     #[test]
     fn preview_without_page_keepalives_cannot_go_live() {
         let mut dev = Fake(Default::default());
         let t = Instant::now() + Duration::from_secs(1);
-        let mut p = Playback::new(t);
+        let mut p = Playback::new(t, KeepExisting);
         p.update(&mut dev, t, frame(1)).unwrap();
         let now = t + PREVIEW;
         assert!(p.update(&mut dev, now, None).is_err());
-        assert!(p.live(now).is_err());
+        assert!(p.live(now, KeepExisting).is_err());
         p.restore(&mut dev).unwrap();
         assert_eq!(dev.0.borrow().restored, 1);
     }
@@ -599,7 +634,7 @@ mod tests {
         let mut dev = Fake(Default::default());
         dev.0.borrow_mut().refuse = true;
         let t = Instant::now();
-        let mut p = Playback::new(t);
+        let mut p = Playback::new(t, KeepExisting);
         assert!(p.update(&mut dev, t, frame(1)).is_err());
         assert_eq!(p.images, 0);
         p.restore(&mut dev).unwrap();

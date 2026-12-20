@@ -361,7 +361,7 @@ pub trait Driver {
     }
 
     /// Only for the opt-in Z3 page renderer, never the public frame endpoint.
-    fn z3_page_frame(&mut self, _payload: Vec<u8>) -> Result<()> {
+    fn z3_page_frame(&mut self, _payload: Vec<u8>, _policy: kraken3::SlotPolicy) -> Result<()> {
         anyhow::bail!("not a Kraken Z3")
     }
 

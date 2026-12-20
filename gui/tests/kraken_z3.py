@@ -116,8 +116,62 @@ def check(page):
     assert not errors, errors
 
 
+def check_web(page):
+    errors, requests = [], []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.set_default_timeout(4000)
+    status = deepcopy(STATUS)
+    dev = status["devices"][0]
+    status["devices"] = [dev]
+    url = "http://127.0.0.1:30640/"
+    web = dict(stage="idle", images=0, url=url, fps_limit=15)
+    dev.update(id="kraken-z3", firmware="5.11.0", z3_web=web, lcd=dict(width=320, height=320, round=True, frames=False))
+    lcd = dict(device=dev["id"], mode="web", brightness=100, orientation=0, url=url, fps=15)
+    state = dict(platform="windows", status=status, config=dict(lcd=[lcd], failsafe_duty=70))
+
+    def route(req):
+        path = urlsplit(req.request.url).path
+        if path == "/api/state":
+            req.fulfill(json=state)
+        elif path.startswith("/api/lcd/z3-web/"):
+            requests.append((path.split("/")[-1], req.request.post_data))
+            req.fulfill(json={"ok": True})
+        else:
+            serve(req, status)
+
+    def button(name):
+        return page.get_by_role("button", name=name, exact=True)
+
+    def prompt(name):
+        button(name).click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_text("automatically clears and reuses LCD slots", exact=False).wait_for()
+        text = dialog.inner_text()
+        assert "NZXT CAM" in text and "Flash wear" in text and "previous session" in text
+        assert dialog.locator(".body").evaluate("el => el.scrollHeight <= el.clientHeight")
+        return dialog.get_by_role("button", name=name, exact=True)
+
+    page.route("https://camless.test/**", route)
+    page.goto("https://camless.test/#lighting")
+    prompt("Preview on LCD")
+    button("Cancel").click()
+    assert not requests
+    confirm = '{"confirm":true,"replace_slots":true}'
+    for action, name in [("preview", "Preview on LCD"), ("live", "Start live updates")]:
+        with page.expect_response("**/lcd/z3-web/" + action):
+            prompt(name).click()
+        web.update(stage="ready" if action == "preview" else "live", images=2, fps=13.5)
+        page.evaluate("S.poll()")
+    page.get_by_text("13.5 fps confirmed", exact=False).wait_for()
+    with page.expect_response("**/lcd/z3-web/stop"):
+        button("Stop").click()
+    assert requests == [("preview", confirm), ("live", confirm), ("stop", '{"confirm":true}')]
+    assert not errors, errors
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         check(browser.new_page(device_scale_factor=1.5))
+        check_web(browser.new_page(viewport={"width": 900, "height": 560}))
         browser.close()

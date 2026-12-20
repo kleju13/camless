@@ -258,10 +258,11 @@ impl Backend {
             }
             #[cfg(windows)]
             ("POST", path @ ("lcd/z3-web/preview" | "lcd/z3-web/live" | "lcd/z3-web/stop")) if service::capture::enabled() => {
-                if body != br#"{"confirm":true}"# || self.lock().external_service_config.is_some() {
+                let confirmation = if path == "lcd/z3-web/stop" { r#"{"confirm":true}"# } else { camless_core::Z3_REPLACE_SLOTS };
+                if body != confirmation.as_bytes() || self.lock().external_service_config.is_some() {
                     return Reply::error(409, "Confirm the action in the installed app with your local configuration.");
                 }
-                service::capture::z3_page(&self.path(), path).map_err(Into::into)
+                service::capture::z3_page(&self.path(), path, confirmation).map_err(Into::into)
             }
             #[cfg(windows)]
             ("POST", "capture/test") if service::capture::enabled() => {

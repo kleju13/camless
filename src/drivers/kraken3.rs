@@ -10,8 +10,8 @@
 //! Verified on hardware for the Kraken Z3's pump and fan curves, RGB header and LCD
 //! display (camless #106, firmware 5.11.0). A Z53 owner confirmed pump and fan
 //! control, AER lighting and the 270° preview on the same firmware (#121).
-//! In #62 the Z53 showed an existing CAM image and returned to liquid. The
-//! Windows beta's new web image uploads have no hardware confirmation.
+//! In #62 the Z53 owner confirmed live web images and the return to liquid
+//! after freeing slots with liquidctl. Automatic reuse still needs a device test.
 //! The Kraken 2023's owner verified pump and fan curves (#29, firmware not reported).
 //! Another owner verified the curves and LCD on firmware 2.0.0 (#68).
 //! The Elite 2023's owner verified pump and fan curves and LCD streaming
@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 mod lcd_test;
 mod z3_page;
 pub use lcd_test::Screen;
+pub use z3_page::SlotPolicy;
 
 pub const X3: Model = Model::hid(NZXT_VID, 0x2007, "kraken-x3", "Kraken X3", open);
 /// A later X3; liquidctl and the Linux driver treat it as the same cooler.
@@ -391,10 +392,10 @@ impl Driver for Kraken3 {
         Ok(self.reading(elite::parse_status(&msg).context("invalid cooling report")?))
     }
 
-    fn z3_page_frame(&mut self, payload: Vec<u8>) -> Result<()> {
+    fn z3_page_frame(&mut self, payload: Vec<u8>, policy: SlotPolicy) -> Result<()> {
         anyhow::ensure!(cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta."), "Windows beta only");
         anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
-        self.upload_z3_page(payload)
+        self.upload_z3_page(payload, policy)
     }
 
     fn z3_screen(&mut self, select: Option<Screen>) -> Result<Screen> {

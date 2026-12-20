@@ -162,16 +162,20 @@ For an offline [Kraken Z3 preview](protocol.md#z53-web-display), run `camless lc
 
 ### Kraken Z3 pages in the Windows beta
 
-This experiment requires matching Windows beta builds of the app and service, one Kraken Z3 (`1e71:3008`, firmware 5.11.0), the local API and Edge or Chrome. [A Z53 owner](https://github.com/kleju13/camless/issues/62#issuecomment-7868937247) confirmed live monitoring and the return to liquid temperature in beta.7. Custom angles and animation speed still need a hardware check. The cooler may keep page images after you stop. We cannot rule out flash wear from slot operations. See [the evidence and limits](protocol.md#image-slots-and-the-flash-splash-screen).
+This experiment requires matching Windows beta builds of the app and service, one Kraken Z3 (`1e71:3008`, firmware 5.11.0), the local API and Edge or Chrome. [A Z53 owner](https://github.com/kleju13/camless/issues/62#issuecomment-7868937247) confirmed live monitoring and the return to liquid temperature in beta.7. Custom angles and automatic slot reuse after a restart still need a hardware check.
+
+**Preview and live updates can replace images left by NZXT CAM or an earlier session.** The cooler can also keep images after you stop. On the tested Z53, NZXT CAM used the same commands to clear and reuse occupied image slots for Web Integration. The recording does not establish how often CAM writes with an animated background or whether repeated writes wear out flash memory. See [the evidence and limits](protocol.md#image-slots-and-the-flash-splash-screen).
 
 1. Keep the PC idle. Quit CAM from the tray, close other cooler control apps and check liquid temperature, pump and fans. Run the camless window as a regular user with the service running.
 2. On the Kraken's LCD panel, select **Web page (beta)** and enter the address of a page you trust. For a local KrakenDial server the default is `http://127.0.0.1:30640/`. Saving the address leaves the built-in screen active.
 3. Choose **Preview on LCD**. Watch for up to two different images, then liquid temperature about five seconds after the first image. Check colors, orientation and cooling. If anything looks wrong, stop here. If liquid temperature fails to return, follow the [recovery steps](../CONTRIBUTING.md#test-the-kraken-z3-display).
 4. If everything looks right, choose **Start live updates** within 90 seconds. Set **Live frame limit** from 1 to 15 fps. You can adjust it while the page is running. Faster updates mean more slot writes. Closing the window keeps the page running. **Stop** ends the session and requests the liquid screen.
 
-The counter shows transfers confirmed by the cooler over the last two seconds. camless sends sensor readings once a second and skips identical images. A page showing only readings can show 0.5 or 1 fps. A still page can read 0 fps. Full checks make the first uploads slower. The faster path requires all 16 slots to have been allocated and verified by this driver. The selected rate is a ceiling. Physical refresh speed on the Z53 is still unknown.
+The counter shows transfers confirmed by the cooler over the last two seconds. camless sends sensor readings once a second and skips identical images. A page showing only readings can show 0.5 or 1 fps. A still page can read 0 fps. Full checks make the first uploads slower. The faster path starts once this driver has written and verified all 16 slots. With a 15 fps limit and an animated KrakenDial background, [the Z53 owner reported about 13.5 fps on average](https://github.com/kleju13/camless/issues/62#issuecomment-7883838043). The counter cannot measure the panel's physical refresh rate.
 
-The first upload needs two free slots. If CAM or a previous service instance filled the cooler, camless leaves those images alone. Disable CAM startup, shut down the PC fully, switch off the power supply for 30 seconds, then power up with CAM closed and recheck cooling. A service restart loses track of slot ownership. The page never resumes automatically.
+After a restart, choose **Preview on LCD** as usual. camless uses empty slots first. If all existing slots match the web image layout, it automatically clears and reuses one inactive slot at a time as new images arrive. The slot table cannot tell which app created an image. Starting the service or saving the page address never clears slots or resumes playback.
+
+If camless cannot find two usable slots, it leaves unrecognized images alone. Disable CAM startup, shut down the PC fully, switch off the power supply for 30 seconds, then power up with CAM closed and recheck cooling.
 
 If CAM starts, the page stops responding, the cooler refuses an upload, cooling readings fail or the service shuts down normally, camless stops and tries to restore liquid temperature. Changing other LCD settings, global brightness or the API configuration also ends the session.
 
@@ -211,7 +215,7 @@ Listens on `127.0.0.1:30641` by default (loopback only).
 | `POST /v1/board/scan` | `{"device": "<id>"}` starts a scan of a motherboard's fan headers, `{"stop": true}` ends it. `header_scan` in `/v1/status` says how it goes. Requires `Content-Type: application/json` |
 | `POST /v1/stop` | Stops the service cleanly. Requires `Content-Type: application/json` |
 | `POST /v1/lcd/frame` | Pushes one raw RGBA or RGB565 big-endian frame (`Content-Type: application/octet-stream`) in `frames` mode. Returns 202, 409 (no matching LCD) or 429 (queue full) |
-| `POST /v1/lcd/z3-web/{preview,live,stop}` | Windows beta only. Requires JSON `{"confirm":true}` and the saved Web page configuration for preview and live updates. No URL or image is accepted here. See `devices[].z3_web` in status for progress and errors |
+| `POST /v1/lcd/z3-web/{preview,live,stop}` | Windows beta only. Preview and live use the saved Web page. Send exactly `{"confirm":true,"replace_slots":true}` for both to allow automatic replacement of matching images, or `{"confirm":true}` for both to preserve pre-existing images. Stop takes only `{"confirm":true}`. No URL, slot number or image is accepted. See `devices[].z3_web` in status for progress and errors |
 
 Browser access from web pages is blocked: foreign `Host` headers receive `421` (preventing DNS rebinding), and requests with a cross-origin `Origin` or `Sec-Fetch-Site` other than `same-origin`/`none` receive `403`. There is no authentication, so any local process or signed-in user on the machine can access the API.
 

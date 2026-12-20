@@ -12,8 +12,15 @@ const BYTES: usize = PAGES as usize * 1024;
 const BUDGET: Duration = Duration::from_millis(450);
 const REUSE_BUDGET: Duration = Duration::from_millis(150);
 
-// Never infer ownership from an asset number or an offset. Only this open
-// driver can reuse slots it allocated from empty and verified after writing.
+/// Only the updated preview and live prompts explain that older images can be lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotPolicy {
+    KeepExisting,
+    ReplaceMatching,
+}
+
+// Matching metadata does not prove ownership. Only count a slot as ours
+// after this open driver has uploaded a frame and checked the result.
 #[derive(Default)]
 pub(super) struct Slots {
     expected: Option<Z3Sample>,
@@ -39,7 +46,7 @@ impl Slots {
         self.active = None;
     }
 
-    fn plan(&self, before: &Z3Sample, screen: Screen) -> Result<Plan> {
+    fn plan(&self, before: &Z3Sample, screen: Screen, policy: SlotPolicy) -> Result<Plan> {
         let m = &before.memory;
         ensure!(m.firmware == [5, 11, 0], "unknown Z3 firmware");
         ensure!(
@@ -63,10 +70,23 @@ impl Slots {
             end = end.checked_add(entry.size_kib).context("LCD table overflow")?;
         }
         ensure!(u32::from(end) <= m.usable_kib, "LCD memory range invalid");
+        // After a restart a whole table of CAM-style web images can remain.
+        // Never reclaim from a mixed table. Prefer free slots and replace at
+        // most one inactive image, at its original offset, per incoming frame.
+        let replace = policy == SlotPolicy::ReplaceMatching
+            && m.slots
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.is_none_or(|entry| entry == layout(i as u8, entry.start_kib)));
         let empty = m.slots.iter().filter(|s| s.is_none()).count();
-        let need = 2usize.saturating_sub(self.owned.count_ones() as usize);
+        let reusable = if replace {
+            m.slots.len() - empty
+        } else {
+            self.owned.count_ones() as usize
+        };
+        let need = 2usize.saturating_sub(reusable);
         ensure!(empty >= need && u32::from(end) + need as u32 * u32::from(PAGES) <= m.usable_kib,
-            "Need two free LCD slots. Disable CAM startup, shut down, turn off the power supply for 30 seconds, then start with CAM closed.");
+            "Need two usable LCD slots. Quit CAM, shut down, turn off the power supply for 30 seconds, then start with CAM closed.");
         // Append to the observed, contiguous layout. Never compute the offset
         // from the slot index: slot 0 was at page 909 in the beta.4 sample.
         if u32::from(end) + u32::from(PAGES) <= m.usable_kib {
@@ -80,8 +100,8 @@ impl Slots {
         }
         for i in 0..16 {
             let slot = (self.next + i) % 16;
-            if self.owned & (1 << slot) != 0 && Some(slot) != self.active {
-                let entry = m.slots[slot as usize].context("missing camless slot")?;
+            if (replace || self.owned & (1 << slot) != 0) && Some(slot) != self.active {
+                let Some(entry) = m.slots[slot as usize] else { continue };
                 ensure!(entry == layout(slot, entry.start_kib), "unexpected camless slot");
                 return Ok(Plan {
                     slot,
@@ -93,7 +113,7 @@ impl Slots {
         bail!("no inactive camless slot")
     }
 
-    fn submit(&mut self, io: &mut impl Transport, payload: Vec<u8>) -> Result<()> {
+    fn submit(&mut self, io: &mut impl Transport, payload: Vec<u8>, policy: SlotPolicy) -> Result<()> {
         ensure!(payload.len() == BYTES, "wrong Z3 image size");
         let rotating = self.rotating();
         let mut before = if rotating {
@@ -101,10 +121,14 @@ impl Slots {
         } else {
             io.table().context("read LCD slots")?
         };
-        let plan = self.plan(&before, io.screen(None)?)?;
+        let plan = self.plan(&before, io.screen(None)?, policy)?;
         let n = plan.slot;
         if rotating {
             ensure!(plan.reuse, "expected a reusable LCD slot");
+        }
+        // A full scan can take ~80 ms. Recheck a pre-existing target just
+        // before clearing it, even when it was first in that scan.
+        if rotating || (plan.reuse && self.owned & (1 << n) == 0) {
             io.verify_slot(&before, n, true).context("check target slot")?;
         }
         // A partial transaction invalidates our evidence of ownership.
@@ -225,7 +249,7 @@ impl Transport for DeviceIo<'_> {
 }
 
 impl Kraken3 {
-    pub(super) fn upload_z3_page(&mut self, payload: Vec<u8>) -> Result<()> {
+    pub(super) fn upload_z3_page(&mut self, payload: Vec<u8>, policy: SlotPolicy) -> Result<()> {
         let end = Instant::now() + if self.z3_slots.rotating() { REUSE_BUDGET } else { BUDGET };
         if self.usb.is_none() {
             let mut candidates = nusb::list_devices()
@@ -242,7 +266,7 @@ impl Kraken3 {
             usb: self.usb.as_ref().unwrap(),
             end,
         };
-        self.z3_slots.submit(&mut io, payload)
+        self.z3_slots.submit(&mut io, payload, policy)
     }
 }
 
@@ -251,13 +275,15 @@ mod tests {
     use super::*;
     use camless_core::status::Z3Memory;
     use std::cell::{Cell, RefCell};
+    use SlotPolicy::{KeepExisting, ReplaceMatching};
 
     struct Sim {
         table: RefCell<Z3Sample>,
         screen: Cell<Screen>,
         calls: RefCell<Vec<Vec<u8>>>,
         scans: Cell<usize>,
-        checks: Cell<usize>,
+        checks: RefCell<Vec<(u8, bool)>>,
+        changed_target: bool,
         bad: Option<(u8, u8)>,
         short: usize,
         drop_setup: bool,
@@ -277,11 +303,23 @@ mod tests {
                 screen: Cell::new(Screen::Liquid),
                 calls: RefCell::default(),
                 scans: Cell::new(0),
-                checks: Cell::new(0),
+                checks: RefCell::default(),
+                changed_target: false,
                 bad: None,
                 short: 0,
                 drop_setup: false,
             }
+        }
+        fn after_restart() -> Self {
+            let io = Self::new();
+            // #62, beta.4. The table after CAM has no slot index to address mapping.
+            let offsets = [
+                909, 1010, 1111, 1212, 1313, 1414, 0, 101, 202, 1515, 303, 404, 505, 606, 707, 808,
+            ];
+            for (i, start) in offsets.into_iter().enumerate() {
+                io.table.borrow_mut().memory.slots[i] = Some(layout(i as u8, start));
+            }
+            io
         }
         fn record(&self, c: &[u8]) {
             self.calls.borrow_mut().push(c.to_vec());
@@ -293,8 +331,10 @@ mod tests {
             Ok(self.table.borrow().clone())
         }
         fn verify_slot(&self, expected: &Z3Sample, n: u8, before: bool) -> Result<()> {
-            assert_eq!(self.checks.get().is_multiple_of(2), before);
-            self.checks.set(self.checks.get() + 1);
+            self.checks.borrow_mut().push((n, before));
+            if self.changed_target {
+                self.table.borrow_mut().memory.slots[n as usize] = None;
+            }
             let table = self.table.borrow();
             let i = usize::from(n);
             ensure!(
@@ -353,7 +393,7 @@ mod tests {
         let mut slots = Slots::default();
         for i in 0..2349 {
             io.calls.borrow_mut().clear();
-            slots.submit(&mut io, vec![0; BYTES]).unwrap();
+            slots.submit(&mut io, vec![0; BYTES], KeepExisting).unwrap();
             let n = (i % 16) as u8;
             let [lo, hi] = (u16::from(n) * 101).to_le_bytes();
             let mut expected = vec![vec![0x32, 2, n]];
@@ -371,7 +411,9 @@ mod tests {
             assert_eq!(*io.calls.borrow(), expected);
         }
         assert_eq!(io.scans.get(), 32);
-        assert_eq!(io.checks.get(), 2 * (2349 - 16));
+        let checks = io.checks.borrow();
+        assert_eq!(checks.len(), 2 * (2349 - 16));
+        assert!(checks.chunks_exact(2).all(|c| c[0].1 && !c[1].1 && c[0].0 == c[1].0));
     }
 
     #[test]
@@ -379,20 +421,20 @@ mod tests {
         let mut io = Sim::new();
         let mut slots = Slots::default();
         for _ in 0..16 {
-            slots.submit(&mut io, vec![0; BYTES]).unwrap();
+            slots.submit(&mut io, vec![0; BYTES], KeepExisting).unwrap();
         }
         io.screen.set(Screen::Liquid);
         slots.release();
-        slots.submit(&mut io, vec![0; BYTES]).unwrap();
+        slots.submit(&mut io, vec![0; BYTES], KeepExisting).unwrap();
         assert_eq!(io.scans.get(), 34);
         io.calls.borrow_mut().clear();
         io.table.borrow_mut().memory.slots[1] = None;
-        assert!(slots.submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(slots.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         assert!(io.calls.borrow().is_empty());
         io.table.borrow_mut().memory.slots[1] = Some(layout(1, 101));
-        io.checks.set(0);
+        io.checks.borrow_mut().clear();
         io.drop_setup = true;
-        assert!(slots.submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(slots.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         assert_eq!(slots.owned, 0);
     }
 
@@ -405,19 +447,106 @@ mod tests {
         }
         let before = io.table().unwrap();
         for i in 0..8 {
-            slots.submit(&mut io, vec![0; BYTES]).unwrap();
+            slots.submit(&mut io, vec![0; BYTES], KeepExisting).unwrap();
             assert_eq!(io.screen.get(), Screen::Slot(14 + i % 2));
             assert_eq!(&before.memory.slots[..14], &io.table().unwrap().memory.slots[..14]);
         }
-        assert_eq!(io.checks.get(), 0, "foreign slots require full table scans");
+        assert!(io.checks.borrow().is_empty(), "foreign slots require full table scans");
         io.calls.borrow_mut().clear();
         // Another process opening the same device cannot claim existing images.
         io.screen.set(Screen::Liquid);
-        assert!(Slots::default().submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(Slots::default().submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         slots.release();
         io.table.borrow_mut().device_hash[0] = 4;
-        assert!(slots.submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(slots.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         assert!(io.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn full_z53_table_reuses_one_slot_per_frame_across_preview_live_and_restart() {
+        let mut io = Sim::after_restart();
+        let original = io.table.borrow().memory.clone();
+        let mut slots = Slots::default();
+        for n in 0..16u8 {
+            if n == 2 {
+                io.screen.set(Screen::Liquid);
+                slots.release();
+            }
+            io.calls.borrow_mut().clear();
+            slots.submit(&mut io, vec![0; BYTES], ReplaceMatching).unwrap();
+            let [lo, hi] = original.slots[n as usize].unwrap().start_kib.to_le_bytes();
+            let calls = io.calls.borrow();
+            assert_eq!(calls.len(), 8);
+            assert_eq!(calls[0], [0x32, 2, n]);
+            assert_eq!(calls[1], [0x32, 2, n]);
+            assert_eq!(calls[2], [0x32, 1, n, n + 1, lo, hi, 101, 0, 1]);
+            assert_eq!(io.screen.get(), Screen::Slot(n));
+            assert_eq!(io.table.borrow().memory, original);
+            assert_eq!(slots.owned.count_ones(), u32::from(n) + 1);
+            assert_eq!(slots.rotating(), n == 15);
+        }
+        assert_eq!(io.scans.get(), 32);
+        assert_eq!(*io.checks.borrow(), (0..16).map(|i| (i, true)).collect::<Vec<_>>());
+        slots.submit(&mut io, vec![0; BYTES], ReplaceMatching).unwrap();
+        assert_eq!(io.scans.get(), 32, "fast path after verifying every upload");
+        assert_eq!(io.screen.get(), Screen::Slot(0));
+
+        io.screen.set(Screen::Liquid);
+        io.calls.borrow_mut().clear();
+        let mut restarted = Slots::default();
+        assert!(restarted.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
+        assert!(io.calls.borrow().is_empty());
+        restarted.submit(&mut io, vec![0; BYTES], ReplaceMatching).unwrap();
+        assert_eq!(restarted.owned, 1);
+    }
+
+    #[test]
+    fn one_free_slot_is_used_first_and_mixed_tables_are_protected() {
+        let mut io = Sim::after_restart();
+        io.table.borrow_mut().memory.slots[9] = None; // Last 101 KiB in the capture.
+        let mut slots = Slots::default();
+        slots.submit(&mut io, vec![0; BYTES], ReplaceMatching).unwrap();
+        assert_eq!(io.screen.get(), Screen::Slot(9));
+        assert_eq!(io.calls.borrow()[1], [0x32, 1, 9, 10, 0xeb, 5, 101, 0, 1]);
+        slots.submit(&mut io, vec![0; BYTES], ReplaceMatching).unwrap();
+        assert_eq!(io.screen.get(), Screen::Slot(10));
+
+        for field in 0..6 {
+            let mut io = Sim::after_restart();
+            let mut table = io.table.borrow_mut();
+            let s = table.memory.slots[9].as_mut().unwrap();
+            match field {
+                0 => s.asset = 7,
+                1 => s.status = 1,
+                2 => s.start_kib -= 1,
+                3 => s.size_kib = 100,
+                4 => s.asset_type = 2,
+                _ => s.graphics = 2,
+            }
+            drop(table);
+            assert!(Slots::default()
+                .submit(&mut io, vec![0; BYTES], ReplaceMatching)
+                .is_err());
+            assert!(io.calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn no_replacement_on_active_display_changed_target_or_failed_delete() {
+        let mut io = Sim::after_restart();
+        let mut slots = Slots::default();
+        io.screen.set(Screen::Slot(0));
+        assert!(slots.submit(&mut io, vec![0; BYTES], ReplaceMatching).is_err());
+        io.screen.set(Screen::Liquid);
+        io.changed_target = true;
+        assert!(slots.submit(&mut io, vec![0; BYTES], ReplaceMatching).is_err());
+        assert!(io.calls.borrow().is_empty());
+
+        let mut io = Sim::after_restart();
+        io.bad = Some((0x32, 2));
+        assert!(slots.submit(&mut io, vec![0; BYTES], ReplaceMatching).is_err());
+        assert_eq!(*io.calls.borrow(), [vec![0x32, 2, 0]]);
+        assert_eq!(slots.owned, 0);
     }
 
     #[test]
@@ -426,14 +555,14 @@ mod tests {
         let mut slots = Slots::default();
         io.table.borrow_mut().memory.slots[2] = Some(layout(2, 0));
         io.table.borrow_mut().memory.slots[9] = Some(layout(9, 99));
-        assert!(slots.submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(slots.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         io.table.borrow_mut().memory.slots[9] = None;
         io.screen.set(Screen::Slot(2));
-        assert!(slots.submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(slots.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         io.screen.set(Screen::Liquid);
-        assert!(slots.submit(&mut io, vec![0; BYTES - 1]).is_err());
+        assert!(slots.submit(&mut io, vec![0; BYTES - 1], KeepExisting).is_err());
         io.table.borrow_mut().memory.usable_kib = 302;
-        assert!(slots.submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(slots.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         assert!(io.calls.borrow().is_empty());
     }
 
@@ -442,21 +571,21 @@ mod tests {
         for (command, count) in [((0x32, 2), 1), ((0x32, 1), 2), ((0x36, 1), 4), ((0x36, 2), 7)] {
             let mut io = Sim::new();
             io.bad = Some(command);
-            assert!(Slots::default().submit(&mut io, vec![0; BYTES]).is_err());
+            assert!(Slots::default().submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
             assert_eq!(io.calls.borrow().len(), count);
             assert_eq!(io.screen.get(), Screen::Liquid);
         }
         for short in [20, BYTES] {
             let mut io = Sim::new();
             io.short = short;
-            assert!(Slots::default().submit(&mut io, vec![0; BYTES]).is_err());
+            assert!(Slots::default().submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
             assert_eq!(io.calls.borrow().last().unwrap(), &[0x36, 3]);
             assert_eq!(io.screen.get(), Screen::Liquid);
         }
         let mut io = Sim::new();
         io.drop_setup = true;
         let mut book = Slots::default();
-        assert!(book.submit(&mut io, vec![0; BYTES]).is_err());
+        assert!(book.submit(&mut io, vec![0; BYTES], KeepExisting).is_err());
         assert_eq!(book.owned, 0);
     }
 }

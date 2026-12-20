@@ -84,8 +84,8 @@ fn slot(sample: &Z3Sample, i: usize, mut query: impl FnMut(&[u8]) -> Result<Vec<
     Ok(Some(entry))
 }
 
-// Only for replacing an identical allocation in a table entirely owned by this
-// driver. Recheck identity, capacity and busy state before each replacement.
+// For replacing an identical allocation. Recheck identity, capacity and busy
+// state before taking over a matching slot or using the fast path.
 pub(super) fn verify_slot(
     expected: &Z3Sample,
     index: u8,

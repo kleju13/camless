@@ -10,3 +10,6 @@ pub mod status;
 
 /// Port of the daemon's local API. KrakenDial uses 30640.
 pub const DEFAULT_API: &str = "127.0.0.1:30641";
+
+/// Older Z3 clients confirmed playback without consenting to replace existing images.
+pub const Z3_REPLACE_SLOTS: &str = r#"{"confirm":true,"replace_slots":true}"#;

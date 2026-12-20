@@ -17,6 +17,7 @@
 //! the status says how it goes.
 
 use crate::daemon::{Event, Snapshot, Z3Action};
+use crate::drivers::kraken3::SlotPolicy;
 use crate::games::Session;
 use crate::history::{self, History};
 use crate::q565;
@@ -546,16 +547,25 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
                 return write_empty(stream, 415);
             }
             let display = path == "/v1/lcd/z3-test";
-            let expected: &[u8] = if path == "/v1/lcd/z3-memory" { b"{}" } else { br#"{"confirm":true}"# };
+            // Only preview and live can opt into replacing existing web images.
+            // Match the entire body below, including for older beta clients.
+            let replace = camless_core::Z3_REPLACE_SLOTS.as_bytes();
+            let expected: &[u8] = match path {
+                "/v1/lcd/z3-memory" => b"{}",
+                "/v1/lcd/z3-web/preview" | "/v1/lcd/z3-web/live"
+                    if req.headers("Content-Length").eq([replace.len().to_string()]) => replace,
+                _ => br#"{"confirm":true}"#,
+            };
             if !query.is_empty() || !req.headers("Content-Length").eq([expected.len().to_string()]) || req.headers("Transfer-Encoding").next().is_some()
                 || !matches!(read_exact_body(stream, &req.body_prefix, expected.len())?, Ok(body) if body == expected)
             {
                 return write_empty(stream, 400);
             }
             if let Some(op) = path.strip_prefix("/v1/lcd/z3-web/") {
+                let policy = if expected == replace { SlotPolicy::ReplaceMatching } else { SlotPolicy::KeepExisting };
                 let action = match op {
-                    "preview" => Z3Action::Preview,
-                    "live" => Z3Action::Live,
+                    "preview" => Z3Action::Preview(policy),
+                    "live" => Z3Action::Live(policy),
                     "stop" => Z3Action::Stop,
                     _ => return write_empty(stream, 404),
                 };
@@ -1080,7 +1090,13 @@ mod tests {
         };
         let json = "Content-Type: application/json\r\n";
         let confirm = r#"{"confirm":true}"#;
+        let replace = r#"{"confirm":true,"replace_slots":true}"#;
         assert_eq!(post("preview", confirm, "Origin: https://example.com\r\n"), 403);
+        assert_eq!(post("preview", replace, "Origin: https://example.com\r\n"), 403);
+        assert_eq!(post("stop", replace, json), 400);
+        assert_eq!(post("preview", r#"{"confirm":true,"replace_slots":null}"#, json), 400);
+        assert_eq!(post("preview", r#"{"confirm":null,"replace_slots":true}"#, json), 400);
+        assert_eq!(post("live", r#"{"confirm":true,"replace_slots":true,"slot":1}"#, json), 400);
         assert_eq!(post("preview", confirm, "Content-Type: text/plain\r\n"), 415);
         assert_eq!(post("live", "{}", json), 400);
         assert_eq!(post("live", r#"{"confirm":null}"#, json), 400);
@@ -1088,9 +1104,15 @@ mod tests {
         assert_eq!(post("preview?slot=1", confirm, json), 400);
         assert_eq!(post("frame", confirm, json), 404);
         assert!(rx.try_recv().is_err());
-        for (path, expected) in [("preview", Z3Action::Preview), ("live", Z3Action::Live), ("stop", Z3Action::Stop)] {
+        for (path, body, expected) in [
+            ("preview", confirm, Z3Action::Preview(SlotPolicy::KeepExisting)),
+            ("live", confirm, Z3Action::Live(SlotPolicy::KeepExisting)),
+            ("preview", replace, Z3Action::Preview(SlotPolicy::ReplaceMatching)),
+            ("live", replace, Z3Action::Live(SlotPolicy::ReplaceMatching)),
+            ("stop", confirm, Z3Action::Stop),
+        ] {
             std::thread::scope(|s| {
-                let worker = s.spawn(|| post(path, confirm, json));
+                let worker = s.spawn(|| post(path, body, json));
                 let Event::Z3Web { action, reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
                 assert_eq!(action, expected);
                 reply.send(Ok(())).unwrap();
