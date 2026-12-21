@@ -12,7 +12,7 @@
 //!   no fans (the board's fan headers are on its Super I/O chip). Its HID descriptor
 //!   has the RGB Controller's output reports (`10 12 20 22 24 26 2a f2 fe e2 f4`, no
 //!   `28` and no fan reports), so it gets `2A 04`.
-//! - N7 Z390 (`2005`, #122, untested): six USB fan ports and three independent
+//! - N7 Z390 (`2005`, #122): six USB fan ports and three independent
 //!   Hue 2 channels. The board's firmware 1.6 implements the SmartDevice2 reports
 //!   below, but fan detection also sets every port to 50%. Skip it on this board.
 //!
@@ -43,7 +43,9 @@
 //! owner verified lighting on a HUE 2 Ambient (firmware 2.6.0) and a second
 //! `2020` (#68, 0.5.1). On an N7 Z790 (`201d`, firmware 1.1.0), colors and effects
 //! worked on all four channels and the header numbers matched CAM (#105,
-//! 0.6.2-beta.2). See hardware/verified.toml for the full list.
+//! 0.6.2-beta.2). On an N7 Z390 (`2005`, firmware 1.6.0), three PWM fans took fixed
+//! speeds and curves on the headers with their numbers, and effects ran on two LED
+//! channels (#122, 0.6.3-beta.11). See hardware/verified.toml for the full list.
 
 use super::control_hub::{self, duties_report, Status};
 use super::{hid, hue2, Driver, Found, Model, Reading, NZXT_VID};
@@ -486,6 +488,7 @@ impl Driver for SmartDevice2 {
                     name: format!("LED {}", i + 1),
                     leds: a.leds(),
                     accessories: a.names(),
+                    empty: hue2::nothing_on(&self.accessories, i),
                     modes: match self.channels.layout {
                         Layout::Hue2 => hue2::modes_28(),
                         Layout::Rgb2023 => hue2::modes_2023(),
@@ -750,10 +753,23 @@ mod tests {
     }
 
     #[test]
+    fn accessories_from_an_n7_z390() {
+        // The LED layout in #122, from [14]: five AER RGB 2, nothing, four strips.
+        let mut reply = [0u8; 64];
+        reply[..2].copy_from_slice(&[0x21, 3]);
+        reply[14..33].copy_from_slice(&[3, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0, 0]);
+        let ch = hue2::parse_accessories(&reply, 3);
+        assert_eq!(ch.iter().map(|c| c.ids.len()).collect::<Vec<_>>(), [5, 0, 4]);
+        assert_eq!((0..3).map(|i| hue2::nothing_on(&ch, i)).collect::<Vec<_>>(), [false, true, false]);
+        // A reply that names nothing, or none yet, does not say a channel is empty.
+        assert!(!hue2::nothing_on(&vec![hue2::ChannelAccessories::default(); 3], 1));
+    }
+
+    #[test]
     fn z390_has_six_usb_fans_and_three_independent_hue2_headers() {
         let m = MODELS.iter().find(|m| (m.vid, m.pid) == (NZXT_VID, 0x2005)).unwrap();
         assert_eq!(m.slug, "nzxt-n7-z390");
-        assert!(m.is_experimental() && m.vendor.is_none());
+        assert!(m.verified() && !m.is_experimental() && m.vendor.is_none());
         let c = channels(m.pid).unwrap();
         assert_eq!((c.fans, c.lights, c.layout), (6, 3, Layout::Hue2));
         // The second Smart Device command would change all six fan speeds.

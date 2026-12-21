@@ -472,6 +472,13 @@ fn next_id(found: &[Found], m: &Model) -> String {
     }
 }
 
+/// What a device without a driver is called. The USB device's own name comes first, as
+/// in `camless report`: on Windows the HID one of NZXT's keyboard `1e71:2131` was a
+/// string of 32 hex digits, not its name (#122).
+fn product_name(usb: Option<&str>, hid: Option<&str>) -> String {
+    [usb, hid].into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).unwrap_or("?").to_string()
+}
+
 /// Supported devices with their ids, and NZXT devices without a driver. Other
 /// brands' devices are looked for only with `other_brands` on.
 pub fn scan(api: &HidApi, other_brands: bool) -> (Vec<Found>, Vec<Unsupported>) {
@@ -500,6 +507,7 @@ pub fn scan_with_usb(api: &HidApi, other_brands: bool, scan_usb: bool) -> (Vec<F
         .filter(|(d, m, _)| d.vendor_id() == NZXT_VID || m.is_some())
         .collect();
     entries.sort_by_key(|(d, _, _)| d.path().to_owned());
+    let bus: Vec<_> = if scan_usb { nusb::list_devices().into_iter().flatten().collect() } else { Vec::new() };
     let (mut found, mut unsupported, mut keys) = (Vec::<Found>::new(), Vec::<Unsupported>::new(), Vec::new());
     // Of the collections of one device that fit a model by their report lengths, the
     // one with the shortest output reports, as Nexus picks them: the key, the index
@@ -535,21 +543,20 @@ pub fn scan_with_usb(api: &HidApi, other_brands: bool, scan_usb: bool) -> (Vec<F
             None => unsupported.push(Unsupported {
                 vid: d.vendor_id(),
                 pid: d.product_id(),
-                product: d.product_string().unwrap_or("?").to_string(),
+                product: product_name(
+                    bus.iter().find(|u| (u.vendor_id(), u.product_id()) == (d.vendor_id(), d.product_id())).and_then(|u| u.product_string()),
+                    d.product_string(),
+                ),
             }),
         }
         keys.push(key);
     }
-    if scan_usb {
-        let usb: Vec<_> = MODELS.iter().filter(|m| m.bus == Bus::Usb && (m.vendor.is_none() || other_brands)).collect();
-        if !usb.is_empty() {
-            for d in nusb::list_devices().into_iter().flatten() {
-                let Some(m) = usb.iter().find(|m| m.vid == d.vendor_id() && m.pid == d.product_id()) else { continue };
-                let id = next_id(&found, m);
-                let path = CString::new(usb::location(&d)).unwrap_or_default();
-                found.push(Found { model: m, id, path });
-            }
-        }
+    let usb: Vec<_> = MODELS.iter().filter(|m| m.bus == Bus::Usb && (m.vendor.is_none() || other_brands)).collect();
+    for d in &bus {
+        let Some(m) = usb.iter().find(|m| m.vid == d.vendor_id() && m.pid == d.product_id()) else { continue };
+        let id = next_id(&found, m);
+        let path = CString::new(usb::location(d)).unwrap_or_default();
+        found.push(Found { model: m, id, path });
     }
     let serial: Vec<_> = MODELS.iter().filter(|m| m.bus == Bus::Serial && other_brands).collect();
     if !serial.is_empty() {
@@ -568,6 +575,15 @@ pub fn scan_with_usb(api: &HidApi, other_brands: bool, scan_usb: bool) -> (Vec<F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_without_a_driver_goes_by_its_usb_name() {
+        let hex = "0123456789ABCDEF0123456789ABCDEF";
+        assert_eq!(product_name(Some("NZXT GAMING KEYBOARD"), Some(hex)), "NZXT GAMING KEYBOARD");
+        assert_eq!(product_name(None, Some("NZXT H1 V2")), "NZXT H1 V2");
+        assert_eq!(product_name(Some(" "), Some("NZXT H1 V2")), "NZXT H1 V2");
+        assert_eq!(product_name(None, None), "?");
+    }
 
     #[test]
     fn experimental_models_are_the_ones_nexus_leaves_out_or_calls_experimental() {

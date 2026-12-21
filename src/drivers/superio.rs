@@ -107,10 +107,19 @@ pub struct Chip {
     /// Nuvoton: the sixth and seventh output's duty is read at `A09` and `B09`, not
     /// `017` and `029`.
     late_outputs: bool,
+    /// What the board prints at a tachometer's header, by its index: only what someone
+    /// saw on that board (`on_board`).
+    labels: &'static [(usize, &'static str)],
+}
+
+impl Chip {
+    pub fn label(&self, fan: usize) -> Option<&'static str> {
+        self.labels.iter().find(|(i, _)| *i == fan).map(|(_, l)| *l)
+    }
 }
 
 const fn nuvoton(name: &'static str, fans: usize, io_lock: bool) -> Chip {
-    Chip { name, family: Family::Nuvoton, fans, io_lock, reads_back: false, alt_fan6: false, controls: fans, late_outputs: false }
+    Chip { name, family: Family::Nuvoton, fans, io_lock, reads_back: false, alt_fan6: false, controls: fans, late_outputs: false, labels: &[] }
 }
 
 /// A Nuvoton from the NCT6797D on.
@@ -119,7 +128,7 @@ const fn nuvoton_late(name: &'static str) -> Chip {
 }
 
 const fn ite(name: &'static str, fans: usize) -> Chip {
-    Chip { name, family: Family::Ite, fans, io_lock: false, reads_back: true, alt_fan6: false, controls: 0, late_outputs: false }
+    Chip { name, family: Family::Ite, fans, io_lock: false, reads_back: true, alt_fan6: false, controls: 0, late_outputs: false, labels: &[] }
 }
 
 /// LibreHardwareMonitor's `DetectWinbondFintek`, for the Nuvoton chips whose fan
@@ -150,10 +159,15 @@ pub fn nuvoton_chip(id: u8, revision: u8) -> Option<Chip> {
 /// LibreHardwareMonitor takes the id `d42a` for an NCT5585D on a board whose model
 /// is `X870E Nova WiFi`, and reads the duty of its sixth and seventh output at `A09`
 /// and `B09`; on every other board the id is the NCT6796D-R's.
+/// The second tachometer of the N7 Z390's IT8625E is its `AIO_PUMP` header: its owner
+/// saw it follow the Kraken's pump (#122). The other five are not known yet.
 pub fn on_board(chip: Chip, board: Option<&str>) -> Chip {
     let nova = board.is_some_and(|b| b.trim().to_ascii_lowercase().ends_with("x870e nova wifi"));
     if nova && chip.name == "NCT6796D-R" {
         return Chip { name: "NCT5585D", late_outputs: true, ..chip };
+    }
+    if chip.name == "IT8625E" && board.is_some_and(|b| b.trim().eq_ignore_ascii_case("NZXT N7 Z390")) {
+        return Chip { labels: &[(1, "AIO_PUMP")], ..chip };
     }
     chip
 }
@@ -1295,6 +1309,18 @@ mod tests {
         assert!(m.restore(&mut f, 0, fixed).is_err());
         f.stuck = None;
         m.restore(&mut f, 0, fixed).unwrap();
+    }
+
+    #[test]
+    fn the_n7_z390_names_the_header_its_owner_saw() {
+        let chip = ite_chip(0x8625).unwrap();
+        let n7 = on_board(chip, Some("NZXT N7 Z390"));
+        assert_eq!((n7.label(1), n7.label(0)), (Some("AIO_PUMP"), None));
+        assert_eq!(Chip { labels: &[], ..n7 }, chip);
+        assert_eq!(on_board(chip, Some("NZXT N7 Z490")), chip);
+        assert_eq!(on_board(chip, None), chip);
+        let other = ite_chip(0x8686).unwrap();
+        assert_eq!(on_board(other, Some("NZXT N7 Z390")), other);
     }
 
     #[test]

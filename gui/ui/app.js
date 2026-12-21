@@ -14,7 +14,7 @@
   const listText = (xs) => (xs.length < 2 ? xs[0] || '' : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
   const usbId = (u) => `${u.vid.toString(16).padStart(4, '0')}:${u.pid.toString(16).padStart(4, '0')}`;
   const failsafe = () => (S.config ? S.config.failsafe_duty : 70);
-  const devName = (id) => { const d = S.device(id); return d ? d.name : id; };
+  const devName = (id) => { const d = S.hostOf(id) || S.device(id); return d ? d.name : id; };
   const hasSetup = (c) => !!c && ['curve', 'fan', 'light', 'lcd'].some((k) => (c[k] || []).length);
   const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
   // On Linux the service runs as the user, with the devices through udev rules, so
@@ -144,7 +144,8 @@
 
   /* The devices camless drives that hardware/verified.toml does not list. The sidebar
      asks how they work until the person says they submitted a report about this setup. */
-  const unverified = () => S.devices().filter((d) => !d.verified);
+  // A fan chip shown as part of its board goes by the board.
+  const unverified = () => S.devices().filter((d) => !d.verified && !S.hostOf(d.id));
   // Experimental: unverified, and no other app drives it the way camless does, or the
   // one it follows calls its own support experimental.
   const verifyTitle = (list) => (list.some((d) => d.experimental) ? 'Experimental hardware' : 'Unverified hardware');
@@ -989,6 +990,8 @@
     white: { frame: '#dfe0e4', pad: '#f2f3f5', well: '#1d1f24', blade: '#e9ebef', hub: '#cfd1d6' },
   };
 
+  // The most a Hue 2 controller names on one channel.
+  const MOST_ON_CHANNEL = 6;
   // F360 RGB Core is three F120 RGB Core, F280 RGB two F140 RGB, and so on. A channel
   // with fans counts as fans; one with only strips, underglow or a cable comb as strips.
   function guessFan(lightId) {
@@ -1014,8 +1017,8 @@
       model = m[2] ? m[2].toLowerCase() : 'rgb';
       other = true;
     }
-    if (model) return Object.assign({ model, size, count: clamp(count, 1, 3) }, series && !other ? { series } : {});
-    return strips ? { model: 'strip', count: clamp(strips, 1, 3) } : null;
+    if (model) return Object.assign({ model, size, count: clamp(count, 1, MOST_ON_CHANNEL) }, series && !other ? { series } : {});
+    return strips ? { model: 'strip', count: clamp(strips, 1, MOST_ON_CHANNEL) } : null;
   }
   function fanSpec(lightId) {
     const guess = guessFan(lightId);
@@ -1027,7 +1030,9 @@
   // One fan's name, as on the box: F140 RGB, AER RGB 2.
   const fanShortName = (f) => (f.model === 'strip' ? 'LED strip' : f.model === 'plain' ? `${f.size} mm fan without RGB` : f.series || `F${f.size} ${fanModel(f).label}`);
   const fanModelName = (f) => (f.series ? `${f.series} ${f.size} mm` : fanShortName(f));
-  const fanText = (lightId, withColor = true) => { const f = fanSpec(lightId); return `${f.count > 1 ? f.count + ' × ' : ''}${fanModelName(f)}${withColor && f.model !== 'strip' ? ', ' + f.color : ''}`; };
+  // The device named what is on its other channels and nothing here, and nobody said otherwise.
+  const nothingOn = (lightId) => !(K.prefs.fans || {})[lightId] && !likelyStrip(lightId) && !!S.lights().find((x) => x.id === lightId)?.hw?.empty;
+  const fanText = (lightId, withColor = true) => { if (nothingOn(lightId)) return 'Nothing detected'; const f = fanSpec(lightId); return `${f.count > 1 ? f.count + ' × ' : ''}${fanModelName(f)}${withColor && f.model !== 'strip' ? ', ' + f.color : ''}`; };
   const isStrip = (lightId) => fanSpec(lightId).model === 'strip';
   const reported = (lightId) => { const l = S.lights().find((x) => x.id === lightId); return ((l && l.hw && l.hw.accessories) || []).filter((a) => a !== 'simulated'); };
   // A Smart Device V2 that did not say what is on LED 1. In NZXT's cases that is
@@ -1035,7 +1040,7 @@
   // but not always (an H510 Elite with fans there, liquidctl #338), so camless asks.
   const likelyStrip = (lightId) => /^smart-device-v2(#\d+)?\/led1$/.test(lightId) && !reported(lightId).length;
   // Where the Plugged in row's answer comes from.
-  const fanSource = (lightId) => ((K.prefs.fans || {})[lightId] ? ' · set by you' : guessFan(lightId) ? '' : ' · not read from the device');
+  const fanSource = (lightId) => ((K.prefs.fans || {})[lightId] ? ' · set by you' : guessFan(lightId) || nothingOn(lightId) ? '' : ' · not read from the device');
 
   // The light channel a fan's LEDs are on: led2 for fan2, the RGB header for a cooler's
   // fans. Not a channel with a strip: on a Smart Device V2 the case's strip is on led1.
@@ -1309,7 +1314,7 @@
 
     function subText(f) {
       const parts = [];
-      if (lightId) parts.push(fanText(lightId, false));
+      if (lightId && !nothingOn(lightId)) parts.push(fanText(lightId, false));
       if (f.minDuty) parts.push(f.hw?.gpu_control ? `Manual minimum ${f.minDuty}%, 0% returns control to the card` : `Never below ${f.minDuty}%`);
       if (f.hw && f.hw.connected === false) parts.push('No fan detected');
       if (headerText(f.hw)) parts.push(headerText(f.hw));
@@ -1549,6 +1554,8 @@
 
   // Channels with no fan that were opened anyway, for as long as the window is open.
   const setUpAnyway = new Set();
+  // Readings of a board's fan chip that showed a speed, for as long as the window is open.
+  const sensorsSeen = new Set();
 
   function cooling(host) {
     const head = K.pageHead(host, 'Cooling', S.config ? profileControls() : null);
@@ -1558,14 +1565,16 @@
     if (!fans.length) {
       emptyState(host, S.status ? 'camless found no cooler or fan controller it supports.' : 'Fans and pumps show up here once the camless service runs.');
     }
-    const devs = [...new Set(fans.map((f) => f.dev))];
+    // A board's fan chip is in the section of the board camless drives over USB.
+    const sectionOf = (dev) => S.hostOf(dev)?.id || dev;
+    const devs = [...new Set(fans.map((f) => sectionOf(f.dev)))];
     for (const dev of devs) {
       const s = K.section(host, devName(dev));
       s.classList.add('cam-dev');
       s.firstElementChild.insertBefore(deviceStatus(dev, true), s.querySelector('header .grow'));
       const grid = h('<div class="cam-grid2 collapse"></div>');
       const idle = [], readOnly = [], hidden = [];
-      for (const f of fans.filter((x) => x.dev === dev)) {
+      for (const f of fans.filter((x) => sectionOf(x.dev) === dev)) {
         // A header camless only reads, or one no fan followed in the scan, takes no curve, so it gets no card.
         if (cardless(f)) readOnly.push(f);
         else if (hiddenFans().includes(f.id)) hidden.push(f);
@@ -1585,6 +1594,9 @@
             r.lastElementChild.textContent = x?.hw?.connected === false ? 'no fan found'
               : left ? (rpm ? `${K.rpm(rpm)} RPM, run by the BIOS` : 'no fan found')
               : rpm != null ? `${K.rpm(rpm)} RPM, speed only` : 'speed only';
+            // Next to the board's own fans, a sensor with nothing on it is noise; one that stopped is not.
+            if (rpm) sensorsSeen.add(f.id);
+            r.hidden = f.dev !== dev && !sensorsSeen.has(f.id);
           };
           track(S.on('state', upd));
           upd();
@@ -1958,7 +1970,7 @@
       render(body) {
         const lead = likely
           ? 'The device didn’t say what is plugged in here, so camless shows a fan. In NZXT cases this channel usually has the case’s LED strip. If that is what you see, pick LED strip.'
-          : `${acc.length && !differs ? `The device reports ${esc(listText(acc))}. ` : ''}Pick what is plugged in, so the preview and effects match your case.${guess ? '' : ' camless could not tell from the device.'}`;
+          : `${acc.length && !differs ? `The device reports ${esc(listText(acc))}. ` : ''}Pick what is plugged in, so the preview and effects match your case.${guess ? '' : nothingOn(lightId) ? ' The device reports nothing on this channel.' : ' camless could not tell from the device.'}`;
         body.appendChild(h(`<p class="cam-hint cam-lead">${lead}</p>`));
         if (differs) {
           const p = h('<p class="cam-hint cam-lead cam-fanreport"></p>');
@@ -1994,7 +2006,7 @@
         const rSize = row('Size', null, choice({ options: [{ value: 120, label: '120 mm' }, { value: 140, label: '140 mm' }], value: pick.size, label: 'Fan size', onChange: (v) => { pick = Object.assign({}, pick, { size: v }); paint(); } }));
         const rColor = row('Color', null, choice({ options: [{ value: 'black', label: 'Black' }, { value: 'white', label: 'White' }], value: pick.color, label: 'Fan color', onChange: (v) => { pick = Object.assign({}, pick, { color: v }); } }));
         opts.append(
-          row('How many', null, choice({ options: [1, 2, 3].map((n) => ({ value: n, label: String(n) })), value: pick.count, label: 'How many', onChange: (v) => { pick = Object.assign({}, pick, { count: v }); } })),
+          row('How many', null, choice({ options: Array.from({ length: MOST_ON_CHANNEL }, (_, i) => ({ value: i + 1, label: String(i + 1) })), value: pick.count, label: 'How many', onChange: (v) => { pick = Object.assign({}, pick, { count: v }); } })),
           rSize, rColor,
         );
         body.appendChild(opts);
@@ -2067,6 +2079,18 @@
       D.paint(cv, o, (ctx, w, hh) => D.head(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 10, o));
       return true;
     }
+    if (nothingOn(id)) {
+      D.paint(cv, ['nothing', K.prefs.theme], (ctx, w, hh) => {
+        const s = Math.min(w, hh) * 0.34;
+        ctx.strokeStyle = 'rgba(140,140,155,.55)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 6]);
+        D.roundRect(ctx, w / 2 - s, hh / 2 - s, s * 2, s * 2, s * 0.16);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      });
+      return true;
+    }
     const f = fanSpec(id);
     if (f.model === 'strip') {
       const leds = fanLeds(id, f, time), strips = Array.from({ length: f.count }, (_, i) => leds(i));
@@ -2081,8 +2105,13 @@
     const at = angles.slice(0, n).map((a) => a || 0);
     D.paint(cv, [f, rpm, at, leds], (ctx, w, hh) => {
       if (n > 1) {
-        const r = Math.min(w / 2.4, hh / (2.3 * n + 0.1));
-        for (let i = 0; i < n; i++) drawFan(ctx, w / 2, hh / 2 + (i - (n - 1) / 2) * r * 2.3, r, at[i] || 0, leds[i], f, rpm / 1800);
+        // One column up to three, then two; an odd last one is in the middle.
+        const cols = n > 3 ? 2 : 1, lines = Math.ceil(n / cols);
+        const r = Math.min(w / (2.3 * cols + 0.1), hh / (2.3 * lines + 0.1));
+        for (let i = 0; i < n; i++) {
+          const line = Math.floor(i / cols), here = Math.min(cols, n - line * cols);
+          drawFan(ctx, w / 2 + ((i % cols) - (here - 1) / 2) * r * 2.3, hh / 2 + (line - (lines - 1) / 2) * r * 2.3, r, at[i] || 0, leds[i], f, rpm / 1800);
+        }
       } else {
         drawFan(ctx, w / 2, hh / 2, Math.min(w, hh) / 2.6, at[0] || 0, leds[0], f, rpm / 1500);
       }
@@ -2156,7 +2185,8 @@
       rDir.hidden = plain || x.unmanaged || !E.dir;
       sp.set(speedIx());
       dir.set(!!x.backward);
-      if (!ring) cap1.textContent = plain ? 'These fans have no LEDs, so this channel has nothing to light.' : fanText(id);
+      if (!ring) cap1.textContent = plain ? 'These fans have no LEDs, so this channel has nothing to light.'
+        : nothingOn(id) ? 'Nothing detected on this channel. If something is plugged in, pick it in Channel settings.' : fanText(id);
       label();
       sw.paint();
     }
@@ -2176,7 +2206,7 @@
     lastMode = S.lightOf(id).unmanaged ? LEAVE : S.lightOf(id).mode;
     refresh();
     let time = 0;
-    const angles = [0, 0.7, 1.4];
+    const angles = Array.from({ length: MOST_ON_CHANNEL }, (_, i) => i * 0.7);
     track(S.on('frame', (dt) => {
       const active = document.hasFocus() && K.prefs.motion !== 'off';
       if (active) {
@@ -2542,8 +2572,8 @@
       const tabs = (S.screens().some((s) => s.id === dev) ? [{ id: 'lcd', label: 'LCD Display' }] : [])
         .concat(S.lights().filter((l) => l.dev === dev).map((l) => {
           // A port with nothing detected on it says so by being dimmer.
-          const f = fanOfLight(l.id), absent = !!(f && f.connected === false);
-          return { id: l.id, label: lightLabel(l.id), muted: absent, title: absent ? 'No fan detected' : '' };
+          const f = fanOfLight(l.id), absent = !!(f && f.connected === false), nothing = nothingOn(l.id);
+          return { id: l.id, label: lightLabel(l.id), muted: absent || nothing, title: absent ? 'No fan detected' : nothing ? 'Nothing detected' : '' };
         }));
       if (!tabs.some((t) => t.id === lightState.tab[dev])) lightState.tab[dev] = tabs[0].id;
       tabsHost.textContent = '';
@@ -2610,7 +2640,7 @@
     // A channel set to a strip or to fans changes its name, and whether Copy to all fans counts it.
     track(K.on('prefs', (k) => { if (k === 'fans' || k === 'stripAsked') renderDevice(); }));
     // Accessories a device names after it opened change the tabs, the question and Copy to all fans.
-    const reports = () => JSON.stringify(S.lights().map((l) => [l.id, reported(l.id)]));
+    const reports = () => JSON.stringify(S.lights().map((l) => [l.id, reported(l.id), nothingOn(l.id)]));
     let reportKey = reports();
     track(S.on('state', () => { const k = reports(); if (k !== reportKey) { reportKey = k; renderDevice(); } }));
   }
@@ -4643,7 +4673,9 @@
       row('Config folder', `<code>${esc(sv.config_path)}</code>`, sv.sandbox ? null : button('Open folder', { small: true, onClick: () => act('open-folder', {}) })),
     ]);
 
-    const devRows = S.devices().map((d) => row(d.name, `Firmware ${esc(d.firmware || 'unknown')}. ${d.verified ? 'Verified: reported working on this model.' : `${d.experimental ? EXPERIMENTAL : 'Not verified yet: this driver follows other projects’ notes and captures of CAM.'} <button type="button" class="cam-link" data-a="verify">Tell us how it works</button>`}`, deviceStatus(d.id)));
+    const chipsOf = (d) => S.devices().filter((x) => S.hostOf(x.id)?.id === d.id).map((x) => x.name.slice(d.name.length).replace(/[ ()]/g, ''));
+    const chipText = (d) => { const c = chipsOf(d); return c.length ? ` Also reads fan speeds from the board’s ${esc(listText(c))} chip.` : ''; };
+    const devRows = S.devices().filter((d) => !S.hostOf(d.id)).map((d) => row(d.name, `Firmware ${esc(d.firmware || 'unknown')}. ${d.verified ? 'Verified: reported working on this model.' : `${d.experimental ? EXPERIMENTAL : 'Not verified yet: this driver follows other projects’ notes and captures of CAM.'} <button type="button" class="cam-link" data-a="verify">Tell us how it works</button>`}${chipText(d)}`, deviceStatus(d.id)));
     for (const r of devRows) r.addEventListener('click', (e) => { if (e.target.closest('[data-a=verify]')) verifyDialog(); });
     const unsupported = ((S.status && S.status.unsupported) || []).map((u) => row(u.product || 'NZXT device', `No camless driver yet (${usbId(u)}).`, null));
     // Off by default: other brands' own apps drive these hubs too.

@@ -110,6 +110,10 @@ pub mod direct {
         fn readings(&self) -> usize;
         /// Outputs camless can set, the first of the readings.
         fn outputs(&self) -> usize;
+        /// What the board prints at a reading's header, where that is known.
+        fn label(&self, _reading: usize) -> Option<&str> {
+            None
+        }
         /// Every reading and output now, and which of `held` are no longer in manual
         /// mode.
         fn read(&mut self, held: &[usize]) -> Result<Sample>;
@@ -290,7 +294,7 @@ pub mod direct {
                     let output = i < chip.outputs() && !in_set(&REFUSED, &key);
                     Header {
                         id: crate::drivers::static_id(&format!("fan{}", i + 1)),
-                        name: format!("Fan {}", i + 1),
+                        name: chip.label(i).map_or_else(|| format!("Fan {}", i + 1), String::from),
                         output,
                         // Also of an output that is read only now: it still gets
                         // back what it had.
@@ -818,6 +822,10 @@ mod pawn {
 
         fn outputs(&self) -> usize {
             self.chip.controls
+        }
+
+        fn label(&self, reading: usize) -> Option<&str> {
+            self.chip.label(reading)
         }
 
         fn read(&mut self, held: &[usize]) -> Result<direct::Sample> {

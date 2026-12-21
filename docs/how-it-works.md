@@ -54,7 +54,7 @@ Enabled with `[devices] other_brands = true` or *Settings → Devices → Other 
 
 ## Motherboard fans
 
-The NZXT N7 Z390 has a separate USB controller. Its three lighting channels and six fan channels appear without the motherboard setting or a scan. Fan curves apply only to ports reporting DC or PWM. The numbers follow the USB reports. Check which physical fan responds before relying on a curve. On Windows the motherboard setting adds speed readings from the IT8625E chip. Those readings cannot be used to set a duty.
+The NZXT N7 Z390 has a separate USB controller. Its three lighting channels and six fan channels appear without the motherboard setting or a scan. Fan curves apply only to ports reporting DC or PWM. Fans 1 to 3 are the headers `SYS_FAN1` to `SYS_FAN3`. Nobody has tried 4 to 6 yet, so check which physical fan responds before relying on a curve there. On Windows the motherboard setting adds speed readings from the IT8625E chip, shown in the same section once they read a speed: `AIO_PUMP`, and `Board sensor` with a number for headers nobody has matched yet. Those readings cannot be used to set a duty.
 
 Experimental. Enabled with `[devices] motherboard = true` or *Settings → Devices → Motherboard fans*. The first five points are Linux; Windows works another way, see the last three.
 

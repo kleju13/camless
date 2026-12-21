@@ -94,3 +94,10 @@ name = "NZXT Motherboard (the N7 Z790's RGB controller)"
 firmware = ["1.1.0"]
 checked = ["lighting"]
 source = "https://github.com/kleju13/camless/issues/105, on camless 0.6.2-beta.2"
+
+[[device]]
+usb = "1e71:2005"
+name = "NZXT N7 Z390 (its USB controller)"
+firmware = ["1.6.0"]
+checked = ["fans", "lighting"]
+source = "https://github.com/kleju13/camless/issues/122#issuecomment-7923250236, on camless 0.6.3-beta.11 (PWM fans on SYS_FAN1 to 3)"

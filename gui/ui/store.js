@@ -263,6 +263,13 @@
   const devices = () => (st.status && st.status.devices) || [];
   const device = (id) => devices().find((d) => d.id === id) || null;
   const devOf = (channel) => String(channel).split('/')[0];
+  /* The board a fan chip is on, when camless drives that board over USB too, as the N7
+     Z390: the chip is `NZXT N7 Z390 (IT8625E)`, and the page shows the two as one. */
+  function hostOf(id) {
+    const d = /^motherboard/.test(id) ? device(id) : null;
+    const board = d && d.name.replace(/ \([^()]*\)$/, '');
+    return (board && board !== d.name && devices().find((x) => x.name === board)) || null;
+  }
 
   /* ------------------------------------------------------------------ fans */
 
@@ -285,7 +292,10 @@
   const fanCfg = (id) => ((st.config && st.config.fan) || []).find((f) => f.channel === id) || null;
   function fanName(id) {
     const c = fanCfg(id), f = fan(id);
-    return (c && c.name) || (f && f.hw && f.hw.name.trim()) || id.split('/')[1] || id;
+    const own = f && f.hw && f.hw.name.trim();
+    // The chip numbers its readings its own way, so its Fan 1 is not the board's Fan 1.
+    const reading = own && /^Fan (\d+)$/.exec(own);
+    return (c && c.name) || (reading && hostOf(f.dev) ? `Board sensor ${reading[1]}` : own) || id.split('/')[1] || id;
   }
   const fanValue = (id) => (st.status && st.status.fans.find((f) => f.channel === id)) || null;
   const curveValue = (name) => (st.status && st.status.curves.find((c) => c.name === name)) || null;
@@ -757,7 +767,7 @@
     util: { clamp, lerp, clone, same, smoothstep },
     curveMath: { dutyAt, dutyAtExact, normalize, dragPoint, addPoint, removePoint, safetyFloor },
     UNIT, sensors, sensor, value, unitOf, isLiquid, sourceLabel, range, presets,
-    devices, device, devOf,
+    devices, device, devOf, hostOf,
     curves, curve, fans, fan, fanCfg, fanName, fanValue, curveValue, users, defaultSensor, preset,
     ensureFan, tidyFans, setPreset, setSource, setCurveSensor, fork, useCurve, renameCurve, newCurve, deleteCurve, uniqueCurveName, carryMemo,
     EFFECTS, SPEEDS, effectKey, takesBrightness, allBrightness, setAllBrightness, lights, lightCfg, lightOf, lightName, editLight, leaveLight, setLightName, renderLight, describeLight,

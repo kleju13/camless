@@ -306,6 +306,10 @@ pub struct LightChannel {
     pub leds: u16,
     /// What the device reports on this channel, e.g. accessory ids.
     pub accessories: Vec<String>,
+    /// The device named what is on its other channels and nothing on this one. False
+    /// when it named nothing at all, which says little: some fans and strips have no id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
     /// The modes it takes, by config name; empty for every NZXT Hue 2 effect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<String>,

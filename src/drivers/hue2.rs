@@ -102,6 +102,12 @@ pub fn parse_accessories(msg: &[u8], channels: usize) -> Vec<ChannelAccessories>
         .collect()
 }
 
+/// Whether the reply named accessories, but none on this channel. A reply that names
+/// nothing at all is no proof: accessories without an id leave it empty too.
+pub fn nothing_on(channels: &[ChannelAccessories], channel: usize) -> bool {
+    channels.get(channel).is_some_and(|c| c.ids.is_empty()) && channels.iter().any(|c| !c.ids.is_empty())
+}
+
 /// (mode byte, speed table, max colors), from liquidctl's `_COLOR_MODES`.
 fn params(effect: Effect) -> (u8, usize, usize) {
     match effect {
