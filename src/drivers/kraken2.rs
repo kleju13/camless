@@ -6,6 +6,9 @@
 //! Settings stay while the cooler has power (liquidctl's guide), so nothing here
 //! writes flash. Stored curves have the same safety floor as the later Krakens.
 //!
+//! Opening the cooler sends it nothing: it reports by itself, and the curves it runs
+//! are its owner's until they give a channel a curve or a duty in camless (#123).
+//!
 //! Sources: liquidctl `kraken2.py` and its guide, and the Linux `nzxt-kraken2` driver
 //! for the status report. Nexus leaves these coolers out, so the driver is
 //! experimental. Not verified on hardware.
@@ -32,10 +35,13 @@ const FAN_MIN_DUTY: u8 = 25;
 const PUMP_MIN_DUTY: u8 = 50;
 /// liquidctl's profiles start below firmware 4, which its guide names.
 const PROFILES_FROM_FIRMWARE: u8 = 3;
-/// liquidctl sets both channels on initialization, so they share one set of
-/// temperatures, which the firmware needs.
+/// The firmware needs both channels on one set of temperatures, so liquidctl stores
+/// these on both at initialization. camless waits for the first curve it is asked to
+/// store, and stores the one of the channel it was not asked about with it.
 const RESET_FAN: &[(u8, u8)] = &[(20, 25), (30, 50), (50, 90), (60, 100)];
 const RESET_PUMP: &[(u8, u8)] = &[(20, 50), (30, 60), (40, 90), (50, 100)];
+/// (base, minimum duty, reset curve) of the fan and the pump, in the order of `sent`.
+const CHANNELS: [(u8, u8, &[(u8, u8)]); 2] = [(FAN_BASE, FAN_MIN_DUTY, RESET_FAN), (PUMP_BASE, PUMP_MIN_DUTY, RESET_PUMP)];
 
 /// The liquid temperatures of a stored curve, liquidctl's: every degree to 49, every
 /// second to 58, and 60. Both channels use these.
@@ -48,6 +54,27 @@ fn curve_reports(base: u8, min: u8, duty_at: &dyn Fn(f32) -> u8) -> Vec<Vec<u8>>
     curve_temps()
         .enumerate()
         .map(|(i, t)| vec![0x02, 0x4d, base + i as u8, t, duty_at(t as f32).max(safety_floor(t)).clamp(min, 100)])
+        .collect()
+}
+
+/// The reports that store a curve on channel `i` of `CHANNELS`. The first curve since
+/// the cooler was opened (`aligned` false) comes with the other channel's reset
+/// curve: what that channel ran until now may sit on other temperatures. The fans go
+/// before the pump then, the order of liquidctl's initialization.
+fn store_reports(aligned: bool, i: usize, duty_at: &dyn Fn(f32) -> u8) -> Vec<Vec<u8>> {
+    let own = |c: usize| curve_reports(CHANNELS[c].0, CHANNELS[c].1, duty_at);
+    if aligned {
+        return own(i);
+    }
+    (0..CHANNELS.len())
+        .flat_map(|c| {
+            let (base, min, reset) = CHANNELS[c];
+            if c == i {
+                own(c)
+            } else {
+                curve_reports(base, min, &|t| interpolate(reset, t as u8))
+            }
+        })
         .collect()
 }
 
@@ -179,6 +206,9 @@ pub struct Kraken2 {
     /// The duty `set_duties` last stored per channel (fan, pump): on firmware with
     /// profiles a duty is 36 writes, so one that did not change is not sent again.
     sent: [Option<u8>; 2],
+    /// camless stored a curve since it opened the cooler, so both channels are on
+    /// `curve_temps`.
+    aligned: bool,
 }
 
 fn write(dev: &HidDevice, payload: &[u8]) -> Result<()> {
@@ -198,13 +228,7 @@ fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
         _ if cooling => bail!("the cooler sends no status report"),
         _ => None,
     };
-    let d = Kraken2 { model: found.model, hid, firmware, sent: [None; 2] };
-    if d.profiles() {
-        for (base, min, reset) in [(FAN_BASE, FAN_MIN_DUTY, RESET_FAN), (PUMP_BASE, PUMP_MIN_DUTY, RESET_PUMP)] {
-            d.send(&curve_reports(base, min, &|t| interpolate(reset, t as u8)))?;
-        }
-    }
-    Ok(Box::new(d))
+    Ok(Box::new(Kraken2 { model: found.model, hid, firmware, sent: [None; 2], aligned: false }))
 }
 
 impl Kraken2 {
@@ -221,13 +245,19 @@ impl Kraken2 {
         reports.iter().try_for_each(|r| write(&self.hid, r))
     }
 
-    /// (index in `sent`, base, minimum duty)
-    fn channel(&self, fan: &str) -> Option<(usize, u8, u8)> {
+    /// The index in `CHANNELS` and `sent`.
+    fn channel(&self, fan: &str) -> Option<usize> {
         match fan {
-            "fan" if self.cooling() => Some((0, FAN_BASE, FAN_MIN_DUTY)),
-            "pump" if self.cooling() => Some((1, PUMP_BASE, PUMP_MIN_DUTY)),
+            "fan" if self.cooling() => Some(0),
+            "pump" if self.cooling() => Some(1),
             _ => None,
         }
+    }
+
+    fn store(&mut self, i: usize, duty_at: &dyn Fn(f32) -> u8) -> Result<()> {
+        self.send(&store_reports(self.aligned, i, duty_at))?;
+        self.aligned = true;
+        Ok(())
     }
 }
 
@@ -239,6 +269,7 @@ impl Driver for Kraken2 {
             pump,
             min_duty: if pump { PUMP_MIN_DUTY } else { FAN_MIN_DUTY },
             device_curves: self.profiles(),
+            resets_others: self.profiles(),
             ..Default::default()
         };
         Device {
@@ -281,13 +312,14 @@ impl Driver for Kraken2 {
     /// speeds the cooler up if camless stops. Without, liquidctl's instant duty.
     fn set_duties(&mut self, duties: &[(&str, u8)]) -> Result<()> {
         for &(fan, duty) in duties {
-            let (i, base, min) = self.channel(fan).with_context(|| format!("no fan {fan:?} on this cooler"))?;
+            let i = self.channel(fan).with_context(|| format!("no fan {fan:?} on this cooler"))?;
             if self.sent[i] == Some(duty) {
                 continue;
             }
             if self.profiles() {
-                self.send(&curve_reports(base, min, &|_| duty))?;
+                self.store(i, &|_| duty)?;
             } else {
+                let (base, min, _) = CHANNELS[i];
                 write(&self.hid, &[0x02, 0x4d, base & 0x70, 0x00, duty.clamp(min, 100)])?;
             }
             self.sent[i] = Some(duty);
@@ -296,11 +328,11 @@ impl Driver for Kraken2 {
     }
 
     fn store_curve(&mut self, fan: &str, sensor: Option<&str>, duty_at: &dyn Fn(f32) -> u8) -> Result<bool> {
-        let Some((i, base, min)) = self.channel(fan) else { return Ok(false) };
+        let Some(i) = self.channel(fan) else { return Ok(false) };
         if !self.profiles() || !matches!(sensor, None | Some("liquid")) {
             return Ok(false);
         }
-        self.send(&curve_reports(base, min, duty_at))?;
+        self.store(i, duty_at)?;
         self.sent[i] = None;
         Ok(true)
     }
@@ -329,6 +361,28 @@ mod tests {
         let p = curve_reports(PUMP_BASE, PUMP_MIN_DUTY, &|_| 80);
         assert_eq!(p[0], [0x02, 0x4d, 0xc0, 20, 80]);
         assert_eq!(p[35], [0x02, 0x4d, 0xc0 + 35, 60, 100]);
+    }
+
+    /// Nothing is stored when the cooler opens (#123), so the first curve brings the
+    /// other channel's reset curve with it, as liquidctl's initialization would have.
+    #[test]
+    fn the_first_curve_puts_the_other_channel_on_the_same_temperatures() {
+        let temps = |r: &[Vec<u8>]| r.iter().map(|m| m[3]).collect::<Vec<_>>();
+        // A curve for the fans: theirs, then the pump's reset curve.
+        let r = store_reports(false, 0, &|_| 40);
+        assert_eq!(r.len(), 72);
+        assert_eq!(r[..36], curve_reports(FAN_BASE, FAN_MIN_DUTY, &|_| 40));
+        assert_eq!(r[36..], curve_reports(PUMP_BASE, PUMP_MIN_DUTY, &|t| interpolate(RESET_PUMP, t as u8)));
+        assert_eq!(r[36], [0x02, 0x4d, 0xc0, 20, 50]);
+        assert_eq!(temps(&r[..36]), temps(&r[36..]));
+        // A curve for the pump: the fans' reset curve, then the pump's own.
+        let r = store_reports(false, 1, &|_| 70);
+        assert_eq!(r[..36], curve_reports(FAN_BASE, FAN_MIN_DUTY, &|t| interpolate(RESET_FAN, t as u8)));
+        assert_eq!(r[0], [0x02, 0x4d, 0x80, 20, 25]);
+        assert_eq!(r[36], [0x02, 0x4d, 0xc0, 20, 70]);
+        // After that a curve is its own 36 points, and the other channel keeps its own.
+        assert_eq!(store_reports(true, 0, &|_| 40), curve_reports(FAN_BASE, FAN_MIN_DUTY, &|_| 40));
+        assert_eq!(store_reports(true, 1, &|_| 70), curve_reports(PUMP_BASE, PUMP_MIN_DUTY, &|_| 70));
     }
 
     #[test]

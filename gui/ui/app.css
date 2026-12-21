@@ -799,6 +799,8 @@ body.light { background: #f7f6fa; }
 .cam-ch-share svg.i { width: 15px; height: 15px; color: var(--cool); }
 .cam-ch-off { margin: 0; padding: 18px 2px; font-size: 13px; line-height: 1.5; color: var(--t3); }
 .cam-ch-off b { color: var(--t2); font-weight: 600; }
+/* What the channel runs now, above what to do about it. */
+.cam-ch-off .lead { display: block; margin-bottom: 2px; font-size: 14px; color: var(--t1); }
 .cam-resp { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding: 12px 20px 14px; border-top: 1px solid var(--panel-line); }
 .cam-resp b { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 600; }
 .cam-resp p { margin: 6px 0 0; font-size: 12px; line-height: 1.4; color: var(--t3); }

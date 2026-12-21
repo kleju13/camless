@@ -32,6 +32,7 @@ When a required component is missing, the app shows a prompt at startup naming t
 ## Fan control
 
 - **On-device curves.** Fixed duties and graphs driven by a device's own sensor (such as Kraken liquid temperature) are stored on the cooler itself, with fan offsets and limits baked in. The Kraken keeps running them if camless exits. Hysteresis and smoothing always run on the host.
+- **Kraken X2: pump and fans together.** camless stores nothing on an X2 until its pump or its fans get a curve; until then the cooler runs the curves it has. Its firmware needs both on the same temperature points, so the first curve on one puts the other on a default curve (liquidctl's) until it gets its own. Stored curves stay for as long as the cooler has power, also while the PC is off (liquidctl's guide).
 - **Host-driven curves.** Everything else is evaluated by the service every `interval_ms`. Only changed duties are sent; unchanged duties refresh once a minute.
 - **Kraken safety floor.** Every curve stored on a Kraken (including flat tables for host-driven duties) is raised to at least a ramp from 0% at 45 °C liquid to 100% at 55 °C. Even if camless hangs, the cooler speeds up on its own.
 - **55 °C liquid override.** If any device reports liquid at 55 °C or above, camless forces every managed fan and pump to 100%.

@@ -235,6 +235,11 @@ pub struct FanChannel {
     pub min_duty: u8,
     /// The device can run a curve on its own sensors (or a fixed duty) without camless.
     pub device_curves: bool,
+    /// The first curve stored on this channel puts the device's other channels on a
+    /// default curve until they get their own: the device needs them all on the same
+    /// temperatures. Until then it runs the curves it had. A Kraken X2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resets_others: bool,
     /// Something is plugged in, when the device can tell.
     pub connected: Option<bool>,
     pub rpm: Option<u16>,

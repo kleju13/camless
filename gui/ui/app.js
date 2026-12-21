@@ -1361,7 +1361,11 @@
       if (p === 'none' && f.hw?.gpu_control) off.textContent = 'The card controls this fan. Pick a preset to control it.';
       // A preset does nothing on a header no scan has seen a fan follow, so the card does not ask for one.
       else if (p === 'none' && f.hw?.needs_scan && !f.hw.scan) off.innerHTML = 'camless sets a header only after a scan saw a fan follow it. <button type="button" class="cam-link" data-a="scan">Scan the headers</button>';
-      else if (p === 'none') off.innerHTML = 'Not managed by camless: the device keeps its last setting. Pick a preset to control it.';
+      // A cooler whose channels share their temperatures: camless stores nothing on it until one has a preset.
+      else if (p === 'none' && f.hw?.resets_others) off.innerHTML = S.fans().some((x) => x.dev === f.dev && x.id !== id && x.hw?.resets_others && S.preset(x.id) !== 'none')
+        ? '<b class="lead">Running a default curve</b>The cooler needs its pump and fans on the same temperatures, so this one got a default curve with the other\'s preset. Pick a preset above to give it its own.'
+        : '<b class="lead">Running the cooler\'s own curves</b>Pick a preset above to control it with camless. That replaces the curves on the pump and the fans, for as long as the cooler has power.';
+      else if (p === 'none') off.innerHTML = '<b class="lead">Not managed by camless</b>The device keeps its last setting. Pick a preset above to control it.';
       else if (p === 'advanced') off.innerHTML = `Follows <b>${esc(c.name)}</b>, a ${c.kind} curve: ${esc(describeCurve(c))}. <button type="button" class="cam-link" data-a="edit">Edit curve</button>`;
       if (shown) {
         const sensor = c.kind === 'graph' ? c.sensor : S.defaultSensor(id);
