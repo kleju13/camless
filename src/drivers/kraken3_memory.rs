@@ -84,8 +84,8 @@ fn slot(sample: &Z3Sample, i: usize, mut query: impl FnMut(&[u8]) -> Result<Vec<
     Ok(Some(entry))
 }
 
-// For replacing an identical allocation. Recheck identity, capacity and busy
-// state before taking over a matching slot or using the fast path.
+// Recheck identity, capacity and busy state before replacement. A cancelled
+// transfer can leave a hole: confirm it is still empty before filling it.
 pub(super) fn verify_slot(
     expected: &Z3Sample,
     index: u8,
@@ -94,7 +94,7 @@ pub(super) fn verify_slot(
 ) -> Result<()> {
     let i = usize::from(index);
     ensure!(
-        i < expected.memory.slots.len() && expected.memory.slots[i].is_some(),
+        i < expected.memory.slots.len() && (before || expected.memory.slots[i].is_some()),
         "unallocated Z3 image slot"
     );
     if before {
@@ -116,6 +116,22 @@ pub(super) fn verify_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_checks_that_a_gap_is_still_empty_and_requires_an_upload_afterward() {
+        let sample = snapshot(|cmd| Ok(reply(cmd))).unwrap();
+        verify_slot(&sample, 4, true, |cmd| Ok(reply(cmd))).unwrap();
+        assert!(verify_slot(&sample, 4, false, |cmd| Ok(reply(cmd))).is_err());
+        assert!(verify_slot(&sample, 16, true, |_| unreachable!()).is_err());
+        assert!(verify_slot(&sample, 4, true, |cmd| {
+            let mut r = reply(cmd);
+            if cmd == [0x30, 4, 4] {
+                r[15..23].copy_from_slice(&[5, 2, 0x94, 1, 101, 0, 1, 1]);
+            }
+            Ok(r)
+        })
+        .is_err());
+    }
 
     #[test]
     fn targeted_checks_reject_busy_foreign_and_changed_slots() {

@@ -175,6 +175,8 @@ The counter shows transfers confirmed by the cooler over the last two seconds. c
 
 After a restart, choose **Preview on LCD** as usual. camless uses empty slots first. If all existing slots match the web image layout, it automatically clears and reuses one inactive slot at a time as new images arrive. The slot table cannot tell which app created an image. Starting the service or saving the page address never clears slots or resumes playback.
 
+If **Web Integration** reports a USB transfer timeout, note the full error. Check that the LCD returned to liquid temperature and cooling is normal. Leave the service running, keep CAM closed and choose **Preview on LCD** again. The Windows beta can reuse the interrupted slot if the device and the rest of the table still match. Restarting the service loses this information. If the preview fails, save the new error too. If it succeeds, check the LCD and cooling before choosing **Start live updates**.
+
 If camless cannot find two usable slots, it leaves unrecognized images alone. Disable CAM startup, shut down the PC fully, switch off the power supply for 30 seconds, then power up with CAM closed and recheck cooling.
 
 If CAM starts, the page stops responding, the cooler refuses an upload, cooling readings fail or the service shuts down normally, camless stops and tries to restore liquid temperature. Changing other LCD settings, global brightness or the API configuration also ends the session.
