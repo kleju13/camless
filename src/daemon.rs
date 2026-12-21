@@ -919,6 +919,9 @@ impl Daemon {
                 // what it has: it is not camless's to set.
                 let scanned = held.is_some_and(|(c, _)| c == fan);
                 if !scanned && s.info.fans.iter().any(|x| x.id == fan && !drivable(x)) {
+                    // A header that becomes writable again needs its curve immediately,
+                    // even if the last duty sent before the interruption was the same.
+                    s.sent.remove(fan);
                     waiting.push(format!("{}/{fan}", s.found.id));
                     continue;
                 }
@@ -1753,6 +1756,19 @@ mod tests {
         // Nor is a new scan started before it went back.
         d.start_scan_at("motherboard-nct6798d", t);
         assert!(d.scan.is_none());
+    }
+
+    #[test]
+    fn a_fan_gets_its_duty_again_when_it_becomes_writable() {
+        let (mut d, sent) = scan_daemon();
+        d.slots[0].info.fans[0].needs_scan = false;
+        d.drive(false);
+        d.slots[0].info.fans[0].read_only = true;
+        d.drive(false);
+        assert!(host_batch(&d.slots[0], &d.safe_duties()).is_empty());
+        d.slots[0].info.fans[0].read_only = false;
+        d.drive(false);
+        assert_eq!(*sent.lock().unwrap(), ["fan1 30", "fan1 back", "fan1 30"]);
     }
 
     #[test]

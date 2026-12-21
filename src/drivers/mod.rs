@@ -87,6 +87,7 @@ pub const MODELS: &[Model] = &[
     smart_device2::RGB_CONTROLLER,
     smart_device2::RGB_CONTROLLER_2021,
     smart_device2::NZXT_MOTHERBOARD,
+    smart_device2::N7_Z390,
     lianli::UNI_HUB,
     lianli::UNI_HUB_SL,
     lianli::UNI_HUB_AL,
@@ -586,7 +587,8 @@ mod tests {
                 "hue2",
                 "hue2-ambient",
                 "rgb-controller",
-                "nzxt-motherboard"
+                "nzxt-motherboard",
+                "nzxt-n7-z390"
             ]
         );
         // Nexus badges its Lian Li support experimental.

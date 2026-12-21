@@ -12,6 +12,9 @@
 //!   no fans (the board's fan headers are on its Super I/O chip). Its HID descriptor
 //!   has the RGB Controller's output reports (`10 12 20 22 24 26 2a f2 fe e2 f4`, no
 //!   `28` and no fan reports), so it gets `2A 04`.
+//! - N7 Z390 (`2005`, #122, untested): six USB fan ports and three independent
+//!   Hue 2 channels. The board's firmware 1.6 implements the SmartDevice2 reports
+//!   below, but fan detection also sets every port to 50%. Skip it on this board.
 //!
 //! The fans and accessories work as on the Control Hub: the same `67 02` fan report,
 //! `62 01` duties and `21 03` accessory report, which `control_hub.rs` and `hue2.rs`
@@ -69,6 +72,8 @@ pub const HUE_2_AMBIENT: Model = model(0x2002, "hue2-ambient", "HUE 2 Ambient");
 pub const RGB_CONTROLLER: Model = model(0x2012, "rgb-controller", "RGB Controller");
 pub const RGB_CONTROLLER_2021: Model = model(0x2021, "rgb-controller", "RGB Controller");
 pub const NZXT_MOTHERBOARD: Model = model(0x201d, "nzxt-motherboard", "NZXT Motherboard");
+pub const N7_Z390: Model = model(0x2005, "nzxt-n7-z390", "NZXT N7 Z390");
+const Z390_PORTS: usize = 6;
 
 /// How a model's lights take colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +93,7 @@ pub struct Channels {
     pub layout: Layout,
 }
 
-/// liquidctl's `_MATCHES`, but for the `2020`'s layout; `None` for another id.
+/// liquidctl's `_MATCHES`, with the motherboards and the `2020`'s layout.
 pub fn channels(pid: u16) -> Option<Channels> {
     let (fans, lights, layout) = match pid {
         0x2006 | 0x200d | 0x200f | 0x2009 | 0x200e | 0x2010 => (3, 2, Layout::Hue2),
@@ -98,6 +103,7 @@ pub fn channels(pid: u16) -> Option<Channels> {
         0x2020 => (3, 6, Layout::Rgb2023),
         0x2001 => (0, 4, Layout::Hue2),
         0x2002 => (0, 2, Layout::Hue2),
+        0x2005 => (Z390_PORTS, 3, Layout::Hue2),
         0x2012 | 0x2021 => (0, 3, Layout::Rgb2023),
         // N7 Z790 motherboard's USB RGB controller (#105): four NZXT_RGB channels, no
         // fan reports, and the RGB Controller's `2a` output report (no `28`).
@@ -110,12 +116,16 @@ pub fn channels(pid: u16) -> Option<Channels> {
 /// Fan reports every 0.5 s in both slots, then fan detection: liquidctl's
 /// `initialize` for a model with fans, as logged in liquidctl#541. The Linux driver
 /// sends the two the other way round.
-const INIT: [&[u8]; 2] = [&[0x60, 0x02, 0x01, 0xe8, 0x01, 0x01, 0xe8, 0x01], &[0x60, 0x03]];
+const REPORT_INTERVAL: &[u8] = &[0x60, 0x02, 0x01, 0xe8, 0x01, 0x01, 0xe8, 0x01];
+const INIT: [&[u8]; 2] = [REPORT_INTERVAL, &[0x60, 0x03]];
 
 /// What goes out before the firmware request: nothing to a model without fans, as
 /// liquidctl starts fan reports only on a fan controller (its #331).
-fn init(channels: Channels) -> &'static [&'static [u8]] {
-    if channels.fans > 0 {
+fn init(pid: u16) -> &'static [&'static [u8]] {
+    if pid == N7_Z390.pid {
+        // Firmware 1.6 detects on power-up. Asking again resets all six duties.
+        &[REPORT_INTERVAL]
+    } else if channels(pid).is_some_and(|c| c.fans > 0) {
         &INIT
     } else {
         &[]
@@ -132,6 +142,73 @@ fn channel_bit(i: usize) -> u8 {
     1 << i
 }
 
+/// Firmware 1.6 puts the port count at byte 14 of `67 02`. Only let a curve
+/// reach a motor the board reports as DC or PWM. The LED channels stay usable
+/// even if this firmware never sends a compatible fan report.
+struct Z390Fans {
+    last: Option<Status>,
+    problem: Option<String>,
+    retry_at: Instant,
+}
+
+impl Z390Fans {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn new() -> Self {
+        Self { last: None, problem: None, retry_at: Instant::now() + Self::TIMEOUT }
+    }
+
+    fn observe(&mut self, msg: &[u8], now: Instant) {
+        if !msg.starts_with(&[0x67, 0x02]) {
+            return;
+        }
+        self.last = control_hub::parse_status(msg, Z390_PORTS)
+            .filter(|s| msg[14] == Z390_PORTS as u8 && s.fans.iter().all(|p| p.duty <= 100));
+        self.problem = self.last.is_none().then(|| {
+            let count = msg.get(14).map_or_else(|| "missing".into(), u8::to_string);
+            let duties = msg.get(40..46).unwrap_or_default();
+            format!("unexpected 67 02 ({} bytes, fan count {count}, duties {duties:?}), fan control paused", msg.len())
+        });
+        self.retry_at = now + Self::TIMEOUT;
+    }
+
+    /// Restart just the reports after sleep. Never request fan detection.
+    fn retry_due(&mut self, now: Instant) -> bool {
+        if now < self.retry_at {
+            return false;
+        }
+        self.last = None;
+        self.retry_at = now + Duration::from_secs(30);
+        true
+    }
+
+    fn can_set(&self, port: usize) -> bool {
+        use control_hub::FanMode;
+        self.last.as_ref().and_then(|s| s.fans.get(port)).is_some_and(|p| matches!(p.mode, FanMode::Pwm | FanMode::Dc))
+    }
+
+    fn writable(&self) -> [bool; Z390_PORTS] {
+        std::array::from_fn(|i| self.can_set(i))
+    }
+
+    fn check(&self, port: usize, now: Instant) -> Result<()> {
+        if !self.can_set(port) || now >= self.retry_at {
+            bail!("no current DC or PWM reading for N7 Z390 fan {}", port + 1);
+        }
+        Ok(())
+    }
+
+    fn note(&self) -> String {
+        let Some(status) = &self.last else {
+            return self.problem.clone().unwrap_or_else(|| "no recent 67 02 fan report, fan control paused".into());
+        };
+        let ports = status.fans.iter().enumerate()
+            .map(|(i, p)| format!("{} {:?} {} rpm {}%", i + 1, p.mode, p.rpm, p.duty))
+            .collect::<Vec<_>>();
+        format!("67 02 USB fans: {}", ports.join(", "))
+    }
+}
+
 pub struct SmartDevice2 {
     model: &'static Model,
     channels: Channels,
@@ -146,13 +223,14 @@ pub struct SmartDevice2 {
     /// `describe` has changed since the daemon read it.
     changed: bool,
     last: Option<(Status, Instant)>,
+    z390: Option<Z390Fans>,
 }
 
 fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
     let channels = channels(found.model.pid).context("not a Hue 2 controller camless knows")?;
     let hid = hid::open(api, &found.path)?;
     hid::drain(&hid);
-    for msg in init(channels) {
+    for msg in init(found.model.pid) {
         hid::write(&hid, msg)?;
     }
     let firmware = parse_firmware(&hid::request(&hid, &[0x10, 0x01], &[0x11, 0x01])?);
@@ -167,9 +245,18 @@ fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
         asking: None,
         changed: false,
         last: None,
+        z390: (found.model.pid == N7_Z390.pid).then(Z390Fans::new),
     };
     if lights > 0 {
         dev.ask_at_open();
+    }
+    if let Some(board) = &mut dev.z390 {
+        // Give a one-shot `camless status` a chance to see the first broadcast.
+        if board.last.is_none() && dev.asking.is_none() {
+            if let Ok(msg) = hid::read_prefix_within(&dev.hid, &[0x67, 0x02], Duration::from_millis(750)) {
+                board.observe(&msg, Instant::now());
+            }
+        }
     }
     Ok(Box::new(dev))
 }
@@ -302,6 +389,9 @@ impl SmartDevice2 {
             }
             match self.hid.read_timeout(&mut buf, left.as_millis().max(1) as i32) {
                 Ok(n) => {
+                    if let Some(board) = &mut self.z390 {
+                        board.observe(&buf[..n], Instant::now());
+                    }
                     if let Some(reply) = asking.see(&buf[..n]) {
                         self.took(&reply, None);
                         return;
@@ -350,12 +440,21 @@ impl SmartDevice2 {
     fn took(&mut self, reply: &[u8], came: Option<String>) {
         self.accessories = hue2::parse_accessories(reply, self.channels.lights);
         self.accessory_notes = came.into_iter().collect();
-        if self.accessories.iter().all(|a| a.ids.is_empty()) {
+        if self.z390.is_some() {
+            // Bytes 2..14 are the controller's unique id. Keep only the count and
+            // the three six-byte accessory lists, including any unknown ids.
+            self.accessory_notes.push(z390_led_note(reply));
+        } else if self.accessories.iter().all(|a| a.ids.is_empty()) {
             self.accessory_notes.push(accessory_note(reply));
         }
         self.asking = None;
         self.changed = true;
     }
+}
+
+fn z390_led_note(msg: &[u8]) -> String {
+    let layout = msg.get(14..).unwrap_or_default();
+    format!("21 03 LED layout: {:02x?}", &layout[..layout.len().min(19)])
 }
 
 fn accessory_note(msg: &[u8]) -> String {
@@ -371,7 +470,12 @@ impl Driver for SmartDevice2 {
             verified: self.model.verified(),
             experimental: self.model.is_experimental(),
             fans: (1..=self.channels.fans)
-                .map(|n| FanChannel { id: format!("fan{n}"), name: format!("Fan {n}"), ..Default::default() })
+                .map(|n| FanChannel {
+                    id: format!("fan{n}"),
+                    name: format!("Fan {n}"),
+                    read_only: self.z390.as_ref().is_some_and(|b| !b.can_set(n - 1)),
+                    ..Default::default()
+                })
                 .collect(),
             lights: self
                 .accessories
@@ -402,6 +506,19 @@ impl Driver for SmartDevice2 {
         // accessories are in.
         let pending = if self.channels.fans > 0 || self.asking.is_some() { hid::pending(&self.hid) } else { Vec::new() };
         self.watch(&pending);
+        if let Some(board) = &mut self.z390 {
+            let now = Instant::now();
+            let before = board.writable();
+            for msg in &pending {
+                board.observe(msg, now);
+            }
+            let retry = board.retry_due(now);
+            self.changed |= before != board.writable();
+            if retry {
+                hid::write(&self.hid, REPORT_INTERVAL)?;
+            }
+            return Ok(board.last.as_ref().map(control_hub::reading).unwrap_or_default());
+        }
         if self.channels.fans == 0 {
             return Ok(Reading::default());
         }
@@ -412,11 +529,21 @@ impl Driver for SmartDevice2 {
         std::mem::take(&mut self.changed)
     }
 
+    fn update_status(&self, device: &mut Device) {
+        if let Some(board) = &self.z390 {
+            device.notes.push(board.note());
+        }
+    }
+
     fn set_duties(&mut self, duties: &[(&str, u8)]) -> Result<()> {
         let mut ports = Vec::new();
         for &(fan, duty) in duties {
             let port = control_hub::port(fan, "fan", self.channels.fans);
-            ports.push((port.with_context(|| format!("no fan {fan:?} on the {}", self.model.name))?, duty));
+            let port = port.with_context(|| format!("no fan {fan:?} on the {}", self.model.name))?;
+            if let Some(board) = &self.z390 {
+                board.check(port, Instant::now())?;
+            }
+            ports.push((port, duty));
         }
         if !ports.is_empty() {
             hid::write(&self.hid, &duties_report(&ports))?;
@@ -469,8 +596,8 @@ mod tests {
             let m = MODELS.iter().find(|m| (m.vid, m.pid) == (NZXT_VID, pid)).expect("listed in MODELS");
             assert!(m.experimental && m.vendor.is_none(), "{pid:04x}");
         }
-        // The Control Hub, the H1 V2, and OpenRGB's B650E and HUE 2 Motherboard boards.
-        for pid in [0x2022, 0x2015, 0x201b, 0x2005, 0x200b] {
+        // The Control Hub, H1 V2 and other boards without a driver here.
+        for pid in [0x2022, 0x2015, 0x201b, 0x200b] {
             assert_eq!(channels(pid), None);
         }
     }
@@ -533,9 +660,9 @@ mod tests {
         // liquidctl#541: report 60 with 02 01 e8 01 01 e8 01, then 60 03, then 10 01.
         assert_eq!(INIT[0], [0x60, 0x02, 0x01, 0xe8, 0x01, 0x01, 0xe8, 0x01]);
         assert_eq!(INIT[1], [0x60, 0x03]);
-        assert_eq!(init(channels(0x2006).unwrap()), INIT);
+        assert_eq!(init(0x2006), INIT);
         for pid in [0x2001, 0x2002, 0x2012, 0x2021] {
-            assert!(init(channels(pid).unwrap()).is_empty(), "{pid:04x}");
+            assert!(init(pid).is_empty(), "{pid:04x}");
         }
     }
 
@@ -623,10 +750,90 @@ mod tests {
     }
 
     #[test]
+    fn z390_has_six_usb_fans_and_three_independent_hue2_headers() {
+        let m = MODELS.iter().find(|m| (m.vid, m.pid) == (NZXT_VID, 0x2005)).unwrap();
+        assert_eq!(m.slug, "nzxt-n7-z390");
+        assert!(m.is_experimental() && m.vendor.is_none());
+        let c = channels(m.pid).unwrap();
+        assert_eq!((c.fans, c.lights, c.layout), (6, 3, Layout::Hue2));
+        // The second Smart Device command would change all six fan speeds.
+        assert_eq!(init(m.pid), [&[0x60, 2, 1, 0xe8, 1, 1, 0xe8, 1][..]]);
+        assert_eq!(control_hub::port("fan6", "fan", c.fans), Some(5));
+        assert_eq!(control_hub::port("fan7", "fan", c.fans), None);
+        assert_eq!(duties_report(&[(5, 65), (0, 80)]), [0x62, 1, 0x21, 80, 0, 0, 0, 0, 65]);
+        let blue = hue2::packet_28(channel_bit(2), &Lighting::Fixed([0, 0, 255])).unwrap();
+        assert_eq!(blue, [0x28, 3, 4, 0, 0, 2, 0, 0, 1, 0, 0, 0, 255]);
+        let mut reply = [0; 64];
+        reply[..2].copy_from_slice(&[0x21, 3]);
+        reply[2..14].fill(0xdd);
+        reply[14] = 3;
+        reply[27] = 0x13;
+        assert_eq!(hue2::parse_accessories(&reply, c.lights)[2].names(), ["F120 RGB"]);
+        let note = z390_led_note(&reply);
+        assert!(note.contains("13") && !note.contains("dd"), "{note}");
+    }
+
+    // Synthetic 1.6 layout, including an empty port, an unknown mode and a
+    // stopped PWM fan. No hardware capture is available yet.
+    fn z390_report() -> [u8; 64] {
+        let mut m = [0; 64];
+        m[..2].copy_from_slice(&[0x67, 2]);
+        m[2..14].fill(0xdd);
+        m[14] = 6;
+        m[16..22].copy_from_slice(&[1, 0, 0xff, 2, 0, 2]);
+        m[34..36].copy_from_slice(&1530u16.to_le_bytes());
+        m[40..46].copy_from_slice(&[80, 50, 50, 0, 50, 65]);
+        m
+    }
+
+    #[test]
+    fn z390_only_drives_dc_or_pwm_ports_with_a_recent_speed_report() {
+        let mut board = Z390Fans::new();
+        let now = Instant::now();
+        assert!(board.check(0, now).is_err());
+        let mut msg = z390_report();
+        board.observe(&msg, now);
+        assert_eq!(board.writable(), [true, false, false, true, false, true]);
+        assert!(board.check(5, now).is_ok());
+        assert!(board.check(1, now).is_err() && board.check(2, now).is_err());
+        let reading = control_hub::reading(board.last.as_ref().unwrap());
+        let (id, fan) = reading.fans[5];
+        assert_eq!((id, fan.rpm, fan.duty), ("fan6", Some(1530), Some(65)));
+        assert!(board.note().contains("1530 rpm 65%"));
+        let later = now + Z390Fans::TIMEOUT;
+        msg[1] = 4;
+        board.observe(&msg, later);
+        assert!(board.check(5, later).is_err(), "voltage cannot keep a stale reading alive");
+        assert!(board.retry_due(later));
+        assert!(!board.retry_due(later + Duration::from_secs(1)));
+        assert_eq!(board.writable(), [false; 6]);
+        board.observe(&z390_report(), later);
+        assert!(board.check(5, later).is_ok());
+    }
+
+    #[test]
+    fn z390_rejects_malformed_reports_and_does_not_log_the_device_id() {
+        let mut board = Z390Fans::new();
+        let now = Instant::now();
+        let good = z390_report();
+        let mut other = good;
+        other[14] = 3;
+        let mut bad = good;
+        bad[45] = 101;
+        for msg in [&good[..2], &good[..56], &other[..], &bad[..]] {
+            board.observe(&good, now);
+            board.observe(msg, now);
+            assert!(board.last.is_none() && board.check(5, now).is_err());
+            let note = board.note();
+            assert!(note.contains("unexpected") && !note.contains("dd") && !note.contains("221"), "{note}");
+        }
+    }
+
+    #[test]
     fn the_201d_motherboard_has_four_rgb_channels_in_2a_04() {
         let c = channels(0x201d).unwrap();
         assert_eq!((c.fans, c.lights, c.layout), (0, 4, Layout::Rgb2023));
-        assert!(init(c).is_empty());
+        assert!(init(0x201d).is_empty());
         let m = MODELS.iter().find(|m| (m.vid, m.pid) == (NZXT_VID, 0x201d)).expect("listed in MODELS");
         assert!(m.experimental && m.vendor.is_none());
         assert_eq!(m.slug, "nzxt-motherboard");

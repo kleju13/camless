@@ -278,8 +278,8 @@
 
   // A header the last scan ran and no speed reading followed: the service leaves it to the BIOS.
   const unfollowed = (hw) => !!(hw && hw.needs_scan && hw.scan && !hw.scan.moved);
-  // Such a header has no card, unless it still has a curve from before: its card is where that is taken off.
-  const cardless = (f) => unfollowed(f.hw) && !(S.fanCfg(f.id) || {}).curve;
+  // Keep the card while a curve is assigned so it can be removed even if the fan goes away.
+  const cardless = (f) => (f.hw?.read_only || unfollowed(f.hw)) && !S.fanCfg(f.id)?.curve;
   const boards = () => S.devices().filter((d) => d.connected && d.fans.some((f) => f.needs_scan || f.read_only) && /^motherboard/.test(d.id));
   const scanOf = (id) => { const x = S.status && S.status.header_scan; return x && x.device === id ? x : null; };
   // Two phases of six seconds a header, as the service holds them.
@@ -414,7 +414,7 @@
       !!S.config,
       S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames), !!d.z3_web]),
       // A scan's verdict changes what a header's card says, and whether it has one.
-      S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '') + (f.hw && f.hw.scan ? '+' : '') + (cardless(f) ? '~' : '')),
+      S.fans().map((f) => [f.id, f.hw?.connected === false && !S.fanCfg(f.id)?.curve, !!f.hw?.scan, !!f.hw?.read_only, cardless(f)]),
       hiddenFans(),
       S.lights().map((l) => l.id),
       S.screens().map((s) => s.id),
@@ -1042,6 +1042,8 @@
   function lightForFan(fanId) {
     const f = S.fan(fanId);
     if (!f || !f.device || f.pump) return null;
+    // The Z390 has three independent LED headers and six USB fan channels.
+    if (f.dev.split('#')[0] === 'nzxt-n7-z390') return null;
     const lights = f.device.lights.filter((l) => l.id !== 'ring').map((l) => `${f.dev}/${l.id}`);
     const num = (s) => (/(\d+)$/.exec(s) || [])[1];
     const n = num(fanId.split('/')[1]);
@@ -1565,9 +1567,9 @@
       const idle = [], readOnly = [], hidden = [];
       for (const f of fans.filter((x) => x.dev === dev)) {
         // A header camless only reads, or one no fan followed in the scan, takes no curve, so it gets no card.
-        if (f.hw && (f.hw.read_only || cardless(f))) readOnly.push(f);
+        if (cardless(f)) readOnly.push(f);
         else if (hiddenFans().includes(f.id)) hidden.push(f);
-        else if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
+        else if (f.hw?.connected === false && !S.fanCfg(f.id)?.curve && !setUpAnyway.has(f.id)) idle.push(f);
         else grid.appendChild(coolingCard(f.id));
       }
       s.appendChild(grid);
@@ -1580,7 +1582,8 @@
           const upd = () => {
             const x = S.fan(f.id), rpm = x && x.hw ? x.hw.rpm : null;
             // An empty header reads no speed; a pump that takes its speed over USB reads one and follows nothing.
-            r.lastElementChild.textContent = left ? (rpm ? `${K.rpm(rpm)} RPM, run by the BIOS` : 'no fan found')
+            r.lastElementChild.textContent = x?.hw?.connected === false ? 'no fan found'
+              : left ? (rpm ? `${K.rpm(rpm)} RPM, run by the BIOS` : 'no fan found')
               : rpm != null ? `${K.rpm(rpm)} RPM, speed only` : 'speed only';
           };
           track(S.on('state', upd));

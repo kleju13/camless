@@ -41,6 +41,7 @@ Implemented from liquidctl, Linux drivers or hardware reports alone, without Nex
 | Kraken X31, X41, X61 (and X40, X60) | `2433:b200` | pump and fan duties, logo (Windows needs WinUSB bound with [Zadig](https://zadig.akeo.ie)) |
 | Smart Device V1 (H200i, H400i, H500i, H700i) | `1e71:1714` | 3 fan ports, 1 LED channel |
 | Grid+ V3 | `1e71:1711` | 6 fan ports |
+| NZXT N7 Z390 | `1e71:2005` | 3 RGB channels and 6 USB fan channels. On Windows, separate IT8625E readings are speed only. |
 | Smart Device V2 (H510 Elite, H510i, H710i, H210i) | `1e71:2006`, `1e71:200d` | 3 fan ports, 2 LED channels |
 | RGB & Fan Controller | `1e71:2009`, `1e71:200e` | 3 fan ports, 2 LED channels |
 | RGB & Fan Controller (3+6 ch) | `1e71:2011`, `1e71:2019`, `1e71:201f` | 3 fan ports (lighting disabled, protocol changed; see [Protocol notes](protocol.md)) |

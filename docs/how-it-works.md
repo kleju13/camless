@@ -54,6 +54,8 @@ Enabled with `[devices] other_brands = true` or *Settings → Devices → Other 
 
 ## Motherboard fans
 
+The NZXT N7 Z390 has a separate USB controller. Its three lighting channels and six fan channels appear without the motherboard setting or a scan. Fan curves apply only to ports reporting DC or PWM. The numbers follow the USB reports. Check which physical fan responds before relying on a curve. On Windows the motherboard setting adds speed readings from the IT8625E chip. Those readings cannot be used to set a duty.
+
 Experimental. Enabled with `[devices] motherboard = true` or *Settings → Devices → Motherboard fans*. The first five points are Linux; Windows works another way, see the last three.
 
 - **Driver discovery.** Drives Super I/O hwmon drivers (`nct6775`, `it87`, `f71882fg`, `w83627ehf`) on the platform bus via `/sys/class/hwmon`. Chips are named by driver (`motherboard-nct6798`, `motherboard-nct6798#2`) in stable device order rather than volatile `hwmonN` indices.
