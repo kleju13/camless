@@ -313,6 +313,13 @@ pub struct LightChannel {
     /// The modes it takes, by config name; empty for every NZXT Hue 2 effect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<String>,
+    /// The effects that show the device's own colors here, though they take some on
+    /// other devices. camless sends them none, so it cannot dim them either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_colors: Vec<String>,
+    /// The effects that run one way only here, though they have a direction elsewhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_way: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

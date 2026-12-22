@@ -320,6 +320,37 @@
   }
 
   /**
+   * The head of a cooler without a screen: NZXT's logo behind mirror glass, with the
+   * ring of LEDs, if it has one, repeating inward around it.
+   * o: { leds, logo: [r, g, b], font, glow, shadow, shadowColor }
+   */
+  function logoHead(ctx, cx, cy, r, o) {
+    const shadow = o.shadow !== false;
+    cached(ctx, JSON.stringify(['bezel', r, o.bezel, o.rimTop, shadow && (o.shadowColor || '')]), cx, cy, r * (shadow ? 1.5 : 1.02),
+      (c, x, y) => bezel(c, x, y, r, o));
+    ctx.save();
+    ctx.fillStyle = '#08080b';
+    ctx.beginPath(); ctx.arc(cx, cy, r * 0.93, 0, TAU); ctx.fill();
+    if (o.leds) {
+      // LEDs that are off still show as segments.
+      ledRing(ctx, cx, cy, r * 0.82, o.leds.map((c) => c.map((v) => Math.max(v, 26))), r * 0.085, o.glow ?? 0);
+      for (const [at, k] of [[0.69, 0.32], [0.59, 0.14], [0.51, 0.06]]) ledRing(ctx, cx, cy, r * at, o.leds.map((c) => c.map((v) => v * k)), r * 0.05 * (at + 0.2), 0);
+    }
+    const logo = o.logo || [0, 0, 0], lit = (logo[0] + logo[1] + logo[2]) / 765 >= 0.02;
+    ctx.translate(cx, cy);
+    if (lit) {
+      ctx.fillStyle = glowAt0(logo, 0.28, 0, r * 0.5);
+      ctx.beginPath(); ctx.arc(0, 0, r * 0.5, 0, TAU); ctx.fill();
+    }
+    ctx.fillStyle = lit ? C.color.css(logo) : '#34363d';
+    ctx.font = `800 ${r * 0.3}px ${o.font || 'system-ui, sans-serif'}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('NZXT', 0, r * 0.02);
+    ctx.restore();
+  }
+
+  /**
    * A fan seen from the front: frame, LED ring, blades rotated by `angle` radians.
    * o: { leds, frame, blade, hub, glow, blur }
    */
@@ -375,5 +406,5 @@
   // a calm, monotonic mapping.
   const spin = (rpm) => (rpm / 60) * 0.55;
 
-  window.KrakenDraw = { fit, paint, visible, cached, glowAt0, head, fan, ledRing, roundRect, spin, liquidScreen, apiScreen, webScreen };
+  window.KrakenDraw = { fit, paint, visible, cached, glowAt0, head, logoHead, fan, ledRing, roundRect, spin, liquidScreen, apiScreen, webScreen };
 })();

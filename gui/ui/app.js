@@ -1020,9 +1020,18 @@
     if (model) return Object.assign({ model, size, count: clamp(count, 1, MOST_ON_CHANNEL) }, series && !other ? { series } : {});
     return strips ? { model: 'strip', count: clamp(strips, 1, MOST_ON_CHANNEL) } : null;
   }
+  // What was picked by hand for a channel. Up to 0.6.3-beta.11 the window counted to
+  // three, so a three saved then gives way where the device reports more of the same.
+  // A pick saved since says how far it could count, in `of`.
+  function ownPick(lightId, guess = guessFan(lightId)) {
+    const mine = (K.prefs.fans || {})[lightId];
+    if (!mine || mine.of || mine.count !== 3 || !guess || guess.count <= 3) return mine;
+    if (['model', 'size'].some((k) => k in guess && mine[k] !== guess[k])) return mine;
+    return { ...mine, count: guess.count };
+  }
   function fanSpec(lightId) {
     const guess = guessFan(lightId);
-    const { series, ...f } = Object.assign({ model: 'rgb', size: 120, color: 'black', count: 1 }, guess, (K.prefs.fans || {})[lightId]);
+    const { series, of, ...f } = Object.assign({ model: 'rgb', size: 120, color: 'black', count: 1 }, guess, ownPick(lightId, guess));
     // The reported fans' own name, while what is set matches them.
     return guess && guess.series && f.model === guess.model && f.size === guess.size ? Object.assign(f, { series: guess.series }) : f;
   }
@@ -1049,7 +1058,7 @@
     if (!f || !f.device || f.pump) return null;
     // The Z390 has three independent LED headers and six USB fan channels.
     if (f.dev.split('#')[0] === 'nzxt-n7-z390') return null;
-    const lights = f.device.lights.filter((l) => l.id !== 'ring').map((l) => `${f.dev}/${l.id}`);
+    const lights = f.device.lights.map((l) => `${f.dev}/${l.id}`).filter((l) => !onHead(l));
     const num = (s) => (/(\d+)$/.exec(s) || [])[1];
     const n = num(fanId.split('/')[1]);
     const id = (n && lights.find((x) => num(x) === n)) || (lights.length === 1 ? lights[0] : null);
@@ -1162,6 +1171,21 @@
   }
 
   const rpmOf = (fanId) => { const f = S.fan(fanId); return (f && f.hw && f.hw.rpm) || 0; };
+  // A cooler without a screen that lights NZXT's logo, most with a ring of LEDs around
+  // it: the Kraken X2, M22 and X3, and the Asetek ones before them.
+  function logoCooler(dev) {
+    const d = S.device(dev), has = (id) => d.lights.some((l) => l.id === id);
+    return !!d && !d.lcd && has('logo') && (has('ring') || d.fans.some((f) => f.pump));
+  }
+  // A light in the cooler's head itself, not on something plugged in.
+  const onHead = (id) => { const [dev, ch] = id.split('/'); return ch === 'ring' || (ch === 'logo' && logoCooler(dev)); };
+  function logoHeadOpts(dev, time, o = {}) {
+    const ring = S.lights().find((l) => l.id === `${dev}/ring`);
+    return Object.assign({
+      leds: ring ? S.renderLight(S.lightOf(ring.id), time, ring.leds) : null,
+      logo: S.renderLight(S.lightOf(`${dev}/logo`), time, 1)[0], font: FONT,
+    }, o);
+  }
   const ringOf = (dev, time) => (S.lights().some((l) => l.id === `${dev}/ring`) ? S.renderLight(S.lightOf(`${dev}/ring`), time, 24) : null);
   function headOpts(dev, time, o = {}) {
     const liquid = S.value(`${dev}.liquid`), d = S.device(dev);
@@ -1556,6 +1580,14 @@
   const setUpAnyway = new Set();
   // Readings of a board's fan chip that showed a speed, for as long as the window is open.
   const sensorsSeen = new Set();
+  // Next to the board's own fans, a sensor of its chip with nothing on it is noise; one
+  // that stopped is not.
+  function quietSensor(fanId) {
+    const f = S.fan(fanId);
+    if (!f || !S.hostOf(f.dev)) return false;
+    if (f.hw && f.hw.rpm) sensorsSeen.add(fanId);
+    return !sensorsSeen.has(fanId);
+  }
 
   function cooling(host) {
     const head = K.pageHead(host, 'Cooling', S.config ? profileControls() : null);
@@ -1594,9 +1626,7 @@
             r.lastElementChild.textContent = x?.hw?.connected === false ? 'no fan found'
               : left ? (rpm ? `${K.rpm(rpm)} RPM, run by the BIOS` : 'no fan found')
               : rpm != null ? `${K.rpm(rpm)} RPM, speed only` : 'speed only';
-            // Next to the board's own fans, a sensor with nothing on it is noise; one that stopped is not.
-            if (rpm) sensorsSeen.add(f.id);
-            r.hidden = f.dev !== dev && !sensorsSeen.has(f.id);
+            r.hidden = quietSensor(f.id);
           };
           track(S.on('state', upd));
           upd();
@@ -1916,7 +1946,6 @@
     const l = S.lights().find((x) => x.id === id);
     return (l && l.hw && l.hw.name) || ch;
   }
-  const isRing = (id) => id.split('/')[1] === 'ring';
   // What a channel's tab can be named after: a reported or chosen strip or RGB fan.
   function pluggedName(id) {
     if (!guessFan(id) && !(K.prefs.fans || {})[id]) return null;
@@ -1948,7 +1977,7 @@
       render(body) {
         const rows = h('<div class="cam-rows cam-box"></div>');
         rows.appendChild(row('Name', 'Shown in camless only.', input({ value: S.lightName(id), placeholder: defaultLightLabel(id), label: 'Channel name', width: '200px', onChange: (v) => S.setLightName(id, v.trim()) })));
-        if (!isRing(id)) rows.appendChild(row('Plugged in', esc(fanText(id) + fanSource(id)), button('Change', { small: true, onClick: () => { K.closeOverlays(); fanDialog(id); } })));
+        if (!onHead(id)) rows.appendChild(row('Plugged in', esc(fanText(id) + fanSource(id)), button('Change', { small: true, onClick: () => { K.closeOverlays(); fanDialog(id); } })));
         body.appendChild(rows);
       },
       actions: [{ label: 'Done', primary: true }],
@@ -1960,7 +1989,7 @@
     const guess = guessFan(lightId);
     const acc = reported(lightId);
     const likely = !guess && likelyStrip(lightId);
-    const mine = (K.prefs.fans || {})[lightId];
+    const mine = ownPick(lightId, guess);
     // A choice made by hand stays over what the device says, until it is dropped here.
     // Color is not compared: no device reports it.
     const differs = !!(guess && mine && ['model', 'size', 'count'].some((k) => k in guess && mine[k] !== guess[k]));
@@ -2036,7 +2065,7 @@
           }
         }));
       },
-      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => { const { series, ...mine } = pick; K.setPref('fans', Object.assign({}, K.prefs.fans, { [lightId]: mine })); toast(`${lightLabel(lightId)}: ${fanText(lightId, false)}.`); } }],
+      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => { const { series, ...mine } = pick; K.setPref('fans', Object.assign({}, K.prefs.fans, { [lightId]: { ...mine, of: MOST_ON_CHANNEL } })); toast(`${lightLabel(lightId)}: ${fanText(lightId, false)}.`); } }],
     });
   }
 
@@ -2074,7 +2103,12 @@
 
   function drawLight(cv, id, time, angles, fanId) {
     if (!D.visible(cv)) return false;
-    if (isRing(id)) {
+    if (onHead(id) && logoCooler(S.devOf(id))) {
+      const o = logoHeadOpts(S.devOf(id), time, { shadowColor: 'rgba(0,0,0,.45)' });
+      D.paint(cv, o, (ctx, w, hh) => D.logoHead(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 10, o));
+      return true;
+    }
+    if (onHead(id)) {
       const o = headOpts(S.devOf(id), time, { leds: S.renderLight(S.lightOf(id), time, 24), shadowColor: 'rgba(0,0,0,.45)' });
       D.paint(cv, o, (ctx, w, hh) => D.head(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 10, o));
       return true;
@@ -2123,7 +2157,7 @@
     const el = h('<div class="cam-panel cam-light"><div class="cam-light-prev"><div class="cam-prev-box"><canvas role="img"></canvas><p></p></div></div><div class="cam-light-ctl cam-rows"></div></div>');
     const cv = el.querySelector('canvas'), cap1 = el.querySelector('.cam-light-prev p');
     const ctl = el.querySelector('.cam-light-ctl');
-    const ring = isRing(id);
+    const head = onHead(id);
     // A light that lists its modes takes only those; NZXT's Hue 2 lights take them all.
     const hw = (S.lights().find((x) => x.id === id) || {}).hw;
     const takes = (k) => !(hw && hw.modes && hw.modes.length) || hw.modes.includes(k);
@@ -2154,30 +2188,31 @@
     const rDir = row('Reverse direction', null, dir);
     ctl.append(rEffect, rColors, rBr, rSpeed, rDir);
     const l = S.lights().find((x) => x.id === id);
-    cap1.textContent = ring ? `${(l && l.leds) || 24} LEDs around the screen` : '';
+    const leds = (l && l.leds) || 24;
+    cap1.textContent = !head ? '' : id.endsWith('/logo') ? `${leds} LED${leds > 1 ? 's' : ''} behind the logo` : `${leds} LEDs around the ${logoCooler(S.devOf(id)) ? 'logo' : 'screen'}`;
 
     // The preview's label follows every edit, a new name or color included.
     function label() {
-      const x = S.lightOf(id), plain = !ring && fanSpec(id).model === 'plain';
-      cv.setAttribute('aria-label', `${lightLabel(id)}${ring ? '' : ', ' + fanText(id)}: ${plain ? 'no LEDs' : S.describeLight(x)}`);
+      const x = S.lightOf(id), plain = !head && fanSpec(id).model === 'plain';
+      cv.setAttribute('aria-label', `${lightLabel(id)}${head ? '' : ', ' + fanText(id)}: ${plain ? 'no LEDs' : S.describeLight(x)}`);
     }
     // What the light really gets: its own brightness times the global one.
     function brHint() {
       const all = S.allBrightness();
-      rBr.hint(!S.takesBrightness(S.effectKey(S.lightOf(id).mode))
+      rBr.hint(!S.takesBrightness(id, S.lightOf(id).mode)
         ? 'This effect makes its own colors on the device, so it runs at full brightness. camless cannot dim it yet.'
         : all < 100 ? globalHint(brightness(), all) : '');
     }
     function refresh() {
-      const x = S.lightOf(id), k = S.effectKey(x.mode), E = S.EFFECTS[k];
-      const plain = !ring && fanSpec(id).model === 'plain';
+      const x = S.lightOf(id), k = S.effectKey(x.mode), E = S.effectOn(id, k);
+      const plain = !head && fanSpec(id).model === 'plain';
       fx.set(x.unmanaged ? LEAVE : k);
       rEffect.hint(x.unmanaged ? 'camless leaves this channel as it is. Pick an effect to set it.' : '');
       rEffect.hidden = plain;
       rColors.hidden = plain || x.unmanaged || E.colors[1] === 0;
       rSpeed.hidden = plain || x.unmanaged || !E.speed;
       // The rainbows make their own colors on the device, and no known command dims them.
-      const dims = S.takesBrightness(k);
+      const dims = S.takesBrightness(id, k);
       rBr.hidden = plain || x.unmanaged || k === 'off';
       brIn.disabled = !dims;
       br.set(brightness());
@@ -2185,13 +2220,13 @@
       rDir.hidden = plain || x.unmanaged || !E.dir;
       sp.set(speedIx());
       dir.set(!!x.backward);
-      if (!ring) cap1.textContent = plain ? 'These fans have no LEDs, so this channel has nothing to light.'
+      if (!head) cap1.textContent = plain ? 'These fans have no LEDs, so this channel has nothing to light.'
         : nothingOn(id) ? 'Nothing detected on this channel. If something is plugged in, pick it in Channel settings.' : fanText(id);
       label();
       sw.paint();
     }
     // Only a change of effect rebuilds the controls, so a color picker stays open while it is dragged.
-    const findFanId = () => (ring ? null : ((S.fans().find((f) => lightForFan(f.id) === id) || {}).id || null));
+    const findFanId = () => (head ? null : ((S.fans().find((f) => lightForFan(f.id) === id) || {}).id || null));
     let fanId = findFanId();
     let drewOnce = false;
     let lastMode = null;
@@ -2522,7 +2557,10 @@
   function deviceThumb(cv, dev, time) {
     if (!D.visible(cv)) return;
     const d = S.device(dev);
-    if ((d && d.lcd) || S.lights().some((l) => l.id === `${dev}/ring`)) {
+    if (logoCooler(dev)) {
+      const o = logoHeadOpts(dev, time, { shadow: false });
+      D.paint(cv, o, (ctx, w, hh) => D.logoHead(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 2, o));
+    } else if ((d && d.lcd) || S.lights().some((l) => l.id === `${dev}/ring`)) {
       const o = headOpts(dev, time, { shadow: false });
       D.paint(cv, o, (ctx, w, hh) => D.head(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 2, o));
     } else {
@@ -2628,7 +2666,7 @@
         b.querySelector('.dots')?.remove();
         const x = b.dataset.id !== 'lcd' && S.lightOf(b.dataset.id);
         if (!x || x.unmanaged || b.classList.contains('muted')) continue;
-        const cols = (x.colors || []).slice(0, Math.min(2, S.EFFECTS[S.effectKey(x.mode)]?.colors[1] ?? 2));
+        const cols = (x.colors || []).slice(0, Math.min(2, S.effectOn(b.dataset.id, x.mode).colors[1]));
         if (!cols.length) continue;
         const d = h('<span class="dots" aria-hidden="true"></span>');
         for (const c of cols) { const i = document.createElement('i'); i.style.background = `#${c}`; d.appendChild(i); }
@@ -2750,7 +2788,7 @@
       const d = S.device(s.id.split('.')[0]);
       return { id: s.id, label: d ? d.name : S.sourceLabel(s.id), now: () => S.value(s.id) };
     });
-    const fans = S.fans().filter((f) => f.hw && f.hw.connected !== false)
+    const fans = S.fans().filter((f) => f.hw && f.hw.connected !== false && !quietSensor(f.id))
       .map((f) => ({ id: `${f.id}.rpm`, label: fanLabel(f.id), now: () => { const x = S.fan(f.id); return x && x.hw ? x.hw.rpm : null; } }));
     const stat = (id, label) => ({ label, value: () => (hasSensor(id) ? reading(id, S.value(id)) : null) });
     const chip = (id, title) => ({ id: `hero:${id}`, title, kind: 'temp', hero: true, mark: tempLimits(id)[0], markWarm: true, series: sensorsOf([[id, title]]), stats: [stat(id.replace('.temp', '.load'), 'Load'), stat(id.replace('.temp', '.power'), 'Power')] });
@@ -3015,7 +3053,8 @@
     const during = () => (zoom ? (win ? `from ${elapsed(zoom[0])} to ${elapsed(zoom[1])}` : `from ${histTime(zoom[0], (zoom[1] - zoom[0]) / 1000)} to ${histTime(zoom[1], (zoom[1] - zoom[0]) / 1000)}`)
       : win ? 'during the game' : `over the last ${HIST_RANGES.find((r) => r.value === span).label}`);
     const keyOf = (list) => list.map((p) => `${p.id}:${p.series.map((s) => s.id).join(',')}`).join('|');
-    const has = (id) => !!data && !!data.series[id] && data.series[id].avg.some((v) => v != null);
+    // A board sensor that read nothing but 0 has no readings to show.
+    const has = (id) => { const least = /\.rpm$/.test(id) && S.hostOf(S.devOf(id)) ? 0 : -Infinity; return !!data && !!data.series[id] && data.series[id].avg.some((v) => v != null && v > least); };
     const wanted = () => (win ? win.panels.map((p) => ({ ...p, series: p.series.filter((s) => has(s.id)) })).filter((p) => p.series.length) : histPanels());
     // Pointer moves draw once a frame.
     const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; drawAll(); }); };
@@ -3128,7 +3167,9 @@
     async function load() {
       const ask = ++asked;
       viewNow = Date.now();
-      const ids = [...new Set((win ? win.panels : panels).flatMap((p) => p.series.map((s) => s.id)))].map(encodeURIComponent).join(',');
+      // A board sensor that is still now may have run in this time, and is shown then.
+      const quiet = win ? [] : S.fans().filter((f) => quietSensor(f.id)).map((f) => f.id);
+      const ids = [...new Set((win ? win.panels : panels).flatMap((p) => p.series.map((s) => s.id)).concat(quiet.map((id) => `${id}.rpm`)))].map(encodeURIComponent).join(',');
       const between = ([t0, t1]) => `from=${Math.floor(t0 / 1000)}&to=${Math.ceil(t1 / 1000)}`;
       // Monitoring zoomed in on a stretch of time loads it again, finer where the
       // service has it.
@@ -3152,7 +3193,8 @@
       linedUpCdata = win && win.cmp ? lineUp(unpackedCdata) : [];
       dataVer++;
       cachedPtsVer = '';
-      if (win && keyOf(wanted()) !== key) build(wanted());
+      for (const id of quiet) if (unpackedData.some((q) => q.v[`${id}.rpm`]?.[1] > 0)) sensorsSeen.add(id);
+      if ((win || quiet.some((id) => sensorsSeen.has(id))) && keyOf(wanted()) !== key) build(wanted());
       const step = data ? data.step : 0;
       const every = step >= 7200 ? `${step / 3600} hours` : step >= 3600 ? 'an hour' : step > 60 ? `${step / 60} minutes` : 'a minute';
       note.textContent = !S.status ? (win ? 'The service is not running, so the readings of the session cannot be read now.' : 'The service records history while it runs. It is not running now.')

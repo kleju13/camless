@@ -535,8 +535,15 @@
     edit((c) => { if (v === 100) delete c.light_brightness; else c.light_brightness = v; }, { what: 'lighting' });
   }
   const SPEED_MULT = { slowest: 0.35, slower: 0.6, normal: 1, faster: 1.6, fastest: 2.4 };
-  // Whether the service can dim a mode: only one whose colors it sends (Effect::takes_colors).
-  const takesBrightness = (mode) => EFFECTS[effectKey(mode)].colors[1] > 0;
+  // What an effect takes on one light: what EFFECTS says, less what the device does not
+  // do there. A Kraken X2 has its own colors for Water Cooler and turns Tai Chi one way.
+  function effectOn(id, mode) {
+    const k = effectKey(mode), E = EFFECTS[k], hw = (lights().find((l) => l.id === id) || {}).hw || {};
+    const own = (hw.own_colors || []).includes(k), oneWay = (hw.one_way || []).includes(k);
+    return own || oneWay ? { ...E, colors: own ? [0, 0] : E.colors, dir: E.dir && !oneWay } : E;
+  }
+  // Whether the service can dim a mode on a light: only one whose colors it sends.
+  const takesBrightness = (id, mode) => effectOn(id, mode).colors[1] > 0;
   // Accepts CAM's PascalCase names too, as the daemon does.
   function effectKey(mode) {
     const k = String(mode || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
@@ -610,17 +617,21 @@
   function renderLight(light, t, n = 24) {
     const out = new Array(n);
     const mode = light ? effectKey(light.mode) : 'off';
-    const cols = ((light && light.colors) || []).map(hexToRgb);
+    const E = effectOn(light && light.channel, mode);
+    // Colors of the device's own, where a color setting would do nothing: roughly water.
+    const cols = mode === 'water-cooler' && !E.colors[1] ? [[0, 70, 255], [120, 210, 255]] : ((light && light.colors) || []).map(hexToRgb);
     const c0 = cols[0] || [255, 255, 255];
     const c1 = cols[1] || [0, 0, 0];
     const s = t * (SPEED_MULT[(light && light.speed) || 'normal'] || 1);
-    const dir = light && light.backward ? -1 : 1;
+    // A Kraken X2 runs Spectrum Wave the other way round than drawn here (#122).
+    const turned = mode === 'spectrum-wave' && /^kraken-x2\b/.test(light.channel);
+    const dir = (E.dir && light.backward ? -1 : 1) * (turned ? -1 : 1);
     const k = Math.max(1, cols.length);
     const pick = (i) => cols[((i % k) + k) % k] || c0;
     // The service sends the colors at the channel's brightness, times that of every
     // light. The rainbows make their own colors on the device, so they stay at full
     // there and here.
-    const dim = takesBrightness(mode) ? clamp(((light.brightness ?? 100) / 100) * (allBrightness() / 100), 0, 1) : 1;
+    const dim = E.colors[1] > 0 ? clamp(((light.brightness ?? 100) / 100) * (allBrightness() / 100), 0, 1) : 1;
     for (let i = 0; i < n; i++) {
       let c;
       const u = i / n;
@@ -654,7 +665,7 @@
     if (!light || light.unmanaged) return 'Not set by camless';
     const k = effectKey(light.mode);
     if (k === 'off') return 'Off';
-    const dim = takesBrightness(k) && light.brightness != null && light.brightness !== 100 ? `, ${light.brightness}% brightness` : '';
+    const dim = takesBrightness(light.channel, k) && light.brightness != null && light.brightness !== 100 ? `, ${light.brightness}% brightness` : '';
     if (k === 'fixed') return `Fixed #${(light.colors || [])[0] || ''}${dim}`;
     return EFFECTS[k].label + (light.speed && light.speed !== 'normal' ? `, ${light.speed}` : '') + dim;
   }
@@ -770,7 +781,7 @@
     devices, device, devOf, hostOf,
     curves, curve, fans, fan, fanCfg, fanName, fanValue, curveValue, users, defaultSensor, preset,
     ensureFan, tidyFans, setPreset, setSource, setCurveSensor, fork, useCurve, renameCurve, newCurve, deleteCurve, uniqueCurveName, carryMemo,
-    EFFECTS, SPEEDS, effectKey, takesBrightness, allBrightness, setAllBrightness, lights, lightCfg, lightOf, lightName, editLight, leaveLight, setLightName, renderLight, describeLight,
+    EFFECTS, SPEEDS, effectKey, effectOn, takesBrightness, allBrightness, setAllBrightness, lights, lightCfg, lightOf, lightName, editLight, leaveLight, setLightName, renderLight, describeLight,
     color: { hexToRgb, mix, scale, hsl, css },
     screens, lcdOf, editLcd,
     cfg,

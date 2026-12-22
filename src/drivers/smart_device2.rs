@@ -493,6 +493,7 @@ impl Driver for SmartDevice2 {
                         Layout::Hue2 => hue2::modes_28(),
                         Layout::Rgb2023 => hue2::modes_2023(),
                     },
+                    ..Default::default()
                 })
                 .collect(),
             notes: self.accessory_notes.clone(),

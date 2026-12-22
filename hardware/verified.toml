@@ -100,4 +100,11 @@ usb = "1e71:2005"
 name = "NZXT N7 Z390 (its USB controller)"
 firmware = ["1.6.0"]
 checked = ["fans", "lighting"]
-source = "https://github.com/kleju13/camless/issues/122#issuecomment-7923250236, on camless 0.6.3-beta.11 (PWM fans on SYS_FAN1 to 3)"
+source = "https://github.com/kleju13/camless/issues/122#issuecomment-7923250236 and #issuecomment-7932211112, on camless 0.6.3-beta.11 and beta.12 (SYS_FAN1 to 6)"
+
+[[device]]
+usb = "1e71:170e"
+name = "Kraken X2 (X42, X52, X62, X72)"
+firmware = ["6.2"]
+checked = ["pump", "fans", "lighting"]
+source = "https://github.com/kleju13/camless/issues/122#issuecomment-7932211112, on camless 0.6.3-beta.12"

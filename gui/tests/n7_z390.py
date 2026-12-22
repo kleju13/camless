@@ -1,8 +1,9 @@
 """Simulate the N7 Z390's independent USB headers. Run with python3 gui/tests/n7_z390.py."""
 
 import sys
+import time
 from copy import deepcopy
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from monitoring import STATUS, serve, sync_playwright
 
@@ -59,7 +60,7 @@ def check_owner_setup(page, shots=None):
         for i in range(1, 7)
     ]
     chip = [
-        dict(id=f"fan{i}", name="AIO_PUMP" if i == 2 else f"Fan {i}", pump=False, min_duty=0, read_only=True, rpm=2509 if i == 2 else 0)
+        dict(id=f"fan{i}", name={1: "CPU_FAN", 2: "AIO_PUMP"}.get(i, f"Fan {i}"), pump=False, min_duty=0, read_only=True, rpm=2509 if i == 2 else 0)
         for i in range(1, 7)
     ]
     lights = [
@@ -76,10 +77,17 @@ def check_owner_setup(page, shots=None):
         unsupported=[dict(vid=0x1E71, pid=0x2131, product="NZXT GAMING KEYBOARD")],
     )
     config = dict(failsafe_duty=70, devices=dict(motherboard=True))
+    # Speeds the service kept for sensors that are still now.
+    ran = {}
 
     def route(req):
-        if urlsplit(req.request.url).path == "/api/state":
+        url = urlsplit(req.request.url)
+        if url.path == "/api/state":
             req.fulfill(json=dict(config=config, status=status, sandbox=True, platform="windows", app_version="0.0.0", update={}))
+        elif url.path == "/api/history":
+            ids = parse_qs(url.query)["ids"][0].split(",")
+            series = {i: dict(avg=[ran.get(i, 0)] * 10, max=[ran.get(i, 0)] * 10) for i in ids}
+            req.fulfill(json=dict(**{"from": int(time.time()) - 600}, step=60, count=10, series=series))
         else:
             serve(req, status)
 
@@ -100,17 +108,52 @@ def check_owner_setup(page, shots=None):
     # A sensor shows up with its first speed, and stays when that fan stops.
     chip[0].update(rpm=900)
     page.get_by_text("900 RPM, speed only", exact=True).wait_for()
-    assert "Board sensor 1" in shown.all_inner_texts()
+    assert "CPU_FAN" in shown.all_inner_texts()
     chip[0].update(rpm=0)
-    page.get_by_text("Board sensor 1 0 RPM, speed only").wait_for()
+    page.get_by_text("CPU_FAN 0 RPM, speed only").wait_for()
     assert page.get_by_text("IT8625E").count() == 0
     shot("cooling")
 
+    # The same on Monitoring, where a sensor also shows if it ran in the time on the charts.
+    page.goto("https://camless.test/#monitoring")
+    page.reload()
+    panel = page.locator(".cam-hgrid > *").filter(has=page.get_by_role("heading", name="Fans and pump, RPM"))
+    panel.get_by_text("AIO_PUMP").wait_for()
+    page.wait_for_timeout(1500)
+    text = panel.inner_text()
+    assert "CPU_FAN" not in text and "Board sensor" not in text, text
+    shot("monitoring")
+    ran["motherboard-it8625e/fan1.rpm"] = 700
+    page.reload()
+    panel.get_by_text("CPU_FAN").wait_for()
+    assert "Board sensor" not in panel.inner_text()
+    chip[4].update(rpm=640)
+    panel.get_by_text("Board sensor 5").wait_for()
+    chip[4].update(rpm=0)
+
+    # A three saved when the window counted to three is not a choice against five.
     page.goto("https://camless.test/#lighting")
+    page.get_by_role("tab", name="AER RGB 2").wait_for()
+    page.evaluate("""() => {
+        const p = JSON.parse(localStorage.getItem('camless-prefs') || '{}');
+        p.fans = { 'nzxt-n7-z390/led1': { model: 'rgb', size: 140, color: 'white', count: 3 } };
+        localStorage.setItem('camless-prefs', JSON.stringify(p));
+    }""")
+    page.reload()
     caption = page.locator(".cam-light-prev p")
     page.get_by_role("tab", name="AER RGB 2").click()
-    caption.get_by_text("5 × AER RGB 2 140 mm, black", exact=True).wait_for()
+    caption.get_by_text("5 × AER RGB 2 140 mm, white", exact=True).wait_for()
     shot("fans")
+    # Three picked now is one, and says so.
+    page.get_by_role("button", name="Channel settings").click()
+    page.get_by_role("button", name="Change", exact=True).click()
+    page.get_by_role("radio", name="3", exact=True).click()
+    page.get_by_role("button", name="Save", exact=True).click()
+    caption.get_by_text("3 × AER RGB 2 140 mm, white", exact=True).wait_for()
+    page.get_by_role("button", name="Channel settings").click()
+    page.get_by_role("button", name="Change", exact=True).click()
+    page.get_by_role("button", name="Use what it reports", exact=True).click()
+    caption.get_by_text("5 × AER RGB 2 140 mm, black", exact=True).wait_for()
     page.get_by_role("tab", name="LED strip").click()
     caption.get_by_text("4 × LED strip", exact=True).wait_for()
     shot("strips")

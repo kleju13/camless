@@ -20,7 +20,8 @@ Tested on real hardware by the maintainer or community members:
 | Smart Device V2 (H510 Elite) | `1e71:200f` | lighting with case LED strip (fw 1.13.0) | [@huHUder-de](https://github.com/huHUder-de) |
 | HUE 2 Ambient | `1e71:2002` | lighting (fw 2.6.0; ambient mode not implemented) | [@Gold13821](https://github.com/Gold13821) |
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting on its 4 NZXT RGB headers (fw 1.1.0; the fan headers are on the board's Super I/O chip, not this controller) | [@Izzlidat](https://github.com/Izzlidat) |
-| NZXT N7 Z390 (USB controller) | `1e71:2005` | duties of three PWM fans, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
+| NZXT N7 Z390 (USB controller) | `1e71:2005` | fan duties on `SYS_FAN1` to `6`, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
+| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan presets, pump ring, logo (fw 6.2) | [@PhageOS](https://github.com/PhageOS) |
 
 ## Unverified NZXT devices
 
@@ -37,7 +38,6 @@ Implemented from liquidctl, Linux drivers or hardware reports alone, without Nex
 
 | Device | USB ID | What camless drives |
 |---|---|---|
-| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan curves (fw 3+), pump ring, logo |
 | Kraken M22 | `1e71:1715` | pump ring, logo |
 | Kraken X31, X41, X61 (and X40, X60) | `2433:b200` | pump and fan duties, logo (Windows needs WinUSB bound with [Zadig](https://zadig.akeo.ie)) |
 | Smart Device V1 (H200i, H400i, H500i, H700i) | `1e71:1714` | 3 fan ports, 1 LED channel |

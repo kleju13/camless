@@ -10,8 +10,11 @@
 //! are its owner's until they give a channel a curve or a duty in camless (#123).
 //!
 //! Sources: liquidctl `kraken2.py` and its guide, and the Linux `nzxt-kraken2` driver
-//! for the status report. Nexus leaves these coolers out, so the driver is
-//! experimental. Not verified on hardware.
+//! for the status report. Nexus leaves these coolers out.
+//!
+//! An X2 on firmware 6.2 was run by its owner (#122): the pump and the fans follow
+//! their presets, and the effects show on the logo and the ring. Not checked on
+//! hardware: the M22, and that opening an X2 leaves the curves it runs alone (#123).
 
 use super::kraken_elite_v2::safety_floor;
 use super::{hid, Driver, FanReading, Found, Model, Reading, NZXT_VID};
@@ -155,9 +158,24 @@ fn mode(effect: Effect) -> Option<(u8, usize, usize, bool, bool)> {
     })
 }
 
+/// The effects a light takes, those for which `keep` holds too.
+fn effects(ring: bool, keep: impl Fn(Effect, (u8, usize, usize, bool, bool)) -> bool) -> Vec<String> {
+    Effect::ALL.into_iter().filter(|&e| mode(e).is_some_and(|m| (ring || !m.3) && keep(e, m))).map(|e| e.name().to_string()).collect()
+}
+
 fn modes(ring: bool) -> Vec<String> {
-    let effects = Effect::ALL.into_iter().filter(|&e| mode(e).is_some_and(|m| ring || !m.3)).map(|e| e.name().to_string());
-    ["off", "fixed"].into_iter().map(String::from).chain(effects).collect()
+    ["off", "fixed"].into_iter().map(String::from).chain(effects(ring, |_, _| true)).collect()
+}
+
+/// Water Cooler: the cooler has its own colors for it (liquidctl takes none, and the
+/// ones set in camless changed nothing, #122).
+fn own_colors(ring: bool) -> Vec<String> {
+    effects(ring, |e, m| m.2 == 0 && e.takes_colors())
+}
+
+/// Tai Chi: the ring turned the same way with either setting (#122).
+fn one_way(ring: bool) -> Vec<String> {
+    effects(ring, |e, m| !m.4 && e.has_direction())
 }
 
 /// One report per color step. Every step sets all nine LEDs to its color; the logo
@@ -280,7 +298,15 @@ impl Driver for Kraken2 {
             fans: if self.cooling() { vec![fan("pump", "Pump", true), fan("fan", "Radiator fans", false)] } else { Vec::new() },
             lights: LIGHTS
                 .iter()
-                .map(|l| LightChannel { id: l.id.into(), name: l.name.into(), leds: l.leds, modes: modes(l.ring), ..Default::default() })
+                .map(|l| LightChannel {
+                    id: l.id.into(),
+                    name: l.name.into(),
+                    leds: l.leds,
+                    modes: modes(l.ring),
+                    own_colors: own_colors(l.ring),
+                    one_way: one_way(l.ring),
+                    ..Default::default()
+                })
                 .collect(),
             ..Default::default()
         }
@@ -440,5 +466,24 @@ mod tests {
         assert!(lighting_reports(&LIGHTS[1], &candle).is_err());
         assert_eq!(modes(false), ["off", "fixed", "fading", "spectrum-wave", "pulse", "breathing"]);
         assert!(modes(true).contains(&"tai-chi".to_string()) && !modes(true).contains(&"candle".to_string()));
+    }
+
+    #[test]
+    fn the_window_is_told_what_an_effect_does_not_take_here() {
+        // Spectrum Wave takes no colors on any device, so it is not news here.
+        assert_eq!((own_colors(true), one_way(true)), (vec!["water-cooler".to_string()], vec!["tai-chi".to_string()]));
+        assert!(own_colors(false).is_empty() && one_way(false).is_empty());
+        // What is hidden is not sent: a Water Cooler with colors goes out black.
+        let water = Lighting::Effect { effect: Effect::WaterCooler, colors: vec![[1, 2, 3], [4, 5, 6]], speed: Speed::Normal, backward: false };
+        let r = lighting_reports(&LIGHTS[1], &water).unwrap();
+        assert_eq!((r.len(), &r[0][..8]), (1, &[0x02, 0x4c, 0x02, 0x09, 0x02, 0, 0, 0][..]));
+        let tai = Lighting::Effect { effect: Effect::TaiChi, colors: vec![[1, 1, 1], [2, 2, 2]], speed: Speed::Normal, backward: true };
+        assert_eq!(lighting_reports(&LIGHTS[1], &tai).unwrap()[0][2], 0x02);
+    }
+
+    #[test]
+    fn the_x2_is_verified_and_the_m22_is_not() {
+        assert!(X2.verified() && !X2.is_experimental());
+        assert!(!M22.verified() && M22.is_experimental());
     }
 }

@@ -167,7 +167,7 @@ pub fn on_board(chip: Chip, board: Option<&str>) -> Chip {
         return Chip { name: "NCT5585D", late_outputs: true, ..chip };
     }
     if chip.name == "IT8625E" && board.is_some_and(|b| b.trim().eq_ignore_ascii_case("NZXT N7 Z390")) {
-        return Chip { labels: &[(1, "AIO_PUMP")], ..chip };
+        return Chip { labels: &[(0, "CPU_FAN"), (1, "AIO_PUMP")], ..chip };
     }
     chip
 }
@@ -1315,7 +1315,7 @@ mod tests {
     fn the_n7_z390_names_the_header_its_owner_saw() {
         let chip = ite_chip(0x8625).unwrap();
         let n7 = on_board(chip, Some("NZXT N7 Z390"));
-        assert_eq!((n7.label(1), n7.label(0)), (Some("AIO_PUMP"), None));
+        assert_eq!((n7.label(0), n7.label(1), n7.label(2)), (Some("CPU_FAN"), Some("AIO_PUMP"), None));
         assert_eq!(Chip { labels: &[], ..n7 }, chip);
         assert_eq!(on_board(chip, Some("NZXT N7 Z490")), chip);
         assert_eq!(on_board(chip, None), chip);
