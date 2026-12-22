@@ -105,6 +105,6 @@ source = "https://github.com/kleju13/camless/issues/122#issuecomment-7923250236 
 [[device]]
 usb = "1e71:170e"
 name = "Kraken X2 (X42, X52, X62, X72)"
-firmware = ["6.2"]
+firmware = ["6.2", "2.1.8"]
 checked = ["pump", "fans", "lighting"]
-source = "https://github.com/kleju13/camless/issues/122#issuecomment-7932211112, on camless 0.6.3-beta.12"
+source = "https://github.com/kleju13/camless/issues/122#issuecomment-7932211112, on camless 0.6.3-beta.12 (6.2); https://github.com/kleju13/camless/issues/123#issuecomment-7949097075, on beta.13 (2.1.8: lighting and readings only, the pump and the fans were not set)"

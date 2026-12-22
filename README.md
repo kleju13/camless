@@ -52,7 +52,7 @@ These NZXT devices have been tested on real hardware ([hardware/verified.toml](h
 | HUE 2 Ambient | `1e71:2002` | lighting (fw 2.6.0, no ambient mode) | [@Gold13821](https://github.com/Gold13821) |
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting, 4 RGB headers (fw 1.1.0) | [@Izzlidat](https://github.com/Izzlidat) |
 | NZXT N7 Z390 (USB controller) | `1e71:2005` | fans, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
-| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump, fans, lighting (fw 6.2) | [@PhageOS](https://github.com/PhageOS) |
+| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump, fans, lighting (fw 6.2); lighting (fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
 
 camless also includes unverified and experimental drivers for older Krakens (X3, M22, Asetek X31/X41/X61), Kraken Plus 2024, Smart Device V1/V2, Grid+ V3, HUE 2, third-party hubs (Lian Li, Corsair, HYTE, Nollie, Asiahorse, iBUYPOWER), Linux motherboard fan headers and GPU fans. See the **[full device list](docs/devices.md)** for every USB ID and caveat.
 

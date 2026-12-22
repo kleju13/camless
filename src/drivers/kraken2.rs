@@ -13,8 +13,10 @@
 //! for the status report. Nexus leaves these coolers out.
 //!
 //! An X2 on firmware 6.2 was run by its owner (#122): the pump and the fans follow
-//! their presets, and the effects show on the logo and the ring. Not checked on
-//! hardware: the M22, and that opening an X2 leaves the curves it runs alone (#123).
+//! their presets, and the effects show on the logo and the ring. On an X62 with
+//! firmware 2.1.8 (#123) the readings and the lighting work, and opening it did not
+//! change its cooling. Not checked on hardware: the M22, setting a duty below
+//! firmware 3, and that opening an X2 from firmware 3 on leaves its curves alone.
 
 use super::kraken_elite_v2::safety_floor;
 use super::{hid, Driver, FanReading, Found, Model, Reading, NZXT_VID};
@@ -29,7 +31,8 @@ pub const M22: Model = Model { experimental: true, ..Model::hid(NZXT_VID, 0x1715
 
 /// liquidctl pads every write to the report id and 64 bytes.
 const WRITE_LEN: usize = 65;
-/// The cooler sends it twice a second (the Linux driver).
+/// The cooler sends it twice a second (the Linux driver), or about four times a second
+/// on firmware 2.1.8 (#123).
 const STATUS_ID: u8 = 0x04;
 const FAN_BASE: u8 = 0x80;
 const PUMP_BASE: u8 = 0xc0;
@@ -50,6 +53,19 @@ const CHANNELS: [(u8, u8, &[(u8, u8)]); 2] = [(FAN_BASE, FAN_MIN_DUTY, RESET_FAN
 /// second to 58, and 60. Both channels use these.
 fn curve_temps() -> impl Iterator<Item = u8> {
     (20..50).chain((50..60).step_by(2)).chain([60])
+}
+
+/// liquidctl's instant duty, for firmware without profiles, on channel `i` of `CHANNELS`.
+fn instant_report(i: usize, duty: u8) -> Vec<u8> {
+    let (base, min, _) = CHANNELS[i];
+    vec![0x02, 0x4d, base & 0x70, 0x00, duty.clamp(min, 100)]
+}
+
+/// Whether a duty goes out. With profiles it is 36 writes and stays stored, so the one
+/// `sent` last is not stored again. An instant duty is one write that liquidctl does
+/// not promise to last, so it goes out every time the service repeats it.
+fn goes_out(profiles: bool, sent: Option<u8>, duty: u8) -> bool {
+    !profiles || sent != Some(duty)
 }
 
 /// The 36 points of a curve, with the safety floor, which reaches 100 % before 60 °C.
@@ -221,8 +237,7 @@ pub struct Kraken2 {
     model: &'static Model,
     hid: HidDevice,
     firmware: Option<[u8; 4]>,
-    /// The duty `set_duties` last stored per channel (fan, pump): on firmware with
-    /// profiles a duty is 36 writes, so one that did not change is not sent again.
+    /// The duty `set_duties` last sent per channel (fan, pump), for `goes_out`.
     sent: [Option<u8>; 2],
     /// camless stored a curve since it opened the cooler, so both channels are on
     /// `curve_temps`.
@@ -339,14 +354,13 @@ impl Driver for Kraken2 {
     fn set_duties(&mut self, duties: &[(&str, u8)]) -> Result<()> {
         for &(fan, duty) in duties {
             let i = self.channel(fan).with_context(|| format!("no fan {fan:?} on this cooler"))?;
-            if self.sent[i] == Some(duty) {
+            if !goes_out(self.profiles(), self.sent[i], duty) {
                 continue;
             }
             if self.profiles() {
                 self.store(i, &|_| duty)?;
             } else {
-                let (base, min, _) = CHANNELS[i];
-                write(&self.hid, &[0x02, 0x4d, base & 0x70, 0x00, duty.clamp(min, 100)])?;
+                write(&self.hid, &instant_report(i, duty))?;
             }
             self.sent[i] = Some(duty);
         }
@@ -412,6 +426,18 @@ mod tests {
     }
 
     #[test]
+    fn a_duty_without_profiles_is_one_write_and_is_repeated() {
+        // liquidctl's `set_instantaneous_speed`: [0x2, 0x4d, cbase & 0x70, 0, duty].
+        assert_eq!(instant_report(0, 40), [0x02, 0x4d, 0x00, 0x00, 40]);
+        assert_eq!(instant_report(1, 80), [0x02, 0x4d, 0x40, 0x00, 80]);
+        assert_eq!((instant_report(0, 0)[4], instant_report(1, 0)[4]), (FAN_MIN_DUTY, PUMP_MIN_DUTY));
+        // The same duty again, as the service repeats it every minute.
+        assert!(goes_out(false, Some(80), 80));
+        assert!(!goes_out(true, Some(80), 80));
+        assert!(goes_out(true, Some(80), 60) && goes_out(true, None, 80));
+    }
+
+    #[test]
     fn reset_profiles_interpolate_like_liquidctl() {
         assert_eq!(interpolate(RESET_FAN, 20), 25);
         assert_eq!(interpolate(RESET_FAN, 25), 38);
@@ -430,6 +456,10 @@ mod tests {
         assert_eq!((s.liquid_c, s.fan_rpm, s.pump_rpm), (29.9, 853, 1948));
         assert_eq!(firmware_text(s.firmware), "6.2");
         assert_eq!(firmware_text([4, 0, 0, 3]), "4.0.3");
+        // From an X62 (#123), with no fans on the cooler's own connectors.
+        let s = parse_status(&[0x04, 0x1d, 9, 0, 0, 0x04, 0xa5, 0, 0, 0, 0xff, 2, 0, 1, 8, 0, 0]).unwrap();
+        assert_eq!((s.liquid_c, s.fan_rpm, s.pump_rpm), (29.9, 0, 1189));
+        assert_eq!(firmware_text(s.firmware), "2.1.8");
         msg[0] = 0x05;
         assert_eq!(parse_status(&msg), None);
         assert_eq!(parse_status(&[0x04, 1, 2]), None);

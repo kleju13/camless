@@ -21,7 +21,7 @@ Tested on real hardware by the maintainer or community members:
 | HUE 2 Ambient | `1e71:2002` | lighting (fw 2.6.0; ambient mode not implemented) | [@Gold13821](https://github.com/Gold13821) |
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting on its 4 NZXT RGB headers (fw 1.1.0; the fan headers are on the board's Super I/O chip, not this controller) | [@Izzlidat](https://github.com/Izzlidat) |
 | NZXT N7 Z390 (USB controller) | `1e71:2005` | fan duties on `SYS_FAN1` to `6`, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
-| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan presets, pump ring, logo (fw 6.2) | [@PhageOS](https://github.com/PhageOS) |
+| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan presets, pump ring, logo (fw 6.2); readings, pump ring, logo (X62, fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
 
 ## Unverified NZXT devices
 

@@ -618,8 +618,7 @@
     const out = new Array(n);
     const mode = light ? effectKey(light.mode) : 'off';
     const E = effectOn(light && light.channel, mode);
-    // Colors of the device's own, where a color setting would do nothing: roughly water.
-    const cols = mode === 'water-cooler' && !E.colors[1] ? [[0, 70, 255], [120, 210, 255]] : ((light && light.colors) || []).map(hexToRgb);
+    const cols = ((light && light.colors) || []).map(hexToRgb);
     const c0 = cols[0] || [255, 255, 255];
     const c1 = cols[1] || [0, 0, 0];
     const s = t * (SPEED_MULT[(light && light.speed) || 'normal'] || 1);
@@ -639,7 +638,9 @@
         case 'off': c = [0, 0, 0]; break;
         case 'fixed': c = c0; break;
         case 'fading': { const p = s / 3, idx = Math.floor(p); c = mix(pick(idx), pick(idx + 1), smoothstep(0.55, 1, p - idx)); break; }
-        case 'spectrum-wave': c = hsl(s * 36 + u * 40 * dir); break;
+        // On one LED the direction is the order of the colors: the logo of a Kraken X2
+        // goes red, blue, green, and red, green, blue in reverse.
+        case 'spectrum-wave': c = hsl(turned && n === 1 ? s * 36 * dir : s * 36 + u * 40 * dir); break;
         case 'covering-marquee': {
           const pos = Math.floor(s * 9), lap = Math.floor(pos / n), head = pos % n;
           const idx = dir > 0 ? i : n - 1 - i;
@@ -653,7 +654,18 @@
         case 'super-rainbow': c = hsl(u * 720 + dir * s * 170); break;
         case 'rainbow-pulse': c = scale(hsl(u * 360 + s * 20), 0.08 + 0.92 * (0.5 - 0.5 * Math.cos(s * 2.2))); break;
         case 'tai-chi': c = mix(c0, c1, smoothstep(-0.35, 0.35, Math.sin(u * Math.PI * 2 + dir * s * 1.7))); break;
-        case 'water-cooler': { const seg = n / 3, d = (((-i + s * 7) % seg) + seg) % seg; c = mix(scale(c0, 0.55), c1, Math.exp(-d * 0.9)); break; }
+        case 'water-cooler': {
+          // A Kraken X2 has its own colors for it: blue above red, dim but for a bright
+          // spot that goes round counterclockwise in about five seconds.
+          if (!E.colors[1]) {
+            const at = (i + 0.5) / n, d = (at + s / 5) % 1, off = Math.min(d, 1 - d) * 8;
+            c = scale(at < 0.25 || at > 0.75 ? [0, 70, 255] : [255, 16, 24], 0.3 + 0.7 * Math.exp(-off * off / 2));
+            break;
+          }
+          const seg = n / 3, d = (((-i + s * 7) % seg) + seg) % seg;
+          c = mix(scale(c0, 0.55), c1, Math.exp(-d * 0.9));
+          break;
+        }
         default: c = c0;
       }
       out[i] = dim === 1 ? c : scale(c, dim);

@@ -141,6 +141,18 @@ def check_lights(page, shots=None):
         assert page.evaluate(same, [light("kraken-x2", "covering-marquee", back), light("other", "covering-marquee", back)])
     assert page.evaluate(same, [light("kraken-x2", "tai-chi", True), light("kraken-x2", "tai-chi")])
     assert not page.evaluate(same, [light("other", "tai-chi", True), light("other", "tai-chi")])
+    # On the logo's one LED the direction is the order of the colors, as its owner saw:
+    # red, blue, green, and red, green, blue in reverse.
+    order = """(l) => [...Array(100).keys()].map((i) => S.renderLight(l, i / 10, 1)[0])
+      .map((c) => 'rgb'[c.indexOf(Math.max(...c))]).filter((x, i, all) => x !== all[i - 1]).join('').slice(0, 3)"""
+    logo = dict(channel="kraken-x2/logo", mode="spectrum-wave", colors=[])
+    assert page.evaluate(order, logo) == "rbg"
+    assert page.evaluate(order, dict(logo, backward=True)) == "rgb"
+    # Water Cooler: blue above red, and a bright spot that goes round counterclockwise.
+    spots = page.evaluate("(l) => [0.3125, 1.5625, 2.8125, 4.0625].map((t) => S.renderLight(l, t, 8))", light("kraken-x2", "water-cooler"))
+    for leds in spots:
+        assert "".join("r" if c[0] > c[2] else "b" for c in leds) == "bbrrrrbb", leds
+    assert [max(range(8), key=lambda i: max(leds[i])) for leds in spots] == [7, 5, 3, 1], spots
     pick("Tai Chi")
     assert row("Colors").is_visible() and row("Speed").is_visible()
     assert not row("Reverse direction").is_visible()
