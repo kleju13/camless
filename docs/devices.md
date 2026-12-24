@@ -44,7 +44,8 @@ Implemented from liquidctl, Linux drivers or hardware reports alone, without Nex
 | Grid+ V3 | `1e71:1711` | 6 fan ports |
 | Smart Device V2 (H510 Elite, H510i, H710i, H210i) | `1e71:2006`, `1e71:200d` | 3 fan ports, 2 LED channels |
 | RGB & Fan Controller | `1e71:2009`, `1e71:200e` | 3 fan ports, 2 LED channels |
-| RGB & Fan Controller (3+6 ch) | `1e71:2011`, `1e71:2019`, `1e71:201f` | 3 fan ports (lighting disabled, protocol changed; see [Protocol notes](protocol.md)) |
+| RGB & Fan Controller (3+6 ch) | `1e71:2019` | 3 fan ports, 6 LED channels |
+| RGB & Fan Controller (3+6 ch) | `1e71:2011`, `1e71:201f` | 3 fan ports (lighting disabled, protocol changed; see [Protocol notes](protocol.md)) |
 | HUE 2 | `1e71:2001` | 4 LED channels |
 
 ## Other brands (experimental)

@@ -148,11 +148,14 @@ def check_lights(page, shots=None):
     logo = dict(channel="kraken-x2/logo", mode="spectrum-wave", colors=[])
     assert page.evaluate(order, logo) == "rbg"
     assert page.evaluate(order, dict(logo, backward=True)) == "rgb"
-    # Water Cooler: blue above red, and a bright spot that goes round counterclockwise.
-    spots = page.evaluate("(l) => [0.3125, 1.5625, 2.8125, 4.0625].map((t) => S.renderLight(l, t, 8))", light("kraken-x2", "water-cooler"))
-    for leds in spots:
-        assert "".join("r" if c[0] > c[2] else "b" for c in leds) == "bbrrrrbb", leds
-    assert [max(range(8), key=lambda i: max(leds[i])) for leds in spots] == [7, 5, 3, 1], spots
+    # Water Cooler: blue above red, and a bright spot that goes round counterclockwise,
+    # one lap in the seconds its owner measured at each speed.
+    for speed, lap in dict(slowest=5, slower=4, normal=3, faster=2, fastest=1).items():
+        spots = page.evaluate("([l, lap]) => [1, 5, 9, 13, 17].map((n) => S.renderLight(l, lap * n / 16, 8))",
+                              [dict(light("kraken-x2", "water-cooler"), speed=speed), lap])
+        for leds in spots:
+            assert "".join("r" if c[0] > c[2] else "b" for c in leds) == "bbrrrrbb", leds
+        assert [max(range(8), key=lambda i: max(leds[i])) for leds in spots] == [7, 5, 3, 1, 7], (speed, spots)
     pick("Tai Chi")
     assert row("Colors").is_visible() and row("Speed").is_visible()
     assert not row("Reverse direction").is_visible()

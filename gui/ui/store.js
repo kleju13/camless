@@ -535,6 +535,8 @@
     edit((c) => { if (v === 100) delete c.light_brightness; else c.light_brightness = v; }, { what: 'lighting' });
   }
   const SPEED_MULT = { slowest: 0.35, slower: 0.6, normal: 1, faster: 1.6, fastest: 2.4 };
+  // Seconds for one lap of Water Cooler's bright spot on a Kraken X2.
+  const X2_COOLER_LAP = { slowest: 5, slower: 4, normal: 3, faster: 2, fastest: 1 };
   // What an effect takes on one light: what EFFECTS says, less what the device does not
   // do there. A Kraken X2 has its own colors for Water Cooler and turns Tai Chi one way.
   function effectOn(id, mode) {
@@ -656,9 +658,9 @@
         case 'tai-chi': c = mix(c0, c1, smoothstep(-0.35, 0.35, Math.sin(u * Math.PI * 2 + dir * s * 1.7))); break;
         case 'water-cooler': {
           // A Kraken X2 has its own colors for it: blue above red, dim but for a bright
-          // spot that goes round counterclockwise in about five seconds.
+          // spot that goes round counterclockwise, in the time its owner measured (#122).
           if (!E.colors[1]) {
-            const at = (i + 0.5) / n, d = (at + s / 5) % 1, off = Math.min(d, 1 - d) * 8;
+            const at = (i + 0.5) / n, d = (at + t / (X2_COOLER_LAP[light.speed] || X2_COOLER_LAP.normal)) % 1, off = Math.min(d, 1 - d) * 8;
             c = scale(at < 0.25 || at > 0.75 ? [0, 70, 255] : [255, 16, 24], 0.3 + 0.7 * Math.exp(-off * off / 2));
             break;
           }
