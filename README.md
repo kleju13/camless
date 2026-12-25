@@ -44,6 +44,7 @@ These NZXT devices have been tested on real hardware ([hardware/verified.toml](h
 | Kraken 2023 (Kraken Base) | `1e71:300e` | pump, fans, LCD (fw 2.0.0) | [@dominixik](https://github.com/dominixik), [@Gold13821](https://github.com/Gold13821) |
 | Kraken Elite 2023 | `1e71:300c` | pump, fans, LCD (fw 2.1.0) | [@djinn2526](https://github.com/djinn2526) |
 | Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump, fans, RGB header, built-in LCD (fw 5.11.0) | [@johngagefaulkner](https://github.com/johngagefaulkner), [@jacobmoses10](https://github.com/jacobmoses10) |
+| RGB & Fan Controller (3+6 ch) | `1e71:2019` | fans, lighting (fw 1.7.0) | [@ssx13337-ux](https://github.com/ssx13337-ux) |
 | RGB & Fan Controller (3+6 ch) | `1e71:2020` | fans, lighting (fw 1.7.0) | Reddit user, [@Gold13821](https://github.com/Gold13821) |
 | RGB Controller (H5 Flow) | `1e71:2012` | F140 and F120 lighting (fw 1.5.0) | [@jacobmoses10](https://github.com/jacobmoses10) |
 | RGB Controller (2023) | `1e71:2021` | lighting (fw 1.5.0) | Reddit user |

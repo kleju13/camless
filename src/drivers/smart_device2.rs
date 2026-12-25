@@ -36,8 +36,9 @@
 //!
 //! The `2019` (firmware 1.7.0, #126) has no report `28` either. Its output reports are
 //! `10 12 20 22 24 26 2a 60 62 66 f2 fe e2 f4`: the ones the N7 Z790 (`201d`) has, whose
-//! lights took `2A 04`, and the fans'. So it gets `2A 04` too, not yet seen working. The
-//! descriptors of a `2011` and a `201f` are not known.
+//! lights took `2A 04`, and the fans'. It takes `2A 04` too: its owner saw the right
+//! colors on four channels on 0.6.3-beta.15. The descriptors of a `2011` and a `201f`
+//! are not known.
 //!
 //! Sources: liquidctl `smart_device.py` (`SmartDevice2`, `Nzxt2023RgbController`) with
 //! #541, which logged liquidctl's writes to a `2011` and its replies, and #690, the RGB

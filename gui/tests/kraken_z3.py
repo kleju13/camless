@@ -136,6 +136,9 @@ def check_web(page):
         elif path.startswith("/api/lcd/z3-web/"):
             requests.append((path.split("/")[-1], req.request.post_data))
             req.fulfill(json={"ok": True})
+        elif path == "/api/config":
+            state["config"] = req.request.post_data_json
+            req.fulfill(json=dict(config=state["config"]))
         else:
             serve(req, status)
 
@@ -162,6 +165,32 @@ def check_web(page):
             prompt(name).click()
         web.update(stage="ready" if action == "preview" else "live", images=2, fps=13.5)
         page.evaluate("S.poll()")
+    page.get_by_text("13.5 fps confirmed", exact=False).wait_for()
+    # Starting with the PC is off, asks first, and goes off with a new address.
+    auto = page.get_by_role("switch", name="Start with the PC")
+    assert auto.get_attribute("aria-checked") == "false" and auto.is_enabled()
+    auto.click()
+    dialog = page.get_by_role("dialog")
+    assert "Flash wear" in dialog.inner_text() and "no preview" in dialog.inner_text()
+    button("Cancel").click()
+    assert auto.get_attribute("aria-checked") == "false" and "autostart" not in lcd
+    auto.click()
+    dialog.get_by_role("button", name="Start with the PC", exact=True).click()
+    page.wait_for_function("S.lcdOf('kraken-z3').autostart === true")
+    assert auto.get_attribute("aria-checked") == "true"
+    address = page.get_by_label("Page address")
+    address.fill("http://127.0.0.1:9/other")
+    address.press("Tab")
+    page.wait_for_function("!('autostart' in S.lcdOf('kraken-z3'))")
+    assert auto.get_attribute("aria-checked") == "false"
+    address.fill(url)
+    address.press("Tab")
+    web.update(images=0, fps=0)
+    page.evaluate("S.poll()")
+    page.get_by_text("Waiting for the page.", exact=False).wait_for()
+    assert auto.is_disabled()
+    web.update(images=2, fps=13.5)
+    page.evaluate("S.poll()")
     page.get_by_text("13.5 fps confirmed", exact=False).wait_for()
     with page.expect_response("**/lcd/z3-web/stop"):
         button("Stop").click()

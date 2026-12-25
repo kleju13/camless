@@ -75,6 +75,12 @@ impl Renderer {
         Self::spawn(device, page, angle_tenths, true, shared, events)
     }
 
+    /// One that opens no browser, for tests of what runs around it.
+    #[cfg(test)]
+    pub fn idle(page: Page) -> Renderer {
+        Renderer { page, angle_tenths: Default::default(), stop: Default::default(), state: Default::default() }
+    }
+
     fn spawn(
         device: &str,
         page: Page,

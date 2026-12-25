@@ -191,6 +191,7 @@ pub struct Daemon {
     z3_test: Option<z3_test::Active>,
     z3_web: Option<z3_web::Session>,
     z3_web_error: Option<String>,
+    z3_auto: z3_web::Auto,
     unsupported: Vec<Unsupported>,
     first_scan: bool,
     next_scan: Instant,
@@ -248,6 +249,7 @@ impl Daemon {
     ) -> anyhow::Result<Daemon> {
         let daemon = Daemon {
             engine: Engine::new(&cfg),
+            z3_auto: z3_web::Auto::new(&cfg.lcds),
             cfg_stamp: config::stamp(&cfg_path, cfg.profile.as_deref()),
             cfg_path,
             cfg,
@@ -430,6 +432,7 @@ impl Daemon {
         if self.z3_web.is_some() {
             self.step_z3_web(critical, &drivers::vendor::running_processes(), None);
         }
+        self.autostart_z3_web(SystemTime::now(), Instant::now(), drivers::vendor::running_processes);
         self.render_pages();
         self.lcd_watchdog();
         if self.verbose {

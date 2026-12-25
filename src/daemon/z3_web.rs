@@ -1,6 +1,7 @@
-//! One manually started Web Integration session. The renderer has a private
-//! queue so public frame posts and old renderer jobs can never reach the Z3.
-use super::{z3_test::healthy, Daemon, Event, LcdMode, Slot, FRAME_STALE};
+//! One Web Integration session, started by hand or, if the person turned that on,
+//! with the service. The renderer has a private queue so public frame posts and old
+//! renderer jobs can never reach the Z3.
+use super::{z3_test::healthy, Daemon, Event, Lcd, LcdMode, Slot, FRAME_STALE};
 use crate::{
     drivers::{
         kraken3::{Screen, SlotPolicy},
@@ -15,12 +16,21 @@ use std::sync::{
     mpsc::{sync_channel, Receiver},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_FPS: u8 = 15;
 const PREVIEW_GAP: Duration = Duration::from_millis(1200);
 const PREVIEW: Duration = Duration::from_secs(5);
 const CONFIRM: Duration = Duration::from_secs(90);
+/// Between tries to start the page without a click.
+const AUTO_RETRY: Duration = Duration::from_secs(10);
+/// How long the cooler, and a session that lived through it, get after sleep.
+const AUTO_SETTLE: Duration = Duration::from_secs(15);
+/// A gap this long between ticks means the PC slept.
+const ASLEEP: Duration = Duration::from_secs(30);
+/// A page seen this shortly before sleep was running then. Signing out for a shutdown
+/// with Windows fast startup closes the browser a little before the PC goes down.
+const LIVE_BEFORE_SLEEP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -41,6 +51,37 @@ pub(super) struct Session {
     renderer: web::Renderer,
     frames: Receiver<Event>,
     playback: Playback,
+    /// Started without a click.
+    auto: bool,
+}
+
+impl Session {
+    /// Waiting for a page server that may start after the service. Nothing has been
+    /// sent to the cooler, so waiting on, and trying again, writes nothing.
+    fn waiting(&self) -> bool {
+        self.auto && self.playback.images == 0 && !self.playback.restore
+    }
+}
+
+/// `autostart`: the page goes on once when the service starts, and again after sleep if
+/// it was on before. A page that stopped for any other reason waits for a click, so a
+/// cooler that refuses images is not sent more of them.
+pub(super) struct Auto {
+    armed: bool,
+    next_try: Instant,
+    /// Wall-clock time goes on while the PC sleeps.
+    last_tick: SystemTime,
+    last_live: Option<SystemTime>,
+}
+
+fn wants_autostart(l: &Lcd) -> bool {
+    l.autostart && l.mode == LcdMode::Web && l.device.split('#').next() == Some("kraken-z3")
+}
+
+impl Auto {
+    pub(super) fn new(lcds: &[Lcd]) -> Self {
+        Self { armed: lcds.iter().any(wants_autostart), next_try: Instant::now(), last_tick: SystemTime::now(), last_live: None }
+    }
 }
 
 struct Playback {
@@ -188,7 +229,8 @@ fn available(s: &Slot) -> bool {
 
 impl Session {
     fn step(&mut self, dev: &mut dyn Driver, now: Instant) -> Result<()> {
-        if let Some(e) = self.renderer.state().error {
+        // The renderer tries a page that did not load again by itself.
+        if let Some(e) = self.renderer.state().error.filter(|_| !self.waiting()) {
             bail!("Page failed: {e}");
         }
         let mut frame = None;
@@ -231,7 +273,7 @@ impl Daemon {
             images: active.map_or(0, |s| s.playback.images),
             fps_limit: config.map_or(MAX_FPS, |l| l.fps.clamp(1, MAX_FPS)),
             fps: active.map_or(0.0, |s| s.playback.fps(Instant::now())),
-            error: self.z3_web_error.clone(),
+            error: self.z3_web_error.clone().or_else(|| active.filter(|s| s.waiting()).and_then(|s| s.renderer.state().error)),
         })
     }
 
@@ -239,6 +281,8 @@ impl Daemon {
         let slots = match action {
             Action::Stop => {
                 self.stop_z3_web(None);
+                self.z3_auto.armed = false;
+                self.z3_auto.last_live = None;
                 if let Some(e) = &self.z3_web_error {
                     bail!("{e}");
                 }
@@ -246,6 +290,19 @@ impl Daemon {
             }
             Action::Preview(policy) | Action::Live(policy) => policy,
         };
+        self.z3_clear_to_start(running)?;
+        if matches!(action, Action::Live(_)) {
+            let session = self.z3_web.as_mut().context("Preview the page first.")?;
+            session.playback.live(Instant::now(), slots)?;
+            session.next = Instant::now();
+            return Ok(());
+        }
+        self.open_z3_page(running, slots, false)?;
+        self.z3_auto.armed = false;
+        Ok(())
+    }
+
+    fn z3_clear_to_start(&self, running: &HashSet<String>) -> Result<()> {
         ensure!(
             self.cfg.api.enabled && self.cfg_error.is_none() && self.scan.is_none() && !self.has_critical_liquid(),
             "Check cooling and configuration first."
@@ -254,12 +311,11 @@ impl Daemon {
             !running.is_empty() && !running.contains("nzxt cam.exe"),
             "Quit CAM from the tray first."
         );
-        if matches!(action, Action::Live(_)) {
-            let session = self.z3_web.as_mut().context("Preview the page first.")?;
-            session.playback.live(Instant::now(), slots)?;
-            session.next = Instant::now();
-            return Ok(());
-        }
+        Ok(())
+    }
+
+    /// Opens the page for a preview, or straight for live updates if `auto`.
+    fn open_z3_page(&mut self, running: &HashSet<String>, slots: SlotPolicy, auto: bool) -> Result<()> {
         let s = self.z3_slot(running)?;
         ensure!(available(s), "Connect one Z3 on firmware 5.11.0 and check cooling.");
         let id = s.id().to_owned();
@@ -279,12 +335,22 @@ impl Daemon {
             round: true,
         };
         let (tx, rx) = sync_channel(usize::from(MAX_FPS) + 1);
+        #[cfg(not(test))]
         let renderer = web::Renderer::start_rotated(&id, page, lcd.angle_tenths(), self.shared.clone(), tx);
+        #[cfg(test)]
+        let renderer = {
+            drop(tx);
+            web::Renderer::idle(page)
+        };
         self.z3_web_error = None;
         let now = Instant::now();
         let mut playback = Playback::new(now, slots);
         playback.fps_limit = lcd.fps.clamp(1, MAX_FPS);
+        if auto {
+            playback.stage = Stage::Live;
+        }
         self.z3_web = Some(Session {
+            auto,
             next: now,
             device: id,
             renderer,
@@ -294,7 +360,53 @@ impl Daemon {
         Ok(())
     }
 
-    // Updating only the FPS limit does not change any on-device setting.
+    /// Starts the page without a click where the person asked for it. Runs every tick.
+    pub(super) fn autostart_z3_web(&mut self, clock: SystemTime, now: Instant, running: impl Fn() -> HashSet<String>) {
+        let auto = &mut self.z3_auto;
+        let last = std::mem::replace(&mut auto.last_tick, clock);
+        let since = |from: SystemTime, to: SystemTime| to.duration_since(from).unwrap_or_default();
+        if since(last, clock) > ASLEEP && auto.last_live.is_some_and(|t| since(t, last) < LIVE_BEFORE_SLEEP) {
+            auto.armed = true;
+            auto.next_try = now + AUTO_SETTLE;
+        }
+        if let Some(s) = &self.z3_web {
+            if s.playback.stage == Stage::Live && s.playback.images > 0 {
+                auto.last_live = Some(clock);
+                // It is on, or lived through the sleep.
+                auto.armed &= now < auto.next_try;
+            }
+            return;
+        }
+        if !auto.armed || now < auto.next_try {
+            return;
+        }
+        if !self.cfg.lcds.iter().any(wants_autostart) {
+            // A broken file reads as the config before it, or as none at all.
+            auto.armed = self.cfg_error.is_some();
+            return;
+        }
+        auto.next_try = now + AUTO_RETRY;
+        let running = running();
+        // Turning autostart on took the same consent to reuse image slots as the buttons.
+        let started = self
+            .z3_clear_to_start(&running)
+            .and_then(|()| self.open_z3_page(&running, SlotPolicy::ReplaceMatching, true));
+        match started {
+            Ok(()) => {
+                self.z3_auto.armed = false;
+                self.log("Z3 page: starting with the service");
+            }
+            Err(e) => {
+                let why = Some(format!("Waiting to start the page: {e:#}"));
+                if self.z3_web_error != why {
+                    self.log(&format!("Z3 page: {}", why.as_deref().unwrap_or_default()));
+                    self.z3_web_error = why;
+                }
+            }
+        }
+    }
+
+    // Updating only the FPS limit or autostart does not change any on-device setting.
     // Keep consent tied to this renderer, address, orientation and brightness.
     pub(super) fn adjust_z3_rate(&mut self, lcds: &[super::Lcd]) -> bool {
         let Some(session) = self.z3_web.as_mut() else {
@@ -308,12 +420,14 @@ impl Daemon {
             return false;
         };
         page.fps = new.fps;
+        page.autostart = new.autostart;
         if old != lcds {
             return false;
         }
         if let Some(slot) = self.slots.iter_mut().find(|s| s.id() == session.device) {
             if let Some(sent) = &mut slot.lcd_sent {
                 sent.fps = new.fps;
+                sent.autostart = new.autostart;
             }
         }
         let playback = &mut session.playback;
@@ -355,6 +469,10 @@ impl Daemon {
 
     pub(super) fn stop_z3_web(&mut self, reason: Option<String>) {
         let Some(mut session) = self.z3_web.take() else { return };
+        if session.waiting() {
+            self.z3_auto.armed = true;
+            self.z3_auto.next_try = Instant::now() + AUTO_RETRY;
+        }
         let restored = if session.playback.restore {
             let dev = self
                 .slots
@@ -465,6 +583,7 @@ mod tests {
             orientation: 0.0,
             url: "http://127.0.0.1:30640/".into(),
             fps: 10,
+            autostart: false,
         });
         let mut d = crate::daemon::tests::test_daemon(cfg);
         d.slots.push(slot);
@@ -497,6 +616,151 @@ mod tests {
         assert!(d.z3_action(Action::Preview(ReplaceMatching), &running).is_err());
         assert!(d.z3_web.is_none());
         assert!(state.borrow().images.is_empty());
+    }
+
+    fn quiet() -> HashSet<String> {
+        HashSet::from(["camless.exe".to_owned()])
+    }
+
+    /// A daemon that starts with autostart on, and its clock.
+    fn auto_fixture() -> (Daemon, Rc<RefCell<Sim>>, SystemTime, Instant) {
+        let (mut d, state) = fixture();
+        d.cfg.lcds[0].autostart = true;
+        d.z3_auto = Auto::new(&d.cfg.lcds);
+        (d, state, SystemTime::now(), Instant::now() + Duration::from_secs(1))
+    }
+
+    /// As if the page had sent a first image that the cooler took.
+    fn show(d: &mut Daemon, now: Instant) {
+        let s = d.z3_web.as_mut().unwrap();
+        let dev = d.slots[0].dev.as_mut().unwrap().as_mut();
+        s.playback.update(dev, now, frame(1)).unwrap();
+        assert_eq!((s.playback.stage, s.playback.images), (Stage::Live, 1));
+    }
+
+    #[test]
+    fn nothing_starts_by_itself_unless_asked() {
+        let (mut d, state) = fixture();
+        let (clock, now) = (SystemTime::now(), Instant::now() + Duration::from_secs(1));
+        d.autostart_z3_web(clock, now, quiet);
+        assert!(d.z3_web.is_none());
+        // Turned on while the service runs: from the next start.
+        d.cfg.lcds[0].autostart = true;
+        d.autostart_z3_web(clock, now, quiet);
+        assert!(d.z3_web.is_none());
+        // Another screen, or this one in another mode, has no such start.
+        for (device, mode) in [("kraken-elite-v2", LcdMode::Web), ("kraken-z3", LcdMode::Liquid)] {
+            let lcd = Lcd { device: device.into(), mode, ..d.cfg.lcds[0].clone() };
+            assert!(!Auto::new(&[lcd]).armed, "{device}");
+        }
+        assert!(state.borrow().images.is_empty());
+    }
+
+    #[test]
+    fn autostart_waits_for_cam_to_quit_and_goes_live_once() {
+        let (mut d, state, clock, now) = auto_fixture();
+        d.autostart_z3_web(clock, now, || HashSet::from(["nzxt cam.exe".to_owned()]));
+        assert!(d.z3_web.is_none());
+        assert!(d.z3_web_error.as_deref().unwrap().contains("Quit CAM"));
+        d.autostart_z3_web(clock, now + Duration::from_secs(1), quiet);
+        assert!(d.z3_web.is_none(), "too early for another try");
+        let now = now + AUTO_RETRY;
+        d.autostart_z3_web(clock, now, quiet);
+        let s = d.z3_web.as_ref().unwrap();
+        assert!(s.waiting() && s.playback.stage == Stage::Live && d.z3_web_error.is_none());
+        show(&mut d, now);
+        assert_eq!(state.borrow().policies, [ReplaceMatching]);
+        d.autostart_z3_web(clock, now, quiet);
+        // The cooler or the page gave up: only a click starts it again.
+        d.stop_z3_web(Some("missing ACK".into()));
+        d.autostart_z3_web(clock, now + Duration::from_secs(600), quiet);
+        assert!(d.z3_web.is_none());
+        assert_eq!(state.borrow().images.len(), 1);
+        assert_eq!(state.borrow().restored, 1);
+    }
+
+    #[test]
+    fn autostart_tries_again_only_while_nothing_was_sent() {
+        let (mut d, state, clock, now) = auto_fixture();
+        d.autostart_z3_web(clock, now, quiet);
+        d.stop_z3_web(Some("Check the Z3 connection".into()));
+        assert!(d.z3_auto.armed);
+        d.z3_auto.next_try = now;
+        d.autostart_z3_web(clock, now, quiet);
+        assert!(d.z3_web.as_ref().unwrap().waiting());
+        // An upload that failed may have reached the cooler.
+        state.borrow_mut().refuse = true;
+        let s = d.z3_web.as_mut().unwrap();
+        assert!(s.playback.update(d.slots[0].dev.as_mut().unwrap().as_mut(), now, frame(1)).is_err());
+        d.stop_z3_web(Some("missing ACK".into()));
+        assert!(!d.z3_auto.armed);
+    }
+
+    #[test]
+    fn stop_and_a_removed_setting_end_autostart() {
+        let (mut d, _, clock, now) = auto_fixture();
+        d.autostart_z3_web(clock, now, quiet);
+        d.z3_action(Action::Stop, &quiet()).unwrap();
+        d.autostart_z3_web(clock, now + Duration::from_secs(600), quiet);
+        assert!(d.z3_web.is_none() && !d.z3_auto.armed);
+        d.z3_auto.armed = true;
+        d.cfg.lcds[0].autostart = false;
+        d.autostart_z3_web(clock, now + Duration::from_secs(1200), quiet);
+        assert!(d.z3_web.is_none() && !d.z3_auto.armed);
+    }
+
+    #[test]
+    fn after_sleep_the_page_comes_back_only_if_it_was_on() {
+        let sec = Duration::from_secs;
+        for stopped in [false, true] {
+            let (mut d, _, clock, now) = auto_fixture();
+            d.autostart_z3_web(clock, now, quiet);
+            show(&mut d, now);
+            d.autostart_z3_web(clock + sec(1), now + sec(1), quiet);
+            if stopped {
+                d.z3_action(Action::Stop, &quiet()).unwrap();
+            }
+            d.autostart_z3_web(clock + sec(2), now + sec(2), quiet);
+            // An hour later the browser and the cooler are gone.
+            let (clock, now) = (clock + sec(3600), now + sec(3600));
+            d.stop_z3_web(Some("Page stopped sending images.".into()));
+            d.autostart_z3_web(clock, now, quiet);
+            assert!(d.z3_web.is_none(), "the cooler gets a moment");
+            d.autostart_z3_web(clock + AUTO_SETTLE, now + AUTO_SETTLE, quiet);
+            assert_eq!(d.z3_web.is_some(), !stopped);
+        }
+    }
+
+    #[test]
+    fn a_page_that_lived_through_sleep_is_not_started_again() {
+        let sec = Duration::from_secs;
+        let (mut d, _, clock, now) = auto_fixture();
+        d.autostart_z3_web(clock, now, quiet);
+        show(&mut d, now);
+        d.autostart_z3_web(clock + sec(1), now + sec(1), quiet);
+        d.autostart_z3_web(clock + sec(3600), now + sec(3600), quiet);
+        assert!(d.z3_auto.armed);
+        for s in 1..=16 {
+            d.autostart_z3_web(clock + sec(3600 + s), now + sec(3600 + s), quiet);
+        }
+        assert!(!d.z3_auto.armed && d.z3_web.is_some());
+    }
+
+    #[test]
+    fn turning_autostart_on_keeps_a_live_page_running() {
+        let (mut d, state, clock, now) = auto_fixture();
+        d.cfg.lcds[0].autostart = false;
+        d.slots[0].lcd_sent = Some(d.cfg.lcds[0].clone());
+        d.open_z3_page(&quiet(), ReplaceMatching, false).unwrap();
+        d.z3_web.as_mut().unwrap().playback.stage = Stage::Live;
+        show(&mut d, now);
+        let mut lcds = d.cfg.lcds.clone();
+        lcds[0].autostart = true;
+        assert!(d.adjust_z3_rate(&lcds));
+        assert_eq!(d.slots[0].lcd_sent.as_ref(), Some(&lcds[0]));
+        assert!(d.z3_web.is_some());
+        assert_eq!(state.borrow().restored, 0);
+        d.autostart_z3_web(clock, now, quiet);
     }
 
     #[test]

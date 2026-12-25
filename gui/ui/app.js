@@ -1062,8 +1062,15 @@
     const num = (s) => (/(\d+)$/.exec(s) || [])[1];
     const n = num(fanId.split('/')[1]);
     const id = (n && lights.find((x) => num(x) === n)) || (lights.length === 1 ? lights[0] : null);
+    // An empty fan port next to a channel that names its fans: those get their speed
+    // elsewhere, such as a cooler's fans on the pump (#126).
+    if (id && f.hw && f.hw.connected === false && reported(id).length) return null;
     return id && !isStrip(id) ? id : null;
   }
+  // RGB fans the device names on a channel, whichever port turns them.
+  const namesFans = (lightId) => reported(lightId).length > 0 && !isStrip(lightId);
+  // The speed of the fans on a channel; a usual one where no port is known to be theirs.
+  const lightRpm = (lightId, fanId) => (fanId ? rpmOf(fanId) : namesFans(lightId) ? 600 : 0);
 
   const dim = (leds, k) => leds.map((c) => [c[0] * k, c[1] * k, c[2] * k]);
   function mean(leds) {
@@ -2132,7 +2139,7 @@
       return true;
     }
     const resolvedFanId = fanId !== undefined ? fanId : ((S.fans().find((x) => lightForFan(x.id) === id) || {}).id || null);
-    const rpm = resolvedFanId ? rpmOf(resolvedFanId) : 0;
+    const rpm = lightRpm(id, resolvedFanId);
     const n = f.count;
     const all = fanLeds(id, f, time);
     const leds = Array.from({ length: n }, (_, i) => all(i));
@@ -2246,8 +2253,9 @@
       const active = document.hasFocus() && K.prefs.motion !== 'off';
       if (active) {
         time += dt;
-        if (fanId) {
-          const step = D.spin(rpmOf(fanId)) * dt * TAU;
+        const rpm = head ? 0 : lightRpm(id, fanId);
+        if (rpm) {
+          const step = D.spin(rpm) * dt * TAU;
           for (let i = 0; i < angles.length; i++) angles[i] += step;
         }
       } else if (drewOnce && dt > 0) {
@@ -2312,6 +2320,24 @@
     const live = button('Start live updates', { small: true, primary: true, onClick: () => run('live') });
     const stop = button('Stop', { small: true, onClick: () => run('stop') });
     const r = row('Web Integration', '', [start, live, stop]);
+    const auto = toggle({ checked: !!S.lcdOf(dev).autostart, label: 'Start with the PC', onChange: setAuto });
+    const rAuto = row('Start with the PC', '', auto);
+    async function setAuto(on) {
+      const page = S.lcdOf(dev).url;
+      if (on) {
+        auto.set(false);
+        const accepted = await confirmBox({
+          title: 'Show this page whenever the PC starts?',
+          text: 'camless will start live updates by itself when its service starts, and after sleep if the page was on. There is no preview then, so do this only if the page and cooling look right now.'
+            + '<br><br><b>Each start clears and reuses LCD slots</b>, and the page keeps sending images for as long as the PC is on. Flash wear is possible. A lower frame limit and a page without animation mean fewer writes.'
+            + '<br><br>If the cooler or the page fails, camless goes back to liquid temperature and waits for you.',
+          ok: 'Start with the PC',
+        });
+        if (!accepted) return;
+        if (page !== S.lcdOf(dev).url || state()?.stage !== 'live') { toast('The page or service changed. Start live updates first.'); return; }
+      }
+      S.editLcd(dev, (l) => { if (on) l.autostart = true; else delete l.autostart; });
+    }
     async function run(action) {
       if (busy) return;
       const preview = action === 'preview';
@@ -2343,7 +2369,7 @@
     }
     function refresh() {
       const z = state(), l = S.lcdOf(dev);
-      r.hidden = !z || l.mode !== 'web';
+      r.hidden = rAuto.hidden = !z || l.mode !== 'web';
       if (r.hidden) return;
       start.hidden = z.stage !== 'idle';
       live.hidden = z.stage !== 'ready';
@@ -2356,10 +2382,17 @@
         : !saved ? 'Waiting for the service to load the page settings…'
         : z.stage === 'preview' ? (z.images ? 'Watch the LCD for the page and the return to liquid temperature.' : 'Opening the page…')
         : z.stage === 'ready' ? 'Liquid temperature restored. Check the screen and cooling before starting live updates within 90 seconds.'
+        : z.stage === 'live' && !z.images ? 'Waiting for the page. It goes on the LCD as soon as it loads.'
         : z.stage === 'live' ? `Live · ${z.fps.toFixed(1)} fps confirmed · ${z.images} images. Unchanged images are skipped.`
         : 'Preview may replace existing LCD images. Live updates require a second confirmation.');
+      auto.set(!!l.autostart);
+      // On only from a page that runs now, so what starts unseen has been seen.
+      auto.disabled = !l.autostart && (z.stage !== 'live' || !z.images);
+      rAuto.hint(l.autostart ? 'Live updates start by themselves with the camless service. Changing the address turns this off.'
+        : auto.disabled ? 'Start live updates first. Then you can turn this on.'
+        : 'Go on without a click after a restart. Off by default, as each image is a write to the cooler.');
     }
-    return { row: r, refresh };
+    return { rows: [r, rAuto], refresh };
   }
 
   function lcdEditor(host, dev) {
@@ -2392,7 +2425,8 @@
       onChange: (v, inp) => {
         v = v.trim();
         if (!/^https?:\/\/\S+$/.test(v)) { toast('The address starts with http:// or https://.'); inp.value = L().url || ''; return; }
-        S.editLcd(dev, (l) => { l.url = v; });
+        // Nobody has seen the new page on this cooler yet.
+        S.editLcd(dev, (l) => { if (l.url !== v) delete l.autostart; l.url = v; });
       },
     });
     const rUrl = row('Page', '', url);
@@ -2406,7 +2440,7 @@
     const rotate = button('Rotate', { icon: 'rotate', small: true, onClick: () => rotateDialog(dev, angle(), precise()) });
     const rRot = row('Rotate display', '', [rotVal, rotate]);
     ctl.append(rMode, rUrl, rFps);
-    if (z3) ctl.append(z3.row);
+    if (z3) ctl.append(...z3.rows);
     ctl.append(rBr, rRot);
     function refresh() {
       const l = { ...L() };
@@ -2617,7 +2651,7 @@
       tabsHost.textContent = '';
       tabsHost.appendChild(K.tabStrip(tabs, lightState.tab[dev], (k) => { lightState.tab[dev] = k; showTab(); }, { sub: true, label: `${devName(dev)} channels` }));
       paintDots();
-      const fanLights = S.lights().filter((l) => l.dev === dev && fanOfLight(l.id));
+      const fanLights = S.lights().filter((l) => l.dev === dev && (fanOfLight(l.id) || namesFans(l.id)));
       // Copies effect, colors, brightness, speed and direction; for a moment after, the same button takes it back.
       let undo = null, undoTimer = 0;
       const looks = (x) => ({ mode: x.mode, colors: (x.colors || []).slice(), brightness: x.brightness, speed: x.speed, backward: x.backward });

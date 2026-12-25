@@ -452,6 +452,10 @@ pub struct Lcd {
     /// For `mode = "web"`: frames per second, 1 to 30.
     #[serde(default = "default_fps")]
     pub fps: u8,
+    /// Kraken Z3 only: show the web page when the service starts, without a preview.
+    /// Written only when on, as older versions refuse a file with a name they don't know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub autostart: bool,
 }
 
 // Keep existing presets as integers so older versions can still read those profiles.
@@ -1102,6 +1106,17 @@ mod tests {
         assert_eq!(c.light_brightness, 40);
         assert!(c.to_toml().unwrap().contains("light_brightness = 40"));
         assert!(Config::parse("light_brightness = 101\n").is_err());
+    }
+
+    #[test]
+    fn autostart_is_off_and_written_only_when_on() {
+        // Versions before 0.6.3-beta.16 refuse a file that names it.
+        let parse = |v: &str| Config::parse(&format!("[[lcd]]\ndevice = \"kraken-z3\"\nmode = \"web\"\nurl = \"http://127.0.0.1/\"\n{v}")).unwrap();
+        for (line, on) in [("", false), ("autostart = false\n", false), ("autostart = true\n", true)] {
+            let c = parse(line);
+            assert_eq!(c.lcds[0].autostart, on);
+            assert_eq!(toml::to_string(&c.lcds[0]).unwrap().contains("autostart"), on);
+        }
     }
 
     #[test]
