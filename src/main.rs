@@ -218,6 +218,7 @@ fn sensors() -> Result<()> {
         let value = x.value.map_or("-".into(), |v| format!("{v:.1} {}", x.unit.symbol()));
         println!("  {:<10} {value:<10} {}", x.id, x.name);
     }
+    println!("cpu speed: {}", r.cpu_mhz.map_or("-".into(), |v| format!("{v:.0} MHz")));
     #[cfg(windows)]
     board_fans();
     Ok(())

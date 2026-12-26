@@ -44,6 +44,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    # How fast the CPU runs, from the counter behind Task Manager's speed.
+    "Win32_System_Performance",
     # The pipes camless drives the LCD's browser through.
     "Win32_System_Pipes",
     "Win32_System_Registry",

@@ -170,6 +170,8 @@ pub struct Readings {
     pub cpu_temp_c: Option<f32>,
     pub cpu_load_pct: Option<f32>,
     pub cpu_power_w: Option<f32>,
+    /// How fast the CPU runs now, averaged over its cores.
+    pub cpu_mhz: Option<f32>,
     pub gpu_temp_c: Option<f32>,
     pub gpu_load_pct: Option<f32>,
     pub gpu_power_w: Option<f32>,
@@ -266,6 +268,7 @@ pub struct Sensors {
     pub gpu_power_error: Option<String>,
     gpu: Option<Gpu>,
     cpu: Option<os::Cpu>,
+    clock: Option<os::CpuClock>,
     times: Option<(u64, u64)>,
 }
 
@@ -302,7 +305,7 @@ impl Sensors {
             Some(Gpu::Wddm(w)) => w.power_error.clone(),
             _ => None,
         };
-        Sensors { cpu_name: os::cpu_name().unwrap_or_else(|| "CPU".into()), gpu_name, cpu_error, gpu_error, gpu_power_error, gpu, cpu, times: None }
+        Sensors { cpu_name: os::cpu_name().unwrap_or_else(|| "CPU".into()), gpu_name, cpu_error, gpu_error, gpu_power_error, gpu, cpu, clock: os::CpuClock::open(), times: None }
     }
 
     /// Each way the GPU's power is read, where there is more than one.
@@ -347,6 +350,7 @@ impl Sensors {
             r.cpu_power_w = c.package_power_w();
         }
         r.cpu_load_pct = self.cpu_load();
+        r.cpu_mhz = self.clock.as_mut().and_then(os::CpuClock::mhz);
         if let Some((total, used, pct)) = os::memory() {
             let gb = |b: u64| b as f32 / (1u64 << 30) as f32;
             r.ram_total_gb = Some(gb(total));

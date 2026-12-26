@@ -874,7 +874,7 @@ fn round(v: Option<f32>, places: i32) -> Option<f64> {
     v.map(|v| (v as f64 * k).round() / k)
 }
 
-/// CAM's monitoring object: loads are 0..1, memory in MB. `kraken` is the first
+/// CAM's monitoring object: loads are 0..1, memory in MB, the CPU's speed in MHz. `kraken` is the first
 /// device with a liquid sensor, its pump and its first fan.
 pub fn monitoring(s: &Snapshot) -> Value {
     let r = &s.readings;
@@ -905,6 +905,7 @@ pub fn monitoring(s: &Snapshot) -> Value {
             "temperature": round(r.cpu_temp_c, 1),
             "load": round(r.cpu_load_pct.map(|l| l / 100.0), 3),
             "power": round(r.cpu_power_w, 1),
+            "frequency": round(r.cpu_mhz, 0),
         }],
         "gpus": gpus,
         "kraken": kraken,
@@ -915,6 +916,15 @@ pub fn monitoring(s: &Snapshot) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages made for CAM read the CPU's speed as `frequency`, a number in MHz.
+    #[test]
+    fn pages_get_the_cpu_speed_the_way_cam_gives_it() {
+        let mut snap = Snapshot::default();
+        assert!(monitoring(&snap)["cpus"][0]["frequency"].is_null());
+        snap.readings.cpu_mhz = Some(4849.6);
+        assert_eq!(monitoring(&snap)["cpus"][0]["frequency"], json!(4850.0));
+    }
 
     #[test]
     fn history_queries_parse() {

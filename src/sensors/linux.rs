@@ -119,6 +119,31 @@ fn parse_stat(text: &str) -> Option<(u64, u64)> {
     Some((idle, total))
 }
 
+/// How fast the CPU runs, from `/proc/cpuinfo`, which every user can read.
+pub struct CpuClock;
+
+impl CpuClock {
+    pub fn open() -> Option<CpuClock> {
+        Some(CpuClock)
+    }
+
+    pub fn mhz(&mut self) -> Option<f32> {
+        parse_cpu_mhz(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
+    }
+}
+
+/// The average of the "cpu MHz" lines, one for each thread; other processors than
+/// x86 have none.
+fn parse_cpu_mhz(text: &str) -> Option<f32> {
+    let each: Vec<f32> = text
+        .lines()
+        .filter(|l| l.starts_with("cpu MHz"))
+        .filter_map(|l| l.split_once(':')?.1.trim().parse().ok())
+        .filter(|&mhz: &f32| mhz.is_finite() && mhz > 0.0)
+        .collect();
+    (!each.is_empty()).then(|| each.iter().sum::<f32>() / each.len() as f32)
+}
+
 /// Memory: total and in use in bytes, and the share in use in percent.
 pub fn memory() -> Option<(u64, u64, f32)> {
     parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
@@ -215,6 +240,14 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn cpu_speed_is_the_average_of_its_threads() {
+        let text = "processor\t: 0\nmodel name\t: AMD Ryzen 7\ncpu MHz\t\t: 4850.500\n\nprocessor\t: 1\ncpu MHz\t\t: 3600.500\n";
+        assert_eq!(parse_cpu_mhz(text), Some(4225.5));
+        assert_eq!(parse_cpu_mhz("processor\t: 0\nBogoMIPS\t: 108.00\n"), None);
+        assert_eq!(parse_cpu_mhz("cpu MHz\t\t: 0.000\n"), None);
     }
 
     #[test]
