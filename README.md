@@ -2,6 +2,11 @@
 
 # camless
 
+[![Latest release](https://img.shields.io/github/v/release/kleju13/camless?style=for-the-badge&labelColor=0b0b0b&color=262626&logo=github&logoColor=f2efe9)](https://github.com/kleju13/camless/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/kleju13/camless/ci.yml?branch=main&label=CI&style=for-the-badge&labelColor=0b0b0b)](https://github.com/kleju13/camless/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/kleju13/camless?style=for-the-badge&labelColor=0b0b0b&color=262626)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-16a34a?style=for-the-badge&labelColor=0b0b0b&logo=ko-fi&logoColor=4ade80)](https://ko-fi.com/kleju13)
+
 A lightweight replacement for NZXT CAM. It controls fan and pump curves, lighting and the Kraken LCD in two native binaries (about 6 MB total, compared to CAM's ~500 MB Electron install).
 
 **[Project page](https://kleju.dev/camless.html?lang=en)**: background on camless and KrakenDial, plus CPU usage benchmarks against CAM.
@@ -107,6 +112,12 @@ Linux runs the same drivers via hidraw and usbfs without root. Differences from 
 ## Credits
 
 Device protocol knowledge comes primarily from [liquidctl](https://github.com/liquidctl/liquidctl), the Linux `nzxt-kraken3` and `nzxt-smart2` drivers, and [Nexus](https://github.com/hello-nexus/nexus). Kraken LCD frames use [Q565](https://github.com/seritools/q565) by seritools, with the Kraken Elite streaming protocol captured directly from CAM. Sensor history, game sessions, ETW frame counting and the MCP server were inspired by Nexus. Full per-device credits live in [Protocol notes](docs/protocol.md).
+
+## Support
+
+camless is free and open source under AGPL-3.0, with no paywalls or locked features. If it's useful to you and you want to support ongoing development, you can leave a one-time tip on Ko-fi:
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kleju13)
 
 ## License
 
