@@ -257,7 +257,7 @@ impl Backend {
                 return Reply::error(409, "capture requires the installed desktop UI");
             }
             #[cfg(windows)]
-            ("POST", path @ ("lcd/z3-web/preview" | "lcd/z3-web/live" | "lcd/z3-web/stop")) if service::capture::enabled() => {
+            ("POST", path @ ("lcd/z3-web/preview" | "lcd/z3-web/live" | "lcd/z3-web/stop")) => {
                 let confirmation = if path == "lcd/z3-web/stop" { r#"{"confirm":true}"# } else { camless_core::Z3_REPLACE_SLOTS };
                 if body != confirmation.as_bytes() || self.lock().external_service_config.is_some() {
                     return Reply::error(409, "Confirm the action in the installed app with your local configuration.");

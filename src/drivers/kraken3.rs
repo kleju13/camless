@@ -393,7 +393,7 @@ impl Driver for Kraken3 {
     }
 
     fn z3_page_frame(&mut self, payload: Vec<u8>, policy: SlotPolicy) -> Result<()> {
-        anyhow::ensure!(cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta."), "Windows beta only");
+        anyhow::ensure!(cfg!(windows), "Windows only");
         anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
         self.upload_z3_page(payload, policy)
     }

@@ -542,7 +542,9 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
         }
         ("POST", "/v1/lcd/z3-memory" | "/v1/lcd/z3-test" | "/v1/lcd/z3-web/preview"
             | "/v1/lcd/z3-web/live" | "/v1/lcd/z3-web/stop")
-            if cfg!(test) || (cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")) => {
+            // The page works in every Windows build, the diagnostics only in betas.
+            if cfg!(test) || (cfg!(windows)
+                && (path.starts_with("/v1/lcd/z3-web/") || env!("CARGO_PKG_VERSION_PRE").starts_with("beta."))) => {
             if !req.headers("Content-Type").eq(["application/json"]) {
                 return write_empty(stream, 415);
             }

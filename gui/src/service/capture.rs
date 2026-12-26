@@ -29,6 +29,7 @@ pub struct Progress {
 }
 static INFO: Mutex<Progress> = Mutex::new(Progress { message: String::new(), can_finish: false });
 
+/// The recorder, the memory check and the LCD test. The page itself needs no beta.
 pub fn enabled() -> bool {
     env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")
 }

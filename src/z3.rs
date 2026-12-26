@@ -1,4 +1,4 @@
-//! CAM's Z3 format 03 (#62), shared by the offline preview and Windows beta.
+//! CAM's Z3 format 03 (#62), shared by the offline preview and the web page on Windows.
 //! The first 1024 bytes are RGBA palette entries, followed by one index per pixel.
 //! Entry zero is transparent in the Z53 capture. Our web renderer composites on black.
 

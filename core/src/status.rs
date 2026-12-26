@@ -183,7 +183,7 @@ pub struct Device {
     /// The web page camless renders on the LCD, and how that goes.
     #[serde(default)]
     pub web: Option<WebState>,
-    /// A separately armed Windows beta page. This is not a general frame target.
+    /// A separately armed Kraken Z3 page, on Windows only. This is not a general frame target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z3_web: Option<Z3WebState>,
     /// What the driver saw that a hardware report should carry, such as a reply it

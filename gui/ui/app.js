@@ -2401,12 +2401,12 @@
     const ctl = el.querySelector('.cam-light-ctl');
     const L = () => S.lcdOf(dev);
     const z3 = !linux() && !S.server.sandbox && S.device(dev)?.z3_web ? z3PageControls(dev) : null;
-    // The Z3 accepts only the beta page control, never arbitrary frames.
+    // The Z3 accepts only its own page control, never arbitrary frames.
     const stills = () => { const d = S.device(dev); return !!(d && d.lcd && d.lcd.frames === false); };
     const precise = () => L().mode !== 'liquid' && (!stills() || (!!z3 && L().mode === 'web'));
     const angle = () => precise() ? L().orientation : builtinAngle(L().orientation);
     const mode = choice({
-      options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(z3 ? [{ value: 'web', label: 'Web page (beta)' }] : stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
+      options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(z3 ? [{ value: 'web', label: 'Web page (experimental)' }] : stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
       value: L().mode, label: 'Display mode',
       onChange: (v) => S.editLcd(dev, (l) => {
         l.mode = v;
@@ -2460,7 +2460,7 @@
       rFps.hidden = rUrl.hidden;
       const api = Object.assign({}, API_DEFAULT, S.config && S.config.api);
       rMode.hint(z3
-        ? `The Z3 beta can show a web page at 320 × 320. Live updates support up to 15 fps.${dialHint(dev)}`
+        ? `The Z3 can show a web page at 320 × 320, as an experiment. Live updates support up to 15 fps.${dialHint(dev)}`
         : stills()
         ? 'Only the built-in liquid temperature screen is available. Streaming web pages or frames could write to the cooler’s flash memory.'
         : l.mode === 'liquid'

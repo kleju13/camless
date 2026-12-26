@@ -40,7 +40,7 @@ pub enum Action {
 }
 
 pub(super) fn supported(d: &Device) -> bool {
-    (cfg!(test) || (cfg!(windows) && env!("CARGO_PKG_VERSION_PRE").starts_with("beta.")))
+    (cfg!(test) || cfg!(windows))
         && d.id.split('#').next() == Some("kraken-z3")
         && d.firmware.as_deref() == Some("5.11.0")
 }

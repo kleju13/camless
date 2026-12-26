@@ -60,7 +60,7 @@ This project is licensed under [GNU AGPL v3](LICENSE). By opening a pull request
 
 ### Test the Kraken Z3 display
 
-For the new page controls, see [Kraken Z3 pages in the Windows beta](docs/how-it-works.md#kraken-z3-pages-in-the-windows-beta). The separate beta.6 check below shows an image already on the cooler. The [Z53 owner confirmed that check](https://github.com/kleju13/camless/issues/62#issuecomment-7865453678) on firmware 5.11.0. It needs no new CAM recording or power cycle.
+For the new page controls, see [Kraken Z3 pages on Windows](docs/how-it-works.md#kraken-z3-pages-on-windows). The separate beta.6 check below shows an image already on the cooler. The [Z53 owner confirmed that check](https://github.com/kleju13/camless/issues/62#issuecomment-7865453678) on firmware 5.11.0. It needs no new CAM recording or power cycle.
 
 1. Keep the PC idle. Quit NZXT CAM from its tray icon and close other cooler control apps. Leave the camless service running with the local API enabled. Check the liquid temperature and pump speed. Run the camless window as a regular user.
 2. Choose **Settings → Devices → Test LCD**. An old image could contain private information or outdated readings. If that's OK, choose **Start test** and watch the Kraken. Expect a still image for about five seconds, then the built-in liquid temperature. The service continues to run the cooling curves.
