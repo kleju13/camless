@@ -12,13 +12,17 @@ Tested on real hardware by the maintainer or community members:
 | Control Hub (H9 Flow RGB+) | `1e71:2022` | fan duties, lighting | [@kleju13](https://github.com/kleju13) |
 | Kraken 2023 (Kraken Base) | `1e71:300e` | pump and fan curves, LCD (fw 2.0.0) | [@dominixik](https://github.com/dominixik), [@Gold13821](https://github.com/Gold13821) |
 | Kraken Elite 2023 | `1e71:300c` | pump and fan curves, LCD (fw 2.1.0) | [@djinn2526](https://github.com/djinn2526) |
-| Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump and fan curves, RGB header, built-in LCD (fw 5.11.0) | [@johngagefaulkner](https://github.com/johngagefaulkner) |
+| Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump and fan curves, RGB header, built-in LCD, [web page on Windows](how-it-works.md#kraken-z3-pages-on-windows) (experimental) (fw 5.11.0) | [@johngagefaulkner](https://github.com/johngagefaulkner), [@jacobmoses10](https://github.com/jacobmoses10) |
+| RGB & Fan Controller (3+6 ch) | `1e71:2019` | fan duties, lighting (fw 1.7.0) | [@ssx13337-ux](https://github.com/ssx13337-ux) |
 | RGB & Fan Controller (3+6 ch) | `1e71:2020` | fan duties, lighting (fw 1.7.0) | Reddit user, [@Gold13821](https://github.com/Gold13821) |
+| RGB Controller (H5 Flow) | `1e71:2012` | F140 and F120 lighting (fw 1.5.0) | [@jacobmoses10](https://github.com/jacobmoses10) |
 | RGB Controller (2023) | `1e71:2021` | lighting (fw 1.5.0) | Reddit user |
 | RGB & Fan Controller | `1e71:2010` | fan duties, lighting (fw 1.13.0, two in one PC, Linux) | [@megafof](https://github.com/megafof) |
 | Smart Device V2 (H510 Elite) | `1e71:200f` | lighting with case LED strip (fw 1.13.0) | [@huHUder-de](https://github.com/huHUder-de) |
 | HUE 2 Ambient | `1e71:2002` | lighting (fw 2.6.0; ambient mode not implemented) | [@Gold13821](https://github.com/Gold13821) |
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting on its 4 NZXT RGB headers (fw 1.1.0; the fan headers are on the board's Super I/O chip, not this controller) | [@Izzlidat](https://github.com/Izzlidat) |
+| NZXT N7 Z390 (USB controller) | `1e71:2005` | fan duties on `SYS_FAN1` to `6`, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
+| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan presets, pump ring, logo (fw 6.2); readings, pump ring, logo (X62, fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
 
 ## Unverified NZXT devices
 
@@ -35,16 +39,14 @@ Implemented from liquidctl, Linux drivers or hardware reports alone, without Nex
 
 | Device | USB ID | What camless drives |
 |---|---|---|
-| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan curves (fw 3+), pump ring, logo |
 | Kraken M22 | `1e71:1715` | pump ring, logo |
 | Kraken X31, X41, X61 (and X40, X60) | `2433:b200` | pump and fan duties, logo (Windows needs WinUSB bound with [Zadig](https://zadig.akeo.ie)) |
 | Smart Device V1 (H200i, H400i, H500i, H700i) | `1e71:1714` | 3 fan ports, 1 LED channel |
 | Grid+ V3 | `1e71:1711` | 6 fan ports |
 | Smart Device V2 (H510 Elite, H510i, H710i, H210i) | `1e71:2006`, `1e71:200d` | 3 fan ports, 2 LED channels |
 | RGB & Fan Controller | `1e71:2009`, `1e71:200e` | 3 fan ports, 2 LED channels |
-| RGB & Fan Controller (3+6 ch) | `1e71:2011`, `1e71:2019`, `1e71:201f` | 3 fan ports (lighting disabled, protocol changed; see [Protocol notes](protocol.md)) |
+| RGB & Fan Controller (3+6 ch) | `1e71:2011`, `1e71:201f` | 3 fan ports (lighting disabled, protocol changed; see [Protocol notes](protocol.md)) |
 | HUE 2 | `1e71:2001` | 4 LED channels |
-| RGB Controller (2023) | `1e71:2012` | 3 LED channels |
 
 ## Other brands (experimental)
 

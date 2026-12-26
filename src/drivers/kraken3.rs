@@ -8,11 +8,14 @@
 //! (`KrakenModel.cs`, `KrakenProtocol.cs`, `KrakenHub.cs`). docs/protocol.md says
 //! where they disagree and which one this follows.
 //! Verified on hardware for the Kraken Z3's pump and fan curves, RGB header and LCD
-//! display, by its owner (camless #106, firmware 5.11.0), for the Kraken 2023's pump
-//! and fan curves, by its owner (camless #29, firmware not reported), and again with
-//! its LCD on firmware 2.0.0 by another owner (camless #68), and for the Elite 2023's
-//! pump and fan curves and LCD stream, by its owner (camless #42 and #64, firmware
-//! 2.1.0). The X3 is not verified.
+//! display (camless #106, firmware 5.11.0). A Z53 owner confirmed pump and fan
+//! control, AER lighting and the 270° preview on the same firmware (#121).
+//! In #62 the Z53 owner confirmed live web images and the return to liquid
+//! after freeing slots with liquidctl. Automatic reuse still needs a device test.
+//! The Kraken 2023's owner verified pump and fan curves (#29, firmware not reported).
+//! Another owner verified the curves and LCD on firmware 2.0.0 (#68).
+//! The Elite 2023's owner verified pump and fan curves and LCD streaming
+//! (#42 and #64, firmware 2.1.0). The X3 is not verified.
 
 use super::kraken_elite_v2::{self as elite, Status};
 use super::{hid, hue2, Driver, FanReading, Found, Lcd, Model, Reading, NZXT_VID};
@@ -23,6 +26,11 @@ use camless_core::status::{Device, FanChannel, LcdInfo, LightChannel, Unit};
 use hidapi::{HidApi, HidDevice};
 use std::time::{Duration, Instant};
 
+mod lcd_test;
+mod z3_page;
+pub use lcd_test::Screen;
+pub use z3_page::SlotPolicy;
+
 pub const X3: Model = Model::hid(NZXT_VID, 0x2007, "kraken-x3", "Kraken X3", open);
 /// A later X3; liquidctl and the Linux driver treat it as the same cooler.
 pub const X3_2014: Model = Model::hid(NZXT_VID, 0x2014, "kraken-x3-2014", "Kraken X3", open);
@@ -30,7 +38,7 @@ pub const Z3: Model = Model::hid(NZXT_VID, 0x3008, "kraken-z3", "Kraken Z3", ope
 pub const KRAKEN_2023: Model = Model::hid(NZXT_VID, 0x300e, "kraken-2023", "Kraken Base (2023)", open);
 pub const ELITE_2023: Model = Model::hid(NZXT_VID, 0x300c, "kraken-elite-2023", "Kraken Elite (2023)", open);
 
-/// How a picture reaches the screen without the memory buckets, which are flash.
+/// How a picture reaches the screen without writing potentially persistent buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stream {
     /// Only through the buckets, so camless leaves the cooler on its own display.
@@ -77,6 +85,8 @@ static Z3_KIND: Kind = Kind {
     fan: Some([0x02, 0x00, 0x00]),
     asks: true,
     lights: &[Light { id: "rgb", name: "RGB header", channel: 0b001, leds: 40 }],
+    // CAM deletes and recreates a bucket per web frame on the Z53 (#62).
+    // No direct transfer has been demonstrated on Z3.
     lcd: Some((320, Stream::None)),
 };
 
@@ -134,6 +144,46 @@ fn answer(payload: &[u8], r: &[u8]) -> Option<Reply> {
     } else {
         None
     }
+}
+
+// Only called with the two read-only requests from kraken3_memory::snapshot.
+// The service returns these errors to the UI. Never include a raw report or HID path.
+fn memory_query(
+    cmd: &[u8],
+    end: Instant,
+    mut send: impl FnMut(&[u8]) -> Result<()>,
+    mut read: impl FnMut(&mut [u8], i32) -> Result<usize>,
+) -> Result<Vec<u8>> {
+    let mut buf = [0; hid::REPORT_LEN];
+    let mut stale = None;
+    for attempt in 0..2 {
+        anyhow::ensure!(Instant::now() < end, "400 ms table read limit reached");
+        send(cmd).map_err(|_| anyhow::anyhow!("HID request failed"))?;
+        let until = if attempt == 0 { end.min(Instant::now() + Duration::from_millis(100)) } else { end };
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            let n = read(&mut buf, left.as_millis().max(1) as i32)
+                .map_err(|_| anyhow::anyhow!("HID read failed"))?;
+            if n == 0 {
+                break;
+            }
+            let r = &buf[..n];
+            match answer(cmd, r) {
+                Some(Reply::Refused) => bail!("cooler refused the request"),
+                Some(Reply::Done) => {
+                    if cmd[1] == 4 && n >= 15 && r[14] != cmd[2] {
+                        stale = Some(r[14]);
+                        continue;
+                    }
+                    return Ok(r.to_vec());
+                }
+                _ => continue, // Periodic telemetry or a different command.
+            }
+        }
+    }
+    if let Some(slot) = stale {
+        bail!("no matching reply, received slot {slot}");
+    }
+    bail!("no reply after two requests")
 }
 
 /// The stream a cooler takes on its firmware, as far as its source goes: liquidctl
@@ -204,6 +254,8 @@ pub struct Kraken3 {
     accessories: Vec<hue2::ChannelAccessories>,
     turns: u8,
     streaming: bool,
+    testing_lcd: bool,
+    z3_slots: z3_page::Slots,
 }
 
 fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
@@ -220,7 +272,7 @@ fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
     } else {
         hue2::read_accessories(&hid, kind.lights.len()).unwrap_or_default()
     };
-    Ok(Box::new(Kraken3 { model: found.model, kind, hid, usb: None, firmware, accessories, turns: 0, streaming: false }))
+    Ok(Box::new(Kraken3 { model: found.model, kind, hid, usb: None, firmware, accessories, turns: 0, streaming: false, testing_lcd: false, z3_slots: Default::default() }))
 }
 
 impl Kraken3 {
@@ -231,10 +283,23 @@ impl Kraken3 {
     fn status(&mut self) -> Result<Status> {
         let msg = match hid::pending(&self.hid).into_iter().rev().find(|m| m.first() == Some(&0x75)) {
             Some(m) => m,
+            None if self.testing_lcd => {
+                hid::write(&self.hid, &[0x74, 0x01])?;
+                hid::read_prefix_within(&self.hid, &[0x75], STREAM_REPLY_TIMEOUT)?
+            }
             None if self.kind.asks => hid::request(&self.hid, &[0x74, 0x01], &[0x75])?,
             None => hid::read_prefix(&self.hid, &[0x75])?,
         };
         elite::parse_status(&msg).context("the cooler reported an invalid liquid temperature")
+    }
+
+    fn reading(&self, s: Status) -> Reading {
+        let fan = |rpm, duty| FanReading { rpm: Some(rpm), duty: Some(duty), connected: None };
+        let mut fans = vec![("pump", fan(s.pump_rpm, s.pump_duty))];
+        if self.kind.fan.is_some() {
+            fans.push(("fan", fan(s.fan_rpm, s.fan_duty)));
+        }
+        Reading { sensors: vec![("liquid", s.liquid_c)], fans }
     }
 
     fn curve(&self, fan: &str, duty_at: &dyn Fn(f32) -> u8) -> Option<Vec<u8>> {
@@ -296,7 +361,7 @@ impl Kraken3 {
         let side = self.kind.lcd.map_or(0, |(s, _)| s);
         let stream = self.stream();
         let format = match stream {
-            Stream::None => bail!("this cooler takes pictures only into its flash memory, which camless does not write"),
+            Stream::None => bail!("streaming could write to flash on this cooler"),
             Stream::Rgb565 => FORMAT_RGB565,
             Stream::Bgr888 => FORMAT_BGR888,
         };
@@ -320,6 +385,47 @@ impl Kraken3 {
 }
 
 impl Driver for Kraken3 {
+    fn z3_test_poll(&mut self) -> Result<Reading> {
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        hid::write(&self.hid, &[0x74, 1])?;
+        let msg = hid::read_prefix_within(&self.hid, &[0x75, 1], STREAM_REPLY_TIMEOUT)?;
+        Ok(self.reading(elite::parse_status(&msg).context("invalid cooling report")?))
+    }
+
+    fn z3_page_frame(&mut self, payload: Vec<u8>, policy: SlotPolicy) -> Result<()> {
+        anyhow::ensure!(cfg!(windows), "Windows only");
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        self.upload_z3_page(payload, policy)
+    }
+
+    fn z3_screen(&mut self, select: Option<Screen>) -> Result<Screen> {
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        if let Some(target) = select {
+            // A lost ACK can still leave the image on screen.
+            self.testing_lcd = matches!(target, Screen::Slot(_));
+            if target == Screen::Liquid {
+                self.usb = None;
+                self.z3_slots.release();
+            }
+        }
+        lcd_test::screen(&self.hid, select)
+    }
+
+    fn z3_memory(&mut self) -> Result<camless_core::status::Z3Sample> {
+        anyhow::ensure!(self.model.pid == Z3.pid && self.firmware == Some((5, 11, 0)), "requires Kraken Z3 firmware 5.11.0");
+        // Share the normal HID handle and bound the whole read, including all 16 slots.
+        let end = Instant::now() + Duration::from_millis(400);
+        // Drop queued reports left by an earlier check before sending the first request.
+        let mut buf = [0; hid::REPORT_LEN];
+        while self.hid.read_timeout(&mut buf, 0).map_err(|_| anyhow::anyhow!("HID queue read failed"))? > 0 {
+            anyhow::ensure!(Instant::now() < end, "HID queue did not clear in 400 ms");
+        }
+        super::kraken3_memory::snapshot(|cmd| memory_query(cmd, end,
+            |req| hid::write(&self.hid, req),
+            |buf, ms| Ok(self.hid.read_timeout(buf, ms)?),
+        ))
+    }
+
     fn describe(&self) -> Device {
         let fan = |id: &str, name: &str, pump: bool| FanChannel {
             id: id.into(),
@@ -362,12 +468,7 @@ impl Driver for Kraken3 {
 
     fn poll(&mut self) -> Result<Reading> {
         let s = self.status()?;
-        let fan = |rpm, duty| FanReading { rpm: Some(rpm), duty: Some(duty), connected: None };
-        let mut fans = vec![("pump", fan(s.pump_rpm, s.pump_duty))];
-        if self.kind.fan.is_some() {
-            fans.push(("fan", fan(s.fan_rpm, s.fan_duty)));
-        }
-        Ok(Reading { sensors: vec![("liquid", s.liquid_c)], fans })
+        Ok(self.reading(s))
     }
 
     fn set_duties(&mut self, duties: &[(&str, u8)]) -> Result<()> {
@@ -445,6 +546,54 @@ impl Lcd for Kraken3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_read_retries_silence_and_skips_stale_slots() {
+        let mut sent = Vec::new();
+        let mut replies = [vec![], vec![0x75, 2], vec![0x31, 4], vec![0x31, 4]].into_iter();
+        let mut slot = 4;
+        let r = memory_query(&[0x30, 4, 6], Instant::now() + Duration::from_secs(1), |cmd| {
+            sent.push(cmd.to_vec());
+            Ok(())
+        }, |buf, _| {
+            let mut r = replies.next().unwrap();
+            if r.starts_with(&[0x31, 4]) {
+                r.resize(64, 0);
+                slot += 1;
+                r[14] = slot;
+            }
+            buf[..r.len()].copy_from_slice(&r);
+            Ok(r.len())
+        }).unwrap();
+        assert_eq!(sent, [[0x30, 4, 6]; 2]);
+        assert_eq!(r[14], 6);
+    }
+
+    #[test]
+    fn memory_read_limits_retries_and_redacts_hid_errors() {
+        for (case, expected, sends) in [
+            ("silent", "no reply", 2), ("refusal", "cooler refused", 1),
+            ("error", "HID read failed", 1), ("expired", "400 ms", 0),
+        ] {
+            let mut sent = 0;
+            let end = Instant::now() + Duration::from_secs(if case == "expired" { 0 } else { 1 });
+            let err = memory_query(&[0x30, 1], end, |_| { sent += 1; Ok(()) }, |buf, _| {
+                match case {
+                    "silent" => Ok(0),
+                    "refusal" => {
+                        buf[0] = 0xff;
+                        buf[14..16].copy_from_slice(&[0x30, 1]);
+                        Ok(64)
+                    }
+                    "error" => bail!("private path"),
+                    _ => unreachable!(),
+                }
+            }).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!format!("{err:#}").contains("private"));
+            assert_eq!(sent, sends);
+        }
+    }
 
     #[test]
     fn curve_headers_follow_liquidctl_and_linux() {
@@ -534,6 +683,7 @@ mod tests {
         assert_eq!(stream_on(&ELITE_2023_KIND, fw(1)), Stream::None);
         assert_eq!(stream_on(&ELITE_2023_KIND, None), Stream::None);
         assert_eq!(stream_on(&Z3_KIND, fw(2)), Stream::None);
+        assert_eq!(stream_on(kind(0x3008), Some((5, 11, 0))), Stream::None);
         assert_eq!(stream_on(&X3_KIND, fw(2)), Stream::None);
     }
 

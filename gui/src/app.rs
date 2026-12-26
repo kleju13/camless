@@ -244,6 +244,12 @@ impl App {
 
     /// Hides the window, lets the page save, then drops it; `exit` then ends the app.
     fn close(&mut self, el: &ActiveEventLoop, exit: bool) {
+        // Keep the worker alive until it has handed control back to the service.
+        if exit && crate::service::state().busy == Some("capturing") {
+            crate::service::capture::cancel();
+            self.show(el);
+            return;
+        }
         self.exiting |= exit;
         let Some(o) = &mut self.open else {
             if self.exiting {

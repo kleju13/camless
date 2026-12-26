@@ -61,7 +61,8 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 - **LCD:**
   - Info: `30 01` → `31 01`, brightness at `[0x18]`, orientation at `[0x1A]`.
   - Settings: `30 02 01 <brightness> 00 00 01 <quarter turns>`. Orientation only rotates the built-in display; camless rotates streamed frames itself (verified on Elite 2024 fw 1.2.0, reported in krakendial#15).
-  - Tube orientation note (for UI preview): with the image upright, tubes sit at the bottom at 0° on Elite 2024 and on the right at 90° on Kraken Base (#68), implying 180° = top and 270° = left (not yet measured on Z3 or Elite 2023).
+  - For a custom angle such as 37.6°, camless rotates the pixels on the host before compression. The settings report still carries the nearest quarter turn (0 through 3). Fractional rotation has been tested in software only.
+  - Tube orientation note (for UI preview): with the image upright, tubes sit at the bottom at 0° on Elite 2024 and on the right at 90° on Kraken Base (#68), implying 180° = top and 270° = left (not yet measured on Elite 2023, see below for Z3).
   - Built-in liquid screen: `38 01 02 00`.
   - Streaming per frame (captured from CAM 4.76.6 on fw 1.2.0, ~40 ms/frame):
     1. `36 01 00 01 08`
@@ -84,7 +85,7 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 
 ## Kraken X3, Z3, 2023 and Elite 2023
 
-`1e71:2007`, `2014` (X3, unverified); `3008` (Z3, verified fw 5.11.0, #106); `300e` (Kraken 2023, verified fw 2.0.0, #29, #68); `300c` (Elite 2023, verified fw 2.1.0, #42, #64).
+`1e71:2007`, `2014` (X3, unverified); `3008` (Z3, verified fw 5.11.0, #106 and #121); `300e` (Kraken 2023, verified fw 2.0.0, #29, #68); `300c` (Elite 2023, verified fw 2.1.0, #42, #64).
 
 - Shares init, firmware, status layout and 40-point curve format (with safety floor) with Elite V2.
 - **Status:** Z3 and 2023 models answer `74 01`. X3 does not; read periodic `75` reports (every 0.5 s).
@@ -93,21 +94,139 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 - **LCD:** Settings `30 02` and liquid screen `38 01 02 00` match Elite V2. Frames are rotated on the host.
   - **Kraken 2023 (fw 2, 240×240):** `36 01 00 01 06`, header format `06`, raw RGB565BE, then `36 02` (liquidctl `_send_2023_data_fw2`). First frame of a stream is sent twice (required after init).
   - **Elite 2023 (fw 2+, 640×640):** Same sequence with format `09` (`Rgb888Le`, BGR byte order; from Nexus `PushDirectFrame`, confirmed in #42).
-  - **Z3 and 2023 models on fw 1:** Only support flash memory buckets, so camless offers only the built-in display.
+  - **Z3 fittings (#121):** The [Kraken Z series manual, section 3.1](https://gzhls.at/blob/ldb/b/6/a/e/b8f75de2d94e213aa240b4524ad513651898.pdf#page=15) shows the default fittings on the right. The preview used to put them at the bottom like an Elite. With clockwise display turns the preview now shows right, top, left, bottom. A [Z53 owner](https://github.com/kleju13/camless/issues/121#issuecomment-7804184548) confirmed the preview with the tubes at the bottom at 270° in 0.6.3-beta.1, and confirmed AER lighting on the Z53 header. The HID rotation setting did not change.
+  - **Z3 (all firmware) and 2023 models on fw 1:** Built-in display only, apart from the [Z3 web page](#z53-web-display) experiment on Windows, which requires a Z3 on firmware 5.11.0.
 - **Source disagreements:**
   - **Curves:** Nexus sends newer tuples everywhere (or switches at fw 2.1.1). camless follows liquidctl/Linux (`01 00 00` for X3/Z3, `01 01 00` for 2023 models, confirmed on Elite 2023 fw 2.1.0 in #42).
   - **Kraken 2023 RGB565 endianness:** liquidctl uses big-endian, Nexus little-endian. CAM's format 6 is `Rgb565Be`, so camless follows liquidctl.
   - **Memory bucket deletion:** Nexus deletes all 16 buckets before streaming to Elite 2023. camless skips this to avoid flash writes (if frames are rejected while a stored image is displayed, that is the likely cause).
   - **LCD replies:** Elite 2023 fw 2 returns `05` in byte 14 on success (vs `01` on Elite 2024) and report `ff` with command bytes at `[14..15]` on refusal. camless waits up to 200 ms, accepts any `37`/`39` reply, and treats `ff` as refusal only for LCD commands on these models.
 
+### Z53 web display
+
+The [first KrakenDial recording](https://github.com/kleju13/camless/issues/62#issuecomment-7795152350) contained 49 pairs of bulk transfers on endpoint `02` (20-byte header with type `03`, then 103424 bytes). It missed the HID writes. Attaching after CAM opens the HID interface can miss its handle.
+
+The [second recording](https://github.com/kleju13/camless/issues/62#issuecomment-7804292062) from the Windows 0.6.3-beta.1 diagnostic on the same Z53 (`1e71:3008`, firmware 5.11.0) shows CAM querying all 16 image slots with `30 04 nn`. All 31 transfers follow the same sequence. The recorder saves HID prefixes and bulk lengths only, so the image format comes from the first recording.
+
+| Step | Observed on USB (`nn` is the slot) |
+|---|---|
+| Delete twice | `32 02 nn`, then `32 02 nn` again |
+| Set up the slot | `32 01 nn <nn+1> <offset LE16> 65 00 01` for 101 pages of 1024 bytes each |
+| Begin and send | `36 01 nn 00`, then 20 and 103424 bytes on endpoint `02` |
+| End and display | `36 02`, then `38 01 04 nn` |
+
+Slots run from `00` through `0f`, then `00` through `0e`. The same slot reused the same offset. Offsets did not follow slot order (slot 0 started at page 909, slot 6 at page 0). See [liquidctl's command definitions](https://github.com/liquidctl/liquidctl/blob/292dc561361cfbc0cdee155c26662131fe160989/liquidctl/driver/kraken3.py#L1039-L1180) and [Nexus's Z3 implementation](https://github.com/hello-nexus/nexus-service/blob/88c96ba10ed1f161f41670c3b559f891abc3133c/src/Peripherals/Nzxt/KrakenHub.cs#L2294-L2405).
+
+An alternative that reuses a filled slot has its own problems. Nexus reports that the Z3 acknowledges the write but never shows the new image. A [Z73 owner using OpenKraken 0.4.1](https://github.com/davidboulay/OpenKraken/issues/8) reported repeated slot setup failures and reconnects on firmware 5.11.0 with its optimized stream. Static uploads still worked.
+
+#### Capturing the replies
+
+The [Windows beta.5 recorder](../CONTRIBUTING.md#kraken-z3-display-in-the-windows-beta) observes CAM with the camless service stopped. It records completed HID reads from the Z3, including overlapped reads completed through `GetOverlappedResult` or `GetOverlappedResultEx`. Other completion paths may be missed. Times are relative to the recorder start and describe host observations. They do not measure write latency inside the cooler.
+
+Each `read` row has the two-byte `report` header and the following hex `fields`. Offsets include the report ID. Bytes 2..13 identify the device and never enter a recording. The recorder skips bulk payloads and keeps their lengths.
+
+| Report | Fields kept |
+|---|---|
+| `31 01` | Busy flag at 29 |
+| `31 03` | Display mode at 14 and, for mode 4, slot at 15 |
+| `31 04` | Slot metadata at 14..22, as below |
+| `33 01`, `33 02`, `37 01`, `37 02`, `39 01` | Status at 14 |
+| `ff xx` | Echoed command at 14..15 for LCD families `30`, `32`, `36` and `38` |
+| `75 01`, `75 02` | Header only, to see when telemetry interrupts a sequence |
+
+The Z53 recording has `30 03` after the slot queries. The CAM 4.76.9 reply parser reads the active slot for display mode 4. This identifies the displayed slot. It cannot tell us which app created it. The interpretation still needs confirmation on firmware 5.11.0. Run `python -B tools/capture/inspect_z3.py recording.zip` to count replies separately from the outgoing sequence. Test offline with `python -B tools/capture/test_z3.py` and `node tools/capture/test_z3_agent.js`.
+
+#### Selecting an existing Z3 image
+
+The [second beta.5 attempt on the Z53](https://github.com/kleju13/camless/issues/62#issuecomment-7862172171) captured all 28 CAM frame sequences, slots 0 through 15 then 0 through 11. All 168 corresponding replies (`33 02` twice, `33 01`, `37 01`, `37 02`, `39 01` per frame) had byte 14 equal to `01`. A `75 01` sensor report came between a switch and its reply, and another between a delete and its reply. The two `ff 01` reports echoed the separate settings request `30 02 01 32 00 00 00 03`. Their meaning is unclear. There was no `32 04` or `32 05`.
+
+At the start, `31 03` reported liquid mode (`02`) with all 16 slots occupied. Slot 0 started at page 0 this time. CAM only selected slots immediately after uploading to them. The recording did not show a readback in mode `04`, a switch to an older frame or a return to liquid.
+
+The [Windows beta.6 test](../CONTRIBUTING.md#test-the-kraken-z3-display) checks those transitions on one `1e71:3008` running 5.11.0. It tries to claim interface 0 without bulk transfers. On HID it checks the LCD is idle, reads all 16 slots and queries the mode with `30 03`. It selects a different occupied slot matching the recording (asset = slot + 1, status 2, 101 KiB, asset type 1, graphics 1) only if the ranges are valid and disjoint. The metadata cannot identify the contents or owner.
+
+Each switch (`38 01 04 nn`, then the built-in `38 01 02 00`) requires `39 01` with status `01` and matching `31 03` mode and, for mode 4, slot. The service checks cooling before and after, keeps polling during the five seconds and compares the final slot table. A failed switch, missing telemetry, critical temperature, configuration reload or normal service shutdown triggers an early attempt to restore liquid. No switch is retried. This test sends no `32` or `36` commands and cannot establish whether uploads use flash.
+
+The [beta.6 result on the physical Z53](https://github.com/kleju13/camless/issues/62#issuecomment-7865453678) confirmed that interface 0 opened, an existing image appeared for about five seconds and liquid temperature returned. The service saw five cooling polls during the test and the final slot table was unchanged. This establishes mode selection and recovery with a CAM image. No pixels were sent over USB.
+
+#### Image slots and the flash splash screen
+
+The LCD reply parser in NZXT CAM [4.8.0](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.8.0/NZXT.CAM.installer.yaml) and [4.76.9](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.76.9/NZXT.CAM.installer.yaml) distinguishes slot operations from saving a splash image. In both versions of `index.node`, report `33` dispatches on byte 1. Subcommands `01`, `02` and `03` are setup, delete and move. Subcommands `04` and `05` are save to splash flash and delete flash. The corresponding request family is `32`. The two display modes `FlashSavedGraphic` and `MemoryBucket` are also distinct.
+
+The beta recorder keeps all `32` subcommands. The Z53 trace has **31 setups, 62 slot deletions and zero explicit splash saves or flash deletions**. To check a diagnostic ZIP without connecting to a cooler, run `python -B tools/capture/inspect_z3.py path/to/kraken-z3-example.zip`. Unmatched payloads need manual inspection. The diagnostic only records selected commands, so it cannot establish that an unfamiliar transfer is safe.
+
+The [Z63 cold start](https://github.com/liquidctl/collected-device-data/tree/eec3d02607fa9d399678e5fd466981bf6b5db1f3/NZXT%20Kraken%20Z63/02%20-%20capture%20initialization%20-%20inglor) on firmware 5.0.0 shows all 16 slots empty before the first upload. [Three other Z63 launches](https://github.com/liquidctl/collected-device-data/tree/eec3d02607fa9d399678e5fd466981bf6b5db1f3/NZXT%20Kraken%20Z63/03%20-%20additional%20captures%20-%20astowe1080) show occupied slots. In all four captures the LCD info reply (`31 01`) reports usable memory of 24320 at bytes 15..18 and a separate maximum flash size of 255 at bytes 27..28 (little endian, offsets from the report ID). These are different devices from the Z53 in #62.
+
+Reconstructing the table from those four captures accounts for all 44 setups. Each picked the first free slot and the lowest free contiguous range large enough for the payload rounded up to KiB, excluding the 20-byte header. All 16 initially empty slots had one delete before setup. All 28 occupied slots had two, consistent with freeing space and then preparing the target. Each transfer had a `37 01` and a `37 02` with status `01`. Match the command and subcommand because `75 01` can arrive between a command and its reply.
+
+The [Nexus warning about flash-backed slots](https://github.com/hello-nexus/nexus-service/blob/88c96ba10ed1f161f41670c3b559f891abc3133c/src/Peripherals/Nzxt/KrakenProtocol.cs#L41-L43) does not establish how the Z3 stores images. On the Z3, the evidence points to live image data in SDRAM.
+
+- Photos of a [Z53](https://i.ytimg.com/vi/T6TriCh6F9I/maxresdefault.jpg), [Z63](https://habr.com/ru/companies/timeweb/articles/766452/) and [Z73](https://i.redd.it/5yyxkxc7o9yc1.jpg) show the same Kraken Z-HS Rev 3/A board marking. The Z63 has an Etron EM63A325BK and the Z73 an [ISSI IS42S32800J](https://www.issi.com/WW/pdf/42-45S32800J.pdf#page=1), both 32 MiB SDRAM. The Z53 photo does not resolve the memory marking. We do not know the board revision in #62.
+- Sixteen such images occupy 1616 KiB. The STM32F469NEH6 visible on the Z73 has 512 KiB of internal flash. Programming even one uncompressed image there would typically take about 414 ms before erase time (25856 words at 16 µs each, [ST datasheet, table 50](https://www.st.com/resource/en/datasheet/stm32f469ne.pdf#page=128)).
+- In the second Z53 recording the interval between observing the bulk payload call and the display request was 13 to 16 ms across 31 frames (median 14 ms). The shortest interval between payload calls was 1130 ms. These are host observations. There is time for background writes between frames, including slot metadata.
+
+#### Z3 firmware and the read-only memory check
+
+The [CAM 4.76.9 installer](https://github.com/microsoft/winget-pkgs/blob/master/manifests/n/NZXT/CAM/4.76.9/NZXT.CAM.installer.yaml) matches the SHA-256 in the linked manifest. In `@nzxt/cam-core/dist/firmware-update.exe`, the name `krakenz3_v5.11_0x2008_0x3008_157924_3919899167_2719072862.bin` precedes a 157924-byte payload at file offset `0x41a177`. SHA-256 is `37eed9e23e50b0e7a0f41414f02ea3e08d86eab5c8cdbaee5fc0b6f461b092b7`. Two copies in `index.node` match byte for byte. The version metadata is 5.11.0. The payload has high entropy, no recognizable plaintext Cortex-M vector table and an encryption field in the updater's naming scheme. We could not identify the firmware handlers for slot operations or establish what they persist. This was static inspection only. Never run the updater as part of the diagnostic.
+
+The reply parsers in that version of `index.node` (RVAs `0x13b8dd2` and `0x13b7e28`) distinguish the following fields. Offsets start at the report ID. Multibyte fields are little endian.
+
+| Query | Reply | Fields used |
+|---|---|---|
+| `30 01` | `31 01` | Usable KiB at 15..18, slot count at 19, width and height at 20..23, max flash size at 27..28, busy at 29 |
+| `30 04 nn` | `31 04` | Slot at 14, asset at 15, status at 16, start and size in KiB at 17..20, asset type at 21, graphic count at 22 |
+
+The [Windows beta check](../CONTRIBUTING.md#check-kraken-z3-lcd-memory) uses only those queries on the service's existing HID handle. It rejects busy, missing, truncated or mismatched replies. Bytes 2..13 identify the unit. Only a local SHA-256 of those bytes is used to match the two readings, and the ZIP omits it.
+
+The [Z53 owner reported HTTP 409 on the first reading in beta.2](https://github.com/kleju13/camless/issues/62#issuecomment-7829002928). That version hid the underlying error. The Z53 capture confirms the order of the 17 queries but contains no replies. In beta.3 the check clears queued reports, ignores late replies for other slots and retries a missing reply once within the existing 400 ms budget for the whole table. A matching refusal stops the check. Reports must include every field through byte 29 for LCD info and byte 22 for a slot. Trailing HID padding is optional. The error dialog shows the failed step without raw reports or identifiers. The four Z63 recordings above replayed in the expected order, with 0 occupied slots in one and 16 in each of the others.
+
+[The beta.3 error on the Z53](https://github.com/kleju13/camless/issues/62#issuecomment-7835306907) was `connect exactly one Z3`. Both beta.2 and beta.3 checked the connection flag on the driver's cached description. The service sets that flag only on the copy it publishes to the app. A single connected Z3 therefore failed the check before the first LCD query. A simulated Z3 reproduced the error. In beta.4 the service requires a single Z3 and uses its open driver to determine whether it is connected, just as it does when publishing status.
+
+The [beta.4 report from the physical Z53](https://github.com/kleju13/camless/issues/62#issuecomment-7839818384) on firmware 5.11.0 shows 16 occupied slots after CAM and zero after the reported power cut. Each slot used 101 KiB. All 31 setup offsets in the earlier capture match this separate snapshot. Computing the address as slot number times 101 KiB would put every slot inside another slot's range in that snapshot.
+
+A matching table after a full power cut warrants investigating persistent storage or reconstruction at startup. A cleared table supports volatile storage but cannot rule out writes followed by invalidation. The app relies on the owner to confirm the power cut and keep CAM from restarting. It cannot read image contents or prove that identical entries still point to the same pictures.
+
+#### What can be tested
+
+`camless lcd page URL --z3 -o z3.png` renders a 320×320 page and previews a type `03` payload on disk. The first recording supplied four complete images. Each has a 1024-byte palette followed by 102400 one-byte indices. The preview interprets the palette as RGBA, reserves transparent entry zero and uses up to 255 opaque colors. All four images round-tripped through the encoder without pixel changes at RGB565 precision. Color order and rotation still need a physical check.
+
+The [Elite fast display mode](https://github.com/liquidctl/liquidctl/blob/292dc561361cfbc0cdee155c26662131fe160989/docs/developer/protocol/nzxt_x3-z3-2023.md#L85-L94) has no documented Z3 equivalent. [CoolerControl](https://github.com/codifryed/coolercontrol/blob/5e4ae4bb6a11a21ce86b579850c82399d1d74e49/coolercontrold/daemon/resources/liqctld/main.py#L363-L452) alternates two slots on Z3 but still deletes and recreates them. Other coolers separate live frames and saved files differently. For example, the [Ryujin II](https://github.com/vigilwire/ryujin-lcd/blob/9ff098fe3074eaa18869a63a04c3ea8ecca76871/docs/protocol.md#L13-L59) uses a separate live protocol and one unit stopped answering HID queries during streaming. Check cooling telemetry as well as the picture.
+
+#### Experimental Z3 web pages on Windows
+
+[Nexus](https://github.com/hello-nexus/nexus-service/blob/a9ec346f36608f0e34fde311e8e941f5b0bd3078/src/Peripherals/Nzxt/KrakenHub.cs#L2295-L2406) clears all 16 slots on entry, then rotates through them and recreates the target for each frame. Its [Z3 profile](https://github.com/hello-nexus/nexus-service/blob/a9ec346f36608f0e34fde311e8e941f5b0bd3078/src/Peripherals/Nzxt/KrakenModel.cs#L99-L104) specifies 15 fps. [OpenKraken #8](https://github.com/davidboulay/OpenKraken/issues/8) reports 2349 successful full static uploads on a Z73 with 5.11.0 after the optimized stream failed. Neither result proves the storage technology or long-term reliability on a Z53.
+
+The [beta.7 controls](how-it-works.md#kraken-z3-pages-on-windows) send each changed page as a complete type `03` image. Only the private page renderer can supply pixels. The general frame endpoint remains disabled for this model. A saved URL never starts a session by itself. A preview sends up to two images at least 1200 ms apart, then switches to liquid and checks cooling. Live updates require a second manual confirmation.
+
+The original 28 CAM uploads took 34 to 42 ms each from the first delete to the display ACK. Reading all 16 slots took 80 ms. A 15 fps target gives about 67 ms per frame. The maximum sustained frame rate with animation on a Z53 is unknown. A separate timer on the service thread takes the newest image between cooling ticks and skips duplicates. It never queues catch-up writes. The user can adjust the limit between 1 and 15 fps while live. The counter shows confirmed uploads over the last two seconds.
+
+- Require one `1e71:3008` running 5.11.0, CAM closed, good cooling readings and a 320×320 idle LCD. Check screen mode (`30 03`), LCD info (`30 01`) and the target slot (`30 04 nn`) before each upload. The first upload requires liquid mode and at least two usable slots in a contiguous layout starting at zero.
+- Prefer empty slots. Issue one `32 02 nn` as in the older Z63 captures and liquidctl, then append 101 KiB. When replacing an inactive image, use both deletes observed on the Z53 and preserve its original offset. A changed identity, mode or table stops playback.
+- The desktop app warns before preview and live updates. Both requests must agree on `replace_slots`. Without it, only this open driver's verified images can be replaced. With it, pre-existing slots are eligible only if **every** occupied entry matches the observed format (asset = slot + 1, status 2, size 101 KiB, asset type 1, graphics 1). Metadata cannot identify the contents or owner. Recheck the target just before the first replacement. Clear one slot per changed frame, never the entire table at startup. Count a slot as owned only after upload and verification. Dropping the driver loses ownership.
+- Use the setup and bulk sequence above. Require matching command and subcommand with status `01` for each setup, deletion, transfer and display ACK. Ignore interleaved telemetry. Check the actual length of both USB transfers, the selected slot via `30 03` and the uploaded slot after display.
+- Compare the entire table before and after each allocation, on resume after liquid and whenever any slot belongs to another application. Only when this driver has verified ownership of all 16 slots can it rotate through them using targeted checks. Recheck the device identity, capacity, busy flag, active screen and target metadata before reusing a slot at its exact previous offset. The slot must be inactive. Compare its identity and metadata again after display.
+- A failed transfer can issue one `36 03` cancel, also present in beta.5. Never retry an image automatically. On failure, stop and attempt to restore liquid.
+- This path never requests splash save or erase (`32 04`, `32 05`). Firmware writes of slot metadata to flash remain possible. The manual experiment is based on CAM's runtime behavior and the cold-start observations. Up to 0.6.3-beta.17 only betas had it. 0.6.3 has it too, off until its owner starts it, after a Z53 took 9000 images in 7 hours and a Z73 started the page with the PC. The warning about flash wear stays, since nobody has measured it.
+
+[A Z53 owner testing beta.7](https://github.com/kleju13/camless/issues/62#issuecomment-7868937247) reported a successful preview, a return to liquid temperature, normal fan control and lighting, and 600 live images after freeing the slots outside camless. The counter showed 0.5 to 1 fps on a monitoring page. [With an animated KrakenDial background](https://github.com/kleju13/camless/issues/62#issuecomment-7883838043) at 20 or 30 fps and camless capped at 15 fps, the owner reported about 13.5 fps and a good-looking animation. The owner had to free slots with liquidctl again after each shutdown or restart. The old driver required two empty slots after losing its ownership record. Automatic replacement has been tested in simulation with the beta.4 offsets and still needs a physical restart test. These results do not establish flash endurance.
+
+#### Interrupted Z3 transfers
+
+[The Z53 owner in #62](https://github.com/kleju13/camless/issues/62#issuecomment-7907758643) reported `Z3 slot 4: Z3 transfer timed out` while the PC stayed awake. The LCD returned to liquid. Preview then failed with `unexpected LCD layout` until the owner cleared the slots with liquidctl. The first message means waiting for a WinUSB transfer exhausted the remaining frame budget. We do not know why, which of the two transfers stalled, or what the slot contained. The second message is reproducible with either a gap or an entry whose status is no longer 2. The old driver discarded the target allocation before sending the image.
+
+In beta.10, both paths share a 450 ms deadline per frame, including all checks. Previously a frame reusing verified slots had only 150 ms for HID plus both USB transfers. Each HID exchange or screen check now has a 150 ms limit within the frame. Timeout messages identify header or image and the wait budget. A failure still cancels once during transfer and stops playback. The same owner then [ran KrakenDial for 7 hours at 1 fps on beta.10](https://github.com/kleju13/camless/issues/62#issuecomment-7991582934) without an error.
+
+After an acknowledged setup and a failed transfer with `replace_slots` and an all-web layout, the open driver retains the intended table and target in memory. On the next manual preview in liquid mode, require the same device, capacity and all 15 other entries. The target must be empty, match the expected entry, or retain the exact asset, start and 101 KiB reservation with status 0 or 1 and type and graphics fields each 0 or 1. These incomplete values are simulated possibilities, not observed status meanings. They never authorize replacement without that driver's setup record. Recheck the target even when empty, use the normal delete count and original offset, then verify the entire table after display. A completely empty table follows normal allocation. Closing the driver loses the record. The two failure cases pass in simulation with the beta.4 offsets. Hardware recovery remains unconfirmed.
+
 ## Kraken X2 and M22
 
-`1e71:170e` (X2), `1715` (M22) (experimental; follows liquidctl `kraken2.py` and Linux `nzxt-kraken2`).
+`1e71:170e` (X2, verified for pump, fans and lighting on firmware 6.2, in [#122](https://github.com/kleju13/camless/issues/122), and for readings and lighting on 2.1.8, in [#123](https://github.com/kleju13/camless/issues/123)), `1715` (M22, experimental). Both follow liquidctl `kraken2.py` and Linux `nzxt-kraken2`.
 
 - Writes are padded to 65 bytes starting with report ID `02`. Settings persist while powered (including S5), not in flash.
-- **Status:** Unsolicited report `04` twice per second. Liquid = `[1] + [2]/10`, fan RPM BE at `[3]`, pump RPM BE at `[5]`, firmware at `[0xb..0xf]` (`fw0.fw3` on fw 5+, `fw0.fw2.fw3` earlier). No duties reported. M22 sends firmware only.
-- **Curves (fw 3+):** 36 points via `02 4d <base + i> <temp> <duty>` (base `80` fan, `c0` pump) at 20..49 °C then 50, 52, 54, 56, 58, 60 °C. Both channels must share the same temperature points, so camless initializes both with liquidctl's reset curves plus the 45-55 °C safety floor. Fixed duties are stored as flat curves (only resent when changed). Pre-fw 3 uses volatile `02 4d <base & 70> 00 <duty>`. Minimum duties: 25% fan, 50% pump.
-- **Lighting:** `02 4c <dir | ch> <mode> <speed | step << 5>` + logo GRB + 8 ring LEDs RGB (channels: logo `01`, ring `02`; backward adds `10`). One report per color step. Supported modes: fixed/off `00`, fading `01`, spectrum wave `02`, covering marquee `04`, breathing `06`, pulse `07`, tai chi `08`, water cooler `09` (ring-only for marquee, pulse, tai chi, water cooler).
+- **Status:** Unsolicited report `04` twice per second, or 43 times in 10 s on an X62 with firmware 2.1.8 (#123). Liquid = `[1] + [2]/10`, fan RPM BE at `[3]`, pump RPM BE at `[5]`, firmware at `[0xb..0xf]` (`fw0.fw3` on fw 5+, `fw0.fw2.fw3` earlier). No duties reported. M22 sends firmware only.
+- **Curves (fw 3+):** 36 points via `02 4d <base + i> <temp> <duty>` (base `80` fan, `c0` pump) at 20..49 °C then 50, 52, 54, 56, 58, 60 °C. Both channels must share the same temperature points (liquidctl `kraken2.py`, which stores its reset curves on both at `initialize` for that reason). All stored curves get the 45-55 °C safety floor. Fixed duties are stored as flat curves (only resent when changed). Pre-fw 3 uses volatile `02 4d <base & 70> 00 <duty>`, which liquidctl does not promise to last, so camless repeats it every minute also when it did not change (up to 0.6.3-beta.13 it did not). Nobody has set a duty on that firmware with camless yet, or checked how long one lasts. Minimum duties: 25% fan, 50% pump.
+- **Nothing is sent on open (#123).** The cooler keeps the curves it runs until a channel gets a curve or a duty in camless, and reading it or setting its lights sends no `02 4d`. The first curve camless stores after opening the cooler comes with liquidctl's reset curve for the *other* channel, fans before pump as in `initialize`, so both are on the same temperature points; a channel left without a curve then runs that reset curve, not the one the cooler had. Up to 0.6.3-beta.10 camless stored both reset curves on every open, as liquidctl's `initialize` does, which replaced the cooler's own curves for anyone who only looked at it. The protocol has no known command to read the stored curves back. On an X62 with firmware 2.1.8, opening it and setting its lights did not change its cooling; that firmware stores no curves, so this does not show it for the ones that do. Not checked on hardware yet: that cutting power brings the cooler's own curves back.
+- **Lighting:** `02 4c <dir | ch> <mode> <speed | step << 5>` + logo GRB + 8 ring LEDs RGB (channels: logo `01`, ring `02`; backward adds `10`). One report per color step. Supported modes: fixed/off `00`, fading `01`, spectrum wave `02`, covering marquee `04`, breathing `06`, pulse `07`, tai chi `08`, water cooler `09` (ring-only for marquee, tai chi, water cooler).
+- **What its owner saw (#122, 0.6.3-beta.12):** the pump and the fans follow their presets, and the effects show on the logo and the ring. Water cooler keeps the cooler's own colors whatever is set, as liquidctl (no colors) and OpenRGB say, so its colors and brightness do nothing. Tai chi turns the same way with the reverse setting on; camless does not send `10` for it, and nobody tried it. CAM offers no reverse direction for it either. Spectrum wave without `10` runs the other way round than camless drew it; the logo's one LED goes red, blue, green without `10` and red, green, blue with it. Water cooler is blue on the top half of the ring and red on the bottom half, dim but for one bright spot. In [a video of CAM on an X2](https://youtu.be/YA__KKsN968?t=765) the spot goes round counterclockwise in about 5 s. [Timed on the owner's X2](https://github.com/kleju13/camless/issues/122#issuecomment-7971461060), one lap takes about 5, 4, 3, 2 and 1 s from slowest to fastest. `describe()` tells the window about water cooler and tai chi in `own_colors` and `one_way`.
 
 ## Kraken X31, X41, X61, X40 and X60
 
@@ -144,7 +263,7 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 
 - **Smart Device V2:** `1e71:2006`, `200d` (experimental), `200f` (lighting verified fw 1.13.0, #88). 3 fans, 2 LED channels.
 - **RGB & Fan Controller:** `2009`, `200e` (experimental), `2010` (verified fw 1.13.0, Linux, #95). 3 fans, 2 LED channels.
-- **RGB & Fan Controller (3+6 ch):** `2011`, `2019`, `201f` (experimental, fans only), `2020` (verified fw 1.7.0, Reddit & #68). 3 fans, 6 LED channels.
+- **RGB & Fan Controller (3+6 ch):** `2011`, `201f` (experimental, fans only), `2019` (verified fw 1.7.0, #126), `2020` (verified fw 1.7.0, Reddit & #68). 3 fans, 6 LED channels.
 - **HUE 2 / HUE 2 Ambient:** `2001` (4 LEDs, experimental), `2002` (2 LEDs, verified fw 2.6.0, #68; no ambient mode).
 
 Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Controller`.
@@ -156,13 +275,15 @@ Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Contr
   - **Firmware:** `10 01` → `11 01`, version at `[0x11..0x13]`.
   - **Lighting (`28 03` layout):** Single report `28 03 <ch> 00 <mode> <speed 0..4> 00 <01 backward> <color count> 00` + GRB colors. Channels are bitmasks (`1 << i`: `01`, `02`, up to `20`). Modes: `00` fixed/off (speed `02`), `01` fading, `02` spectrum wave, `04` covering marquee, `06` pulse, `07` breathing, `08` candle, `0b` rainbow flow, `0c` super rainbow, `0d` rainbow pulse.
 - **3+6 channel controller quirks:**
-  - `2011`, `2019`, `201f`: ignore `28 03` (liquidctl #541; only `22 10`/`22 11`/`22 a0` `super-fixed` worked before lighting was disabled). camless drives fans only until a CAM capture or hardware test confirms per-LED lighting.
+  - `2011`, `201f`: ignore `28 03` (liquidctl #541; only `22 10`/`22 11`/`22 a0` `super-fixed` worked before lighting was disabled). camless drives fans only until a `camless report` shows whether they have report `2a`.
+  - `2019`: up to 0.6.3-beta.14 fans only, like the two above. The [report of one with firmware 1.7.0](https://github.com/kleju13/camless/issues/126) has output reports `10 12 20 22 24 26 2a 60 62 66 f2 fe e2 f4`: no `28`, and the same as the `2020` but for `2c 1c`. From 0.6.3-beta.15 it gets the `2020`'s `2A 04` on bits `01..20`, and [its owner confirmed](https://github.com/kleju13/camless/issues/126#issuecomment-8068021979) the colors on `led1`, `led2`, `led5` (AER RGB 2) and `led6` (HUE 2 Underglow), and the fan curves. `led3` and `led4` were empty.
+  - The LED channels are not tied to the fan ports: that owner has the cooler's fans on `led2` with fan port 2 empty, so an empty port says nothing about the channel with its number.
   - `2020`: fw 1.7.0 lacks output report `28` in its descriptor (`10 12 20 22 24 26 2a 60 62 66 f2 fe e2 f4 2c 1c`). camless uses the RGB Controller `2A 04` layout on bits `01..20` (confirmed working on hardware; a CAM capture is still welcome to verify bit-to-port order).
-- **Not implemented:** HUE 2 Motherboard (`2005`, `200b`; OpenRGB only), NZXT B650E (`201b`; OpenRGB only), H1 V2 (`2015`; uses `75 02` reports).
+- **Not implemented:** HUE 2 Motherboard (`200b`, OpenRGB only), NZXT B650E (`201b`, OpenRGB only), H1 V2 (`2015`, uses `75 02` reports).
 
 ## RGB Controller (2023)
 
-`1e71:2012` (experimental), `2021` (verified fw 1.5.0, Reddit). 3 LED channels, no fans. Follows liquidctl `Nzxt2023RgbController` (PR #690).
+`1e71:2012` (H5 Flow, [#121](https://github.com/kleju13/camless/issues/121#issuecomment-7804184548)) and `2021` (Reddit), both verified on firmware 1.5.0. The `2012` controlled F140 and F120 lighting separately from the Z53’s AER fans. Three LED channels, no fan speed control. Follows liquidctl `Nzxt2023RgbController` (PR #690).
 
 - **Init:** Firmware `10 01` → `11 01` and accessories `20 03` → `21 03`. No fan init.
 - **Lighting:** `2A 04 <ch> <ch> <mode> <speed:2>` + GRB colors + zero padding to byte 55 + `<02 backward> <count> <mode flag> 08 03` (channels `01`, `02`, `04`).
@@ -173,6 +294,23 @@ Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Contr
   - OpenRGB sends `28 03`; camless follows liquidctl (`2A 04`), which ran on hardware.
 
 ## NZXT Motherboard
+
+### N7 Z390
+
+`1e71:2005` (verified for six fan headers and lighting, firmware 1.6.0, in [#122](https://github.com/kleju13/camless/issues/122)). Interface 0, usage `ff00:0001`, has `28` and `60 62 66`. The [board manual](https://assets.cdn.nzxt.com/uploads/download/attachment/809/N7-Z390-Web_Manual-English-120419.pdf#page=7) lists LED1..3, SYS_FAN1..6, CPU_FAN and AIO_PUMP. The USB controller has six fan ports. Keep USB fan and LED numbering independent.
+
+The commands follow liquidctl's `SmartDevice2` and Linux [`nzxt-smart2`](https://github.com/torvalds/linux/blob/master/drivers/hwmon/nzxt-smart2.c). Neither lists this PID. [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB/-/blob/master/Controllers/NZXTHue2Controller/NZXTHue2Devices.cpp) lists it with two lights and three fans. For the counts and behavior below, we inspected the N7 Z390 1.6 image bundled in CAM's `index.node` (`N7z390_v1.6_0x2005_48884_2285207632.bin`, SHA-256 `1e25b6354839df41fc7cd9206b46086e74ecc34082114ddb0a2eaabb4b0a0c37`). Addresses below are relative to `08000000`. No firmware was installed or sent to a device.
+
+- Firmware `10 01` → `11 01` (version at 17..19). Accessories `20 03` → `21 03` (count 3 at 14, six slots per channel at 15, 21 and 27, routine `499A`). `28 03` takes channel bits `01 02 04` (`8B56`).
+- Start reports with `60 02 01 E8 01 01 E8 01` only. **Skip `60 03`**. The controller detects fans at startup. Requesting detection again (`561A`, `5A26`) also runs the loop at `5A6E` that sets all six duties to 50%. This would change unassigned fans on open.
+- `67 02` (`540C`) has 6 at byte 14, modes at 16, little-endian RPM at 24, requested duties at 40 and applied duties at 48. Ignore `67 04` for speed. `62 01` (`55E8`) takes a mask in byte 2 and a percentage at `3+i` for each selected bit `i` from 0 to 5. Only assigned DC/PWM ports get a duty. Unexpected reports or 3 s without speed data suspend control. Restart the report interval only. No `A2`, `64` or `66` needed.
+- Run by its owner on 0.6.3-beta.11: `fan1` to `fan3` are `SYS_FAN1` to `SYS_FAN3`, each followed a fixed speed set on it alone, and their RPM followed. Effects showed on five AER RGB 2 fans on `led1` and four HUE 2 strips on `led3`. The `21 03` layout was `03`, then `0c` ×5, `00` ×6 and `04` ×4: six slots a channel and an empty `led2`, as the firmware image says.
+- On 0.6.3-beta.12 `fan4` to `fan6` are `SYS_FAN4` to `SYS_FAN6`, and all six headers can be controlled.
+- The first `20 03` went unanswered for 3 s while `67 02` and `67 04` came in; the second try got the reply. `60 03` is not sent here, so fan detection is not why.
+- Not run yet: a DC fan, an accessory on `led2`.
+- The service report includes the LED layout and fan modes, RPM and duties, omitting the unique id in bytes 2 through 13.
+
+### N7 Z790
 
 `1e71:201d` (verified for lighting on an N7 Z790, firmware 1.1.0, in #105).
 
@@ -320,6 +458,7 @@ Every byte follows LibreHardwareMonitor (`LpcIO.cs`, `Nct677X.cs`, `IT87XX.cs`, 
 - **Bus lock:** every port access is inside the mutex `Global\Access_ISABUS.HTP.Method`, which LibreHardwareMonitor, FanControl and other monitoring programs take for the same ports.
 - **Nuvoton (NCT6779D, NCT6791D to NCT6799D):** enter with `87 87`, id at `20`, revision at `21`, monitor is logical device `0B` (`07`), base address at `60/61` read twice 1 ms apart, leave with `AA`. From NCT6791D on, bit `10` of register `28` locks the monitor's ports; camless clears it as LibreHardwareMonitor and Linux's `nct6775` do, the only bit it changes. Monitor index port base + 5, data base + 6, bank at register `4E`, vendor id `5CA3` (`4F` in banks `80` and `00`). Fan counts at `4B0`, `4B2`, `4B4`, `4B6`, `4B8`, `4BA`, `4CC`: `count = high << 5 | low & 1F`, `rpm = 1350000 / count`. Bank 0 is selected again after each pass.
 - **ITE (IT8613E to IT8790E):** enter with `87 01 55 55`, id word at `20`, monitor is logical device `04`, leave with `02` to both ports. Vendor id `90` or `7F` at `58`. 16-bit counts, low `0D 0E 0F 80 82 4C`, high `18 19 1A 81 83 4D`, `rpm = 1350000 / (count * 2)`; register `0C` bits 4, 5 and 2 say whether fans 4 to 6 have one.
+- **IT8625E** (`8625` at `2E`, revision `08`, monitor at `0A20` on the N7 Z390, #122): six counters, with fan 6 at `93/94` when bit 2 of `0C` is set. Both [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/blob/920c782/LibreHardwareMonitorLib/Hardware/Motherboard/Lpc/IT87XX.cs) and [frankcrawford/it87](https://github.com/frankcrawford/it87/blob/master/it87.c) use this pair. Follow LibreHardwareMonitor on Windows and leave the bank selector alone. No ITE fan outputs are written. On the N7 Z390 the second counter is the `AIO_PUMP` header: it followed the pump of the Kraken X2 wired there within a few RPM of the pump's own USB reading. The first is `CPU_FAN`: it read a speed once a fan was plugged in there. Counters 3 to 5 read 0 with every header of the board accounted for. Fan 6 gave no reading, so bit 2 of `0C` is likely clear there.
 - **SMSC:** ITE's key ends with `55`, an SMSC chip's whole key. After an unknown id and ITE's way out camless sends `55` once more and leaves what still answers with `AA`, as LibreHardwareMonitor's `DetectSmsc` does. It reads no SMSC chip.
 - **Nuvoton outputs** (`Nct677X.cs`): mode registers `102 202 302 802 902 A02 B02`, where writing `00` is manual (Linux's `nct6775` keeps the mode in the high nibble, so camless reads `mode & F0 == 0` as manual). Duty command `109 209 309 809 909 A09 B09`, `00..FF`. Duty read back at `001 003 011 013 015 017 029`; on NCT6797D, NCT6798D and NCT6799D the last two are read at `A09 B09`. So are they for id `D42A` on a board named `X870E Nova WiFi`, which LibreHardwareMonitor takes for an NCT5585D; on every other board that id is the NCT6796D-R. A banked write is index `4E`, data bank, index register, data value. Outputs per chip: 5 on NCT6779D, 6 on NCT6791D to NCT6796D, 7 on NCT6796D-R and NCT6797D to NCT6799D.
 - **Taking and giving back an output:** before the first write camless reads the output's mode and command and writes them to `taken-fans` in the service's folder. It then writes mode `00`, the duty, and reads both back. A chip that keeps another mode makes the header read only until the service restarts. A duty that reads back more than 4 steps off, or a bus another program holds for more than 150 ms, is tried again the next time the service sets its fans; three failures in a row also make the header read only. Giving back writes the saved mode, then the saved command, as LibreHardwareMonitor's `RestoreDefaultFanControl` does, and reads the mode back: an output still in manual mode that had another, or in manual mode at another duty than it had, is not given back yet, keeps its line in `taken-fans` and is tried again. That happens when the curve is removed, the setting is turned off, the service stops, another fan program starts, or at the next start after a crash.

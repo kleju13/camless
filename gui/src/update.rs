@@ -461,7 +461,7 @@ fn newer(a: &str, b: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn sha256(data: &[u8]) -> Result<[u8; 32]> {
+pub(crate) fn sha256(data: &[u8]) -> Result<[u8; 32]> {
     use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
     let mut out = [0u8; 32];
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), data.len() as u32, out.as_mut_ptr(), 32) };
@@ -472,12 +472,12 @@ fn sha256(data: &[u8]) -> Result<[u8; 32]> {
 }
 
 #[cfg(not(windows))]
-fn sha256(data: &[u8]) -> Result<[u8; 32]> {
+pub(crate) fn sha256(data: &[u8]) -> Result<[u8; 32]> {
     use sha2::Digest;
     Ok(sha2::Sha256::digest(data).into())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

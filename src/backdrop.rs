@@ -207,9 +207,9 @@ pub struct Backdrop {
     /// The page's latest frame compiled into opaque runs and semi-transparent pixels.
     over: Overlay,
     over_changed: bool,
-    /// Where in the loop, in frames, and which (frame, turns) went out last.
+    /// Where in the loop, in frames, and which (frame, angle) went out last.
     pos: f64,
-    shown: Option<(usize, u8)>,
+    shown: Option<(usize, u16)>,
     inflater: Option<Box<miniz_oxide::inflate::core::DecompressorOxide>>,
     scratch_q565: Vec<u8>,
     scratch_px: Vec<u16>,
@@ -316,28 +316,27 @@ impl Backdrop {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn next(&mut self, elapsed: Duration) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        self.next_turned_into(elapsed, 0, &mut out).then_some(out)
+        self.next_rotated_into(elapsed, 0, &mut out).then_some(out)
     }
 
     /// Writes the frame for the screen `elapsed` after the last one, rotated clockwise
-    /// by `turns` quarter turns, into `out`. Returns false if the frame did not change.
-    pub fn next_turned_into(&mut self, elapsed: Duration, turns: u8, out: &mut Vec<u8>) -> bool {
-        let turns = turns & 3;
+    /// in tenths of a degree, into `out`. Returns false if the frame did not change.
+    pub fn next_rotated_into(&mut self, elapsed: Duration, angle_tenths: u16, out: &mut Vec<u8>) -> bool {
         let Some(l) = self.playing.as_ref() else { return false };
         let n = l.frames.len();
         self.pos = (self.pos + elapsed.as_secs_f64() * l.fps * self.rate) % n as f64;
         let i = (self.pos as usize).min(n - 1);
-        if self.shown == Some((i, turns)) && !self.over_changed {
+        if self.shown == Some((i, angle_tenths)) && !self.over_changed {
             return false;
         }
         let compressed = &l.frames[i];
         // With no visible overlay and no rotation, the stored Q565 goes straight out
         // without decoding, compositing or re-encoding.
-        if self.over.is_empty() && turns == 0 {
+        if self.over.is_empty() && angle_tenths == 0 {
             if !inflate_into(&mut self.inflater, compressed, out) {
                 return false;
             }
-            (self.shown, self.over_changed) = (Some((i, turns)), false);
+            (self.shown, self.over_changed) = (Some((i, angle_tenths)), false);
             return true;
         }
         if !inflate_into(&mut self.inflater, compressed, &mut self.scratch_q565) {
@@ -347,13 +346,8 @@ impl Backdrop {
             return false;
         };
         self.over.apply(&mut self.scratch_px);
-        if turns == 0 {
-            q565::encode_into(w, h, &self.scratch_px, out);
-        } else {
-            let (tw, th) = q565::turn_pixels(w, h, &self.scratch_px, turns, &mut self.scratch_rot);
-            q565::encode_into(tw, th, &self.scratch_rot, out);
-        }
-        (self.shown, self.over_changed) = (Some((i, turns)), false);
+        q565::encode_rotated_into(w, h, &self.scratch_px, angle_tenths, &mut self.scratch_rot, out);
+        (self.shown, self.over_changed) = (Some((i, angle_tenths)), false);
         true
     }
 }
@@ -585,6 +579,23 @@ mod tests {
     }
 
     #[test]
+    fn precise_rotation_composes_overlay_first_and_refreshes_a_still_loop() {
+        let mut b = Backdrop::default();
+        two_frames(&mut b);
+        b.page_frame(&png(2, 1, png::ColorType::Rgba, &[0, 0, 255, 255, 0, 0, 0, 0]), 2, 1).unwrap();
+        let mut out = Vec::new();
+        assert!(b.next_rotated_into(Duration::ZERO, 376, &mut out));
+        let (w, h, px) = q565::decode(&out).unwrap();
+        assert_eq!((w, h), (2, 1));
+        // Both pixels blend the blue overlay with the red background.
+        assert!(px.iter().all(|p| p & 31 != 0 && p >> 11 != 0 && p & 0x07e0 == 0));
+        assert!(!b.next_rotated_into(Duration::ZERO, 376, &mut out));
+        assert!(b.next_rotated_into(Duration::ZERO, 377, &mut out));
+        assert!(b.next_rotated_into(Duration::ZERO, 0, &mut out));
+        assert_eq!(q565::decode(&out).unwrap().2, vec![0x001f, 0xf800]);
+    }
+
+    #[test]
     fn empty_overlay_bypasses_decode_and_still_rotates_when_turned() {
         let mut b = Backdrop::default();
         two_frames(&mut b);
@@ -594,14 +605,14 @@ mod tests {
 
         let mut out = Vec::new();
         b.scratch_px.clear();
-        assert!(b.next_turned_into(Duration::ZERO, 0, &mut out));
+        assert!(b.next_rotated_into(Duration::ZERO, 0, &mut out));
         let expected_q565 = q565::encode(2, 1, &[0xf800, 0xf800]);
         assert_eq!(out, expected_q565);
         // Bypass did not decode into scratch_px.
         assert!(b.scratch_px.is_empty());
 
         // Rotating with an empty overlay still decodes and produces the rotated dimensions.
-        assert!(b.next_turned_into(Duration::ZERO, 1, &mut out));
+        assert!(b.next_rotated_into(Duration::ZERO, 900, &mut out));
         assert_eq!(b.scratch_px.len(), 2);
         assert_eq!(q565::decode(&out), Some((1, 2, vec![0xf800, 0xf800])));
     }

@@ -99,8 +99,11 @@ mode = "web"                  # liquid | frames (POST /v1/lcd/frame) | web
 url = "http://127.0.0.1:30640/"  # web mode appends ?kraken=1
 fps = 10                      # max frames per second in web mode
 brightness = 100
-orientation = 0
+orientation = 0               # clockwise degrees, 0 to 359.9 in steps of 0.1
+# autostart = true            # Kraken Z3 on Windows only: show the page when the service starts
 ```
+
+For a cooler mounted at an angle, you can set `orientation = 37.6`. Web pages and frames from the API use the exact angle. The built-in liquid temperature screen uses the nearest 90° preset. Before downgrading to an older version, save a 0°, 90°, 180° or 270° preset in web or frames mode for each profile that uses a custom angle, and turn off **Start with the PC** (`autostart`), which versions before 0.6.3-beta.16 refuse.
 
 `camless import-cam` generates a config from CAM's files in `%APPDATA%\NZXT CAM\DataStorage\latest\user` (curves, fan nicknames, lighting and LCD mode). On Linux, pass a copy of that folder from Windows.
 
@@ -147,6 +150,7 @@ camless run [config]         apply config and run curves (--verbose, --demo, --f
 camless lcd liquid           restore the LCD's built-in liquid temperature screen
 camless lcd test [seconds]   stream a test pattern to the LCD (default 20 s)
 camless lcd page URL         render a web page at LCD size and save a PNG (-o FILE, --for SECONDS)
+camless lcd page URL --z3    preview the 320x320 Z3 palette in a PNG without sending anything to the LCD
 ```
 
 `camless run --demo` runs with a simulated cooler and hub without touching any USB device.

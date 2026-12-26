@@ -48,15 +48,19 @@ These NZXT devices have been tested on real hardware ([hardware/verified.toml](h
 | Control Hub (H9 Flow RGB+) | `1e71:2022` | fans, lighting | [@kleju13](https://github.com/kleju13) |
 | Kraken 2023 (Kraken Base) | `1e71:300e` | pump, fans, LCD (fw 2.0.0) | [@dominixik](https://github.com/dominixik), [@Gold13821](https://github.com/Gold13821) |
 | Kraken Elite 2023 | `1e71:300c` | pump, fans, LCD (fw 2.1.0) | [@djinn2526](https://github.com/djinn2526) |
-| Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump, fans, RGB header, built-in LCD (fw 5.11.0) | [@johngagefaulkner](https://github.com/johngagefaulkner) |
+| Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump, fans, RGB header, built-in LCD, web page on Windows (experimental) (fw 5.11.0) | [@johngagefaulkner](https://github.com/johngagefaulkner), [@jacobmoses10](https://github.com/jacobmoses10) |
+| RGB & Fan Controller (3+6 ch) | `1e71:2019` | fans, lighting (fw 1.7.0) | [@ssx13337-ux](https://github.com/ssx13337-ux) |
 | RGB & Fan Controller (3+6 ch) | `1e71:2020` | fans, lighting (fw 1.7.0) | Reddit user, [@Gold13821](https://github.com/Gold13821) |
+| RGB Controller (H5 Flow) | `1e71:2012` | F140 and F120 lighting (fw 1.5.0) | [@jacobmoses10](https://github.com/jacobmoses10) |
 | RGB Controller (2023) | `1e71:2021` | lighting (fw 1.5.0) | Reddit user |
 | RGB & Fan Controller | `1e71:2010` | fans, lighting (fw 1.13.0, Linux) | [@megafof](https://github.com/megafof) |
 | Smart Device V2 (H510 Elite) | `1e71:200f` | lighting (fw 1.13.0) | [@huHUder-de](https://github.com/huHUder-de) |
 | HUE 2 Ambient | `1e71:2002` | lighting (fw 2.6.0, no ambient mode) | [@Gold13821](https://github.com/Gold13821) |
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting, 4 RGB headers (fw 1.1.0) | [@Izzlidat](https://github.com/Izzlidat) |
+| NZXT N7 Z390 (USB controller) | `1e71:2005` | fans, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
+| Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump, fans, lighting (fw 6.2); lighting (fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
 
-camless also includes unverified and experimental drivers for older Krakens (X3, X2, M22, Asetek X31/X41/X61), Kraken Plus 2024, Smart Device V1/V2, Grid+ V3, HUE 2, third-party hubs (Lian Li, Corsair, HYTE, Nollie, Asiahorse, iBUYPOWER), Linux motherboard fan headers and GPU fans. See the **[full device list](docs/devices.md)** for every USB ID and caveat.
+camless also includes unverified and experimental drivers for older Krakens (X3, M22, Asetek X31/X41/X61), Kraken Plus 2024, Smart Device V1/V2, Grid+ V3, HUE 2, third-party hubs (Lian Li, Corsair, HYTE, Nollie, Asiahorse, iBUYPOWER), Linux motherboard fan headers and GPU fans. See the **[full device list](docs/devices.md)** for every USB ID and caveat.
 
 If the app marks your hardware as *Unverified* or *Experimental*, use *It works* or *Something is wrong* in the sidebar to file a pre-filled report. For unsupported NZXT devices, use *Settings → Devices → Create report*, or see [CONTRIBUTING.md](CONTRIBUTING.md) to add a driver.
 
@@ -101,7 +105,7 @@ Linux runs the same drivers via hidraw and usbfs without root. Differences from 
 
 ## Not done yet
 
-- NZXT H1 V2, HUE 2 Motherboard and lighting on 3+6 channel RGB & Fan Controllers (`2011`, `2019`, `201f`).
+- NZXT H1 V2, HUE 2 Motherboard and lighting on 3+6 channel RGB & Fan Controllers (`2011`, `201f`).
 - Frame rate capture on Linux.
 - Lian Li wireless controllers, multi-effect lighting on third-party hubs and hardware verification of experimental drivers.
 

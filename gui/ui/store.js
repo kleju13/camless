@@ -263,6 +263,13 @@
   const devices = () => (st.status && st.status.devices) || [];
   const device = (id) => devices().find((d) => d.id === id) || null;
   const devOf = (channel) => String(channel).split('/')[0];
+  /* The board a fan chip is on, when camless drives that board over USB too, as the N7
+     Z390: the chip is `NZXT N7 Z390 (IT8625E)`, and the page shows the two as one. */
+  function hostOf(id) {
+    const d = /^motherboard/.test(id) ? device(id) : null;
+    const board = d && d.name.replace(/ \([^()]*\)$/, '');
+    return (board && board !== d.name && devices().find((x) => x.name === board)) || null;
+  }
 
   /* ------------------------------------------------------------------ fans */
 
@@ -285,7 +292,10 @@
   const fanCfg = (id) => ((st.config && st.config.fan) || []).find((f) => f.channel === id) || null;
   function fanName(id) {
     const c = fanCfg(id), f = fan(id);
-    return (c && c.name) || (f && f.hw && f.hw.name.trim()) || id.split('/')[1] || id;
+    const own = f && f.hw && f.hw.name.trim();
+    // The chip numbers its readings its own way, so its Fan 1 is not the board's Fan 1.
+    const reading = own && /^Fan (\d+)$/.exec(own);
+    return (c && c.name) || (reading && hostOf(f.dev) ? `Board sensor ${reading[1]}` : own) || id.split('/')[1] || id;
   }
   const fanValue = (id) => (st.status && st.status.fans.find((f) => f.channel === id)) || null;
   const curveValue = (name) => (st.status && st.status.curves.find((c) => c.name === name)) || null;
@@ -525,8 +535,17 @@
     edit((c) => { if (v === 100) delete c.light_brightness; else c.light_brightness = v; }, { what: 'lighting' });
   }
   const SPEED_MULT = { slowest: 0.35, slower: 0.6, normal: 1, faster: 1.6, fastest: 2.4 };
-  // Whether the service can dim a mode: only one whose colors it sends (Effect::takes_colors).
-  const takesBrightness = (mode) => EFFECTS[effectKey(mode)].colors[1] > 0;
+  // Seconds for one lap of Water Cooler's bright spot on a Kraken X2.
+  const X2_COOLER_LAP = { slowest: 5, slower: 4, normal: 3, faster: 2, fastest: 1 };
+  // What an effect takes on one light: what EFFECTS says, less what the device does not
+  // do there. A Kraken X2 has its own colors for Water Cooler and turns Tai Chi one way.
+  function effectOn(id, mode) {
+    const k = effectKey(mode), E = EFFECTS[k], hw = (lights().find((l) => l.id === id) || {}).hw || {};
+    const own = (hw.own_colors || []).includes(k), oneWay = (hw.one_way || []).includes(k);
+    return own || oneWay ? { ...E, colors: own ? [0, 0] : E.colors, dir: E.dir && !oneWay } : E;
+  }
+  // Whether the service can dim a mode on a light: only one whose colors it sends.
+  const takesBrightness = (id, mode) => effectOn(id, mode).colors[1] > 0;
   // Accepts CAM's PascalCase names too, as the daemon does.
   function effectKey(mode) {
     const k = String(mode || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
@@ -600,17 +619,20 @@
   function renderLight(light, t, n = 24) {
     const out = new Array(n);
     const mode = light ? effectKey(light.mode) : 'off';
+    const E = effectOn(light && light.channel, mode);
     const cols = ((light && light.colors) || []).map(hexToRgb);
     const c0 = cols[0] || [255, 255, 255];
     const c1 = cols[1] || [0, 0, 0];
     const s = t * (SPEED_MULT[(light && light.speed) || 'normal'] || 1);
-    const dir = light && light.backward ? -1 : 1;
+    // A Kraken X2 runs Spectrum Wave the other way round than drawn here (#122).
+    const turned = mode === 'spectrum-wave' && /^kraken-x2\b/.test(light.channel);
+    const dir = (E.dir && light.backward ? -1 : 1) * (turned ? -1 : 1);
     const k = Math.max(1, cols.length);
     const pick = (i) => cols[((i % k) + k) % k] || c0;
     // The service sends the colors at the channel's brightness, times that of every
     // light. The rainbows make their own colors on the device, so they stay at full
     // there and here.
-    const dim = takesBrightness(mode) ? clamp(((light.brightness ?? 100) / 100) * (allBrightness() / 100), 0, 1) : 1;
+    const dim = E.colors[1] > 0 ? clamp(((light.brightness ?? 100) / 100) * (allBrightness() / 100), 0, 1) : 1;
     for (let i = 0; i < n; i++) {
       let c;
       const u = i / n;
@@ -618,7 +640,9 @@
         case 'off': c = [0, 0, 0]; break;
         case 'fixed': c = c0; break;
         case 'fading': { const p = s / 3, idx = Math.floor(p); c = mix(pick(idx), pick(idx + 1), smoothstep(0.55, 1, p - idx)); break; }
-        case 'spectrum-wave': c = hsl(s * 36 + u * 40 * dir); break;
+        // On one LED the direction is the order of the colors: the logo of a Kraken X2
+        // goes red, blue, green, and red, green, blue in reverse.
+        case 'spectrum-wave': c = hsl(turned && n === 1 ? s * 36 * dir : s * 36 + u * 40 * dir); break;
         case 'covering-marquee': {
           const pos = Math.floor(s * 9), lap = Math.floor(pos / n), head = pos % n;
           const idx = dir > 0 ? i : n - 1 - i;
@@ -632,7 +656,18 @@
         case 'super-rainbow': c = hsl(u * 720 + dir * s * 170); break;
         case 'rainbow-pulse': c = scale(hsl(u * 360 + s * 20), 0.08 + 0.92 * (0.5 - 0.5 * Math.cos(s * 2.2))); break;
         case 'tai-chi': c = mix(c0, c1, smoothstep(-0.35, 0.35, Math.sin(u * Math.PI * 2 + dir * s * 1.7))); break;
-        case 'water-cooler': { const seg = n / 3, d = (((-i + s * 7) % seg) + seg) % seg; c = mix(scale(c0, 0.55), c1, Math.exp(-d * 0.9)); break; }
+        case 'water-cooler': {
+          // A Kraken X2 has its own colors for it: blue above red, dim but for a bright
+          // spot that goes round counterclockwise, in the time its owner measured (#122).
+          if (!E.colors[1]) {
+            const at = (i + 0.5) / n, d = (at + t / (X2_COOLER_LAP[light.speed] || X2_COOLER_LAP.normal)) % 1, off = Math.min(d, 1 - d) * 8;
+            c = scale(at < 0.25 || at > 0.75 ? [0, 70, 255] : [255, 16, 24], 0.3 + 0.7 * Math.exp(-off * off / 2));
+            break;
+          }
+          const seg = n / 3, d = (((-i + s * 7) % seg) + seg) % seg;
+          c = mix(scale(c0, 0.55), c1, Math.exp(-d * 0.9));
+          break;
+        }
         default: c = c0;
       }
       out[i] = dim === 1 ? c : scale(c, dim);
@@ -644,7 +679,7 @@
     if (!light || light.unmanaged) return 'Not set by camless';
     const k = effectKey(light.mode);
     if (k === 'off') return 'Off';
-    const dim = takesBrightness(k) && light.brightness != null && light.brightness !== 100 ? `, ${light.brightness}% brightness` : '';
+    const dim = takesBrightness(light.channel, k) && light.brightness != null && light.brightness !== 100 ? `, ${light.brightness}% brightness` : '';
     if (k === 'fixed') return `Fixed #${(light.colors || [])[0] || ''}${dim}`;
     return EFFECTS[k].label + (light.speed && light.speed !== 'normal' ? `, ${light.speed}` : '') + dim;
   }
@@ -757,10 +792,10 @@
     util: { clamp, lerp, clone, same, smoothstep },
     curveMath: { dutyAt, dutyAtExact, normalize, dragPoint, addPoint, removePoint, safetyFloor },
     UNIT, sensors, sensor, value, unitOf, isLiquid, sourceLabel, range, presets,
-    devices, device, devOf,
+    devices, device, devOf, hostOf,
     curves, curve, fans, fan, fanCfg, fanName, fanValue, curveValue, users, defaultSensor, preset,
     ensureFan, tidyFans, setPreset, setSource, setCurveSensor, fork, useCurve, renameCurve, newCurve, deleteCurve, uniqueCurveName, carryMemo,
-    EFFECTS, SPEEDS, effectKey, takesBrightness, allBrightness, setAllBrightness, lights, lightCfg, lightOf, lightName, editLight, leaveLight, setLightName, renderLight, describeLight,
+    EFFECTS, SPEEDS, effectKey, effectOn, takesBrightness, allBrightness, setAllBrightness, lights, lightCfg, lightOf, lightName, editLight, leaveLight, setLightName, renderLight, describeLight,
     color: { hexToRgb, mix, scale, hsl, css },
     screens, lcdOf, editLcd,
     cfg,

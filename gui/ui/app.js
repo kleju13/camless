@@ -14,7 +14,7 @@
   const listText = (xs) => (xs.length < 2 ? xs[0] || '' : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
   const usbId = (u) => `${u.vid.toString(16).padStart(4, '0')}:${u.pid.toString(16).padStart(4, '0')}`;
   const failsafe = () => (S.config ? S.config.failsafe_duty : 70);
-  const devName = (id) => { const d = S.device(id); return d ? d.name : id; };
+  const devName = (id) => { const d = S.hostOf(id) || S.device(id); return d ? d.name : id; };
   const hasSetup = (c) => !!c && ['curve', 'fan', 'light', 'lcd'].some((k) => (c[k] || []).length);
   const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
   // On Linux the service runs as the user, with the devices through udev rules, so
@@ -144,7 +144,8 @@
 
   /* The devices camless drives that hardware/verified.toml does not list. The sidebar
      asks how they work until the person says they submitted a report about this setup. */
-  const unverified = () => S.devices().filter((d) => !d.verified);
+  // A fan chip shown as part of its board goes by the board.
+  const unverified = () => S.devices().filter((d) => !d.verified && !S.hostOf(d.id));
   // Experimental: unverified, and no other app drives it the way camless does, or the
   // one it follows calls its own support experimental.
   const verifyTitle = (list) => (list.some((d) => d.experimental) ? 'Experimental hardware' : 'Unverified hardware');
@@ -278,8 +279,8 @@
 
   // A header the last scan ran and no speed reading followed: the service leaves it to the BIOS.
   const unfollowed = (hw) => !!(hw && hw.needs_scan && hw.scan && !hw.scan.moved);
-  // Such a header has no card, unless it still has a curve from before: its card is where that is taken off.
-  const cardless = (f) => unfollowed(f.hw) && !(S.fanCfg(f.id) || {}).curve;
+  // Keep the card while a curve is assigned so it can be removed even if the fan goes away.
+  const cardless = (f) => (f.hw?.read_only || unfollowed(f.hw)) && !S.fanCfg(f.id)?.curve;
   const boards = () => S.devices().filter((d) => d.connected && d.fans.some((f) => f.needs_scan || f.read_only) && /^motherboard/.test(d.id));
   const scanOf = (id) => { const x = S.status && S.status.header_scan; return x && x.device === id ? x : null; };
   // Two phases of six seconds a header, as the service holds them.
@@ -412,9 +413,9 @@
     if (!S.server) return 'loading';
     return JSON.stringify([
       !!S.config,
-      S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames)]),
+      S.devices().map((d) => [d.id, d.connected, !!d.lcd, !!(d.lcd && d.lcd.frames), !!d.z3_web]),
       // A scan's verdict changes what a header's card says, and whether it has one.
-      S.fans().map((f) => f.id + (f.hw && f.hw.connected === false && !S.fanCfg(f.id) ? '-' : '') + (f.hw && f.hw.scan ? '+' : '') + (cardless(f) ? '~' : '')),
+      S.fans().map((f) => [f.id, f.hw?.connected === false && !S.fanCfg(f.id)?.curve, !!f.hw?.scan, !!f.hw?.read_only, cardless(f)]),
       hiddenFans(),
       S.lights().map((l) => l.id),
       S.screens().map((s) => s.id),
@@ -673,6 +674,15 @@
     }
     if (S.st.saveError) out.push({ kind: 'error', html: `<b>The last change was not saved.</b><span class="cam-err">${esc(S.st.saveError)}</span>` });
     const status = S.status;
+    if (sv.service_busy === 'testing LCD') {
+      out.push({ kind: 'info', html: '<b>Testing the Kraken Z3 display.</b> Watch for a still image, then the liquid temperature.' });
+      return out;
+    }
+    if (sv.service_busy === 'capturing') {
+      out.push({ kind: 'info', html: `<b>Kraken Z3 capture</b> ${esc(sv.capture.message)}`,
+        button: sv.capture.can_finish ? { label: 'Finish capture', onClick: () => act('capture/stop', {}) } : null });
+      return out;
+    }
     if (!status) {
       const apiOff = S.config && S.config.api && S.config.api.enabled === false;
       if (sv.service_busy) out.push({ kind: 'info', html: `<b>${cap(sv.service_busy)} the camless service…</b>${linux() ? '' : ' If Windows asks for administrator rights, answer Yes for CPU temperature.'}` });
@@ -980,6 +990,8 @@
     white: { frame: '#dfe0e4', pad: '#f2f3f5', well: '#1d1f24', blade: '#e9ebef', hub: '#cfd1d6' },
   };
 
+  // The most a Hue 2 controller names on one channel.
+  const MOST_ON_CHANNEL = 6;
   // F360 RGB Core is three F120 RGB Core, F280 RGB two F140 RGB, and so on. A channel
   // with fans counts as fans; one with only strips, underglow or a cable comb as strips.
   function guessFan(lightId) {
@@ -1005,12 +1017,21 @@
       model = m[2] ? m[2].toLowerCase() : 'rgb';
       other = true;
     }
-    if (model) return Object.assign({ model, size, count: clamp(count, 1, 3) }, series && !other ? { series } : {});
-    return strips ? { model: 'strip', count: clamp(strips, 1, 3) } : null;
+    if (model) return Object.assign({ model, size, count: clamp(count, 1, MOST_ON_CHANNEL) }, series && !other ? { series } : {});
+    return strips ? { model: 'strip', count: clamp(strips, 1, MOST_ON_CHANNEL) } : null;
+  }
+  // What was picked by hand for a channel. Up to 0.6.3-beta.11 the window counted to
+  // three, so a three saved then gives way where the device reports more of the same.
+  // A pick saved since says how far it could count, in `of`.
+  function ownPick(lightId, guess = guessFan(lightId)) {
+    const mine = (K.prefs.fans || {})[lightId];
+    if (!mine || mine.of || mine.count !== 3 || !guess || guess.count <= 3) return mine;
+    if (['model', 'size'].some((k) => k in guess && mine[k] !== guess[k])) return mine;
+    return { ...mine, count: guess.count };
   }
   function fanSpec(lightId) {
     const guess = guessFan(lightId);
-    const { series, ...f } = Object.assign({ model: 'rgb', size: 120, color: 'black', count: 1 }, guess, (K.prefs.fans || {})[lightId]);
+    const { series, of, ...f } = Object.assign({ model: 'rgb', size: 120, color: 'black', count: 1 }, guess, ownPick(lightId, guess));
     // The reported fans' own name, while what is set matches them.
     return guess && guess.series && f.model === guess.model && f.size === guess.size ? Object.assign(f, { series: guess.series }) : f;
   }
@@ -1018,7 +1039,9 @@
   // One fan's name, as on the box: F140 RGB, AER RGB 2.
   const fanShortName = (f) => (f.model === 'strip' ? 'LED strip' : f.model === 'plain' ? `${f.size} mm fan without RGB` : f.series || `F${f.size} ${fanModel(f).label}`);
   const fanModelName = (f) => (f.series ? `${f.series} ${f.size} mm` : fanShortName(f));
-  const fanText = (lightId, withColor = true) => { const f = fanSpec(lightId); return `${f.count > 1 ? f.count + ' × ' : ''}${fanModelName(f)}${withColor && f.model !== 'strip' ? ', ' + f.color : ''}`; };
+  // The device named what is on its other channels and nothing here, and nobody said otherwise.
+  const nothingOn = (lightId) => !(K.prefs.fans || {})[lightId] && !likelyStrip(lightId) && !!S.lights().find((x) => x.id === lightId)?.hw?.empty;
+  const fanText = (lightId, withColor = true) => { if (nothingOn(lightId)) return 'Nothing detected'; const f = fanSpec(lightId); return `${f.count > 1 ? f.count + ' × ' : ''}${fanModelName(f)}${withColor && f.model !== 'strip' ? ', ' + f.color : ''}`; };
   const isStrip = (lightId) => fanSpec(lightId).model === 'strip';
   const reported = (lightId) => { const l = S.lights().find((x) => x.id === lightId); return ((l && l.hw && l.hw.accessories) || []).filter((a) => a !== 'simulated'); };
   // A Smart Device V2 that did not say what is on LED 1. In NZXT's cases that is
@@ -1026,19 +1049,28 @@
   // but not always (an H510 Elite with fans there, liquidctl #338), so camless asks.
   const likelyStrip = (lightId) => /^smart-device-v2(#\d+)?\/led1$/.test(lightId) && !reported(lightId).length;
   // Where the Plugged in row's answer comes from.
-  const fanSource = (lightId) => ((K.prefs.fans || {})[lightId] ? ' · set by you' : guessFan(lightId) ? '' : ' · not read from the device');
+  const fanSource = (lightId) => ((K.prefs.fans || {})[lightId] ? ' · set by you' : guessFan(lightId) || nothingOn(lightId) ? '' : ' · not read from the device');
 
   // The light channel a fan's LEDs are on: led2 for fan2, the RGB header for a cooler's
   // fans. Not a channel with a strip: on a Smart Device V2 the case's strip is on led1.
   function lightForFan(fanId) {
     const f = S.fan(fanId);
     if (!f || !f.device || f.pump) return null;
-    const lights = f.device.lights.filter((l) => l.id !== 'ring').map((l) => `${f.dev}/${l.id}`);
+    // The Z390 has three independent LED headers and six USB fan channels.
+    if (f.dev.split('#')[0] === 'nzxt-n7-z390') return null;
+    const lights = f.device.lights.map((l) => `${f.dev}/${l.id}`).filter((l) => !onHead(l));
     const num = (s) => (/(\d+)$/.exec(s) || [])[1];
     const n = num(fanId.split('/')[1]);
     const id = (n && lights.find((x) => num(x) === n)) || (lights.length === 1 ? lights[0] : null);
+    // An empty fan port next to a channel that names its fans: those get their speed
+    // elsewhere, such as a cooler's fans on the pump (#126).
+    if (id && f.hw && f.hw.connected === false && reported(id).length) return null;
     return id && !isStrip(id) ? id : null;
   }
+  // RGB fans the device names on a channel, whichever port turns them.
+  const namesFans = (lightId) => reported(lightId).length > 0 && !isStrip(lightId);
+  // The speed of the fans on a channel; a usual one where no port is known to be theirs.
+  const lightRpm = (lightId, fanId) => (fanId ? rpmOf(fanId) : namesFans(lightId) ? 600 : 0);
 
   const dim = (leds, k) => leds.map((c) => [c[0] * k, c[1] * k, c[2] * k]);
   function mean(leds) {
@@ -1146,11 +1178,27 @@
   }
 
   const rpmOf = (fanId) => { const f = S.fan(fanId); return (f && f.hw && f.hw.rpm) || 0; };
+  // A cooler without a screen that lights NZXT's logo, most with a ring of LEDs around
+  // it: the Kraken X2, M22 and X3, and the Asetek ones before them.
+  function logoCooler(dev) {
+    const d = S.device(dev), has = (id) => d.lights.some((l) => l.id === id);
+    return !!d && !d.lcd && has('logo') && (has('ring') || d.fans.some((f) => f.pump));
+  }
+  // A light in the cooler's head itself, not on something plugged in.
+  const onHead = (id) => { const [dev, ch] = id.split('/'); return ch === 'ring' || (ch === 'logo' && logoCooler(dev)); };
+  function logoHeadOpts(dev, time, o = {}) {
+    const ring = S.lights().find((l) => l.id === `${dev}/ring`);
+    return Object.assign({
+      leds: ring ? S.renderLight(S.lightOf(ring.id), time, ring.leds) : null,
+      logo: S.renderLight(S.lightOf(`${dev}/logo`), time, 1)[0], font: FONT,
+    }, o);
+  }
   const ringOf = (dev, time) => (S.lights().some((l) => l.id === `${dev}/ring`) ? S.renderLight(S.lightOf(`${dev}/ring`), time, 24) : null);
   function headOpts(dev, time, o = {}) {
     const liquid = S.value(`${dev}.liquid`), d = S.device(dev);
-    // A screen without streamed pictures keeps its own display, whatever the config says.
-    const own = !d || !d.lcd ? { mode: 'liquid', brightness: 100 } : d.lcd.frames === false ? { ...S.lcdOf(dev), mode: 'liquid' } : S.lcdOf(dev);
+    // A saved Z3 URL alone never starts a display session.
+    const showing = d?.z3_web && ['preview', 'live'].includes(d.z3_web.stage) && d.z3_web.images;
+    const own = !d || !d.lcd ? { mode: 'liquid', brightness: 100 } : d.lcd.frames === false && !showing ? { ...S.lcdOf(dev), mode: 'liquid' } : S.lcdOf(dev);
     // The service dims a screen it sets with every light, by the global brightness. One
     // without an entry in the config it leaves alone.
     const managed = ((S.config && S.config.lcd) || []).some((l) => l.device === dev);
@@ -1297,7 +1345,7 @@
 
     function subText(f) {
       const parts = [];
-      if (lightId) parts.push(fanText(lightId, false));
+      if (lightId && !nothingOn(lightId)) parts.push(fanText(lightId, false));
       if (f.minDuty) parts.push(f.hw?.gpu_control ? `Manual minimum ${f.minDuty}%, 0% returns control to the card` : `Never below ${f.minDuty}%`);
       if (f.hw && f.hw.connected === false) parts.push('No fan detected');
       if (headerText(f.hw)) parts.push(headerText(f.hw));
@@ -1351,7 +1399,11 @@
       if (p === 'none' && f.hw?.gpu_control) off.textContent = 'The card controls this fan. Pick a preset to control it.';
       // A preset does nothing on a header no scan has seen a fan follow, so the card does not ask for one.
       else if (p === 'none' && f.hw?.needs_scan && !f.hw.scan) off.innerHTML = 'camless sets a header only after a scan saw a fan follow it. <button type="button" class="cam-link" data-a="scan">Scan the headers</button>';
-      else if (p === 'none') off.innerHTML = 'Not managed by camless: the device keeps its last setting. Pick a preset to control it.';
+      // A cooler whose channels share their temperatures: camless stores nothing on it until one has a preset.
+      else if (p === 'none' && f.hw?.resets_others) off.innerHTML = S.fans().some((x) => x.dev === f.dev && x.id !== id && x.hw?.resets_others && S.preset(x.id) !== 'none')
+        ? '<b class="lead">Running a default curve</b>The cooler needs its pump and fans on the same temperatures, so this one got a default curve with the other\'s preset. Pick a preset above to give it its own.'
+        : '<b class="lead">Running the cooler\'s own curves</b>Pick a preset above to control it with camless. That replaces the curves on the pump and the fans, for as long as the cooler has power.';
+      else if (p === 'none') off.innerHTML = '<b class="lead">Not managed by camless</b>The device keeps its last setting. Pick a preset above to control it.';
       else if (p === 'advanced') off.innerHTML = `Follows <b>${esc(c.name)}</b>, a ${c.kind} curve: ${esc(describeCurve(c))}. <button type="button" class="cam-link" data-a="edit">Edit curve</button>`;
       if (shown) {
         const sensor = c.kind === 'graph' ? c.sensor : S.defaultSensor(id);
@@ -1533,6 +1585,16 @@
 
   // Channels with no fan that were opened anyway, for as long as the window is open.
   const setUpAnyway = new Set();
+  // Readings of a board's fan chip that showed a speed, for as long as the window is open.
+  const sensorsSeen = new Set();
+  // Next to the board's own fans, a sensor of its chip with nothing on it is noise; one
+  // that stopped is not.
+  function quietSensor(fanId) {
+    const f = S.fan(fanId);
+    if (!f || !S.hostOf(f.dev)) return false;
+    if (f.hw && f.hw.rpm) sensorsSeen.add(fanId);
+    return !sensorsSeen.has(fanId);
+  }
 
   function cooling(host) {
     const head = K.pageHead(host, 'Cooling', S.config ? profileControls() : null);
@@ -1542,18 +1604,20 @@
     if (!fans.length) {
       emptyState(host, S.status ? 'camless found no cooler or fan controller it supports.' : 'Fans and pumps show up here once the camless service runs.');
     }
-    const devs = [...new Set(fans.map((f) => f.dev))];
+    // A board's fan chip is in the section of the board camless drives over USB.
+    const sectionOf = (dev) => S.hostOf(dev)?.id || dev;
+    const devs = [...new Set(fans.map((f) => sectionOf(f.dev)))];
     for (const dev of devs) {
       const s = K.section(host, devName(dev));
       s.classList.add('cam-dev');
       s.firstElementChild.insertBefore(deviceStatus(dev, true), s.querySelector('header .grow'));
       const grid = h('<div class="cam-grid2 collapse"></div>');
       const idle = [], readOnly = [], hidden = [];
-      for (const f of fans.filter((x) => x.dev === dev)) {
+      for (const f of fans.filter((x) => sectionOf(x.dev) === dev)) {
         // A header camless only reads, or one no fan followed in the scan, takes no curve, so it gets no card.
-        if (f.hw && (f.hw.read_only || cardless(f))) readOnly.push(f);
+        if (cardless(f)) readOnly.push(f);
         else if (hiddenFans().includes(f.id)) hidden.push(f);
-        else if (f.hw && f.hw.connected === false && !setUpAnyway.has(f.id)) idle.push(f);
+        else if (f.hw?.connected === false && !S.fanCfg(f.id)?.curve && !setUpAnyway.has(f.id)) idle.push(f);
         else grid.appendChild(coolingCard(f.id));
       }
       s.appendChild(grid);
@@ -1566,8 +1630,10 @@
           const upd = () => {
             const x = S.fan(f.id), rpm = x && x.hw ? x.hw.rpm : null;
             // An empty header reads no speed; a pump that takes its speed over USB reads one and follows nothing.
-            r.lastElementChild.textContent = left ? (rpm ? `${K.rpm(rpm)} RPM, run by the BIOS` : 'no fan found')
+            r.lastElementChild.textContent = x?.hw?.connected === false ? 'no fan found'
+              : left ? (rpm ? `${K.rpm(rpm)} RPM, run by the BIOS` : 'no fan found')
               : rpm != null ? `${K.rpm(rpm)} RPM, speed only` : 'speed only';
+            r.hidden = quietSensor(f.id);
           };
           track(S.on('state', upd));
           upd();
@@ -1887,7 +1953,6 @@
     const l = S.lights().find((x) => x.id === id);
     return (l && l.hw && l.hw.name) || ch;
   }
-  const isRing = (id) => id.split('/')[1] === 'ring';
   // What a channel's tab can be named after: a reported or chosen strip or RGB fan.
   function pluggedName(id) {
     if (!guessFan(id) && !(K.prefs.fans || {})[id]) return null;
@@ -1919,7 +1984,7 @@
       render(body) {
         const rows = h('<div class="cam-rows cam-box"></div>');
         rows.appendChild(row('Name', 'Shown in camless only.', input({ value: S.lightName(id), placeholder: defaultLightLabel(id), label: 'Channel name', width: '200px', onChange: (v) => S.setLightName(id, v.trim()) })));
-        if (!isRing(id)) rows.appendChild(row('Plugged in', esc(fanText(id) + fanSource(id)), button('Change', { small: true, onClick: () => { K.closeOverlays(); fanDialog(id); } })));
+        if (!onHead(id)) rows.appendChild(row('Plugged in', esc(fanText(id) + fanSource(id)), button('Change', { small: true, onClick: () => { K.closeOverlays(); fanDialog(id); } })));
         body.appendChild(rows);
       },
       actions: [{ label: 'Done', primary: true }],
@@ -1931,7 +1996,7 @@
     const guess = guessFan(lightId);
     const acc = reported(lightId);
     const likely = !guess && likelyStrip(lightId);
-    const mine = (K.prefs.fans || {})[lightId];
+    const mine = ownPick(lightId, guess);
     // A choice made by hand stays over what the device says, until it is dropped here.
     // Color is not compared: no device reports it.
     const differs = !!(guess && mine && ['model', 'size', 'count'].some((k) => k in guess && mine[k] !== guess[k]));
@@ -1941,7 +2006,7 @@
       render(body) {
         const lead = likely
           ? 'The device didn’t say what is plugged in here, so camless shows a fan. In NZXT cases this channel usually has the case’s LED strip. If that is what you see, pick LED strip.'
-          : `${acc.length && !differs ? `The device reports ${esc(listText(acc))}. ` : ''}Pick what is plugged in, so the preview and effects match your case.${guess ? '' : ' camless could not tell from the device.'}`;
+          : `${acc.length && !differs ? `The device reports ${esc(listText(acc))}. ` : ''}Pick what is plugged in, so the preview and effects match your case.${guess ? '' : nothingOn(lightId) ? ' The device reports nothing on this channel.' : ' camless could not tell from the device.'}`;
         body.appendChild(h(`<p class="cam-hint cam-lead">${lead}</p>`));
         if (differs) {
           const p = h('<p class="cam-hint cam-lead cam-fanreport"></p>');
@@ -1977,7 +2042,7 @@
         const rSize = row('Size', null, choice({ options: [{ value: 120, label: '120 mm' }, { value: 140, label: '140 mm' }], value: pick.size, label: 'Fan size', onChange: (v) => { pick = Object.assign({}, pick, { size: v }); paint(); } }));
         const rColor = row('Color', null, choice({ options: [{ value: 'black', label: 'Black' }, { value: 'white', label: 'White' }], value: pick.color, label: 'Fan color', onChange: (v) => { pick = Object.assign({}, pick, { color: v }); } }));
         opts.append(
-          row('How many', null, choice({ options: [1, 2, 3].map((n) => ({ value: n, label: String(n) })), value: pick.count, label: 'How many', onChange: (v) => { pick = Object.assign({}, pick, { count: v }); } })),
+          row('How many', null, choice({ options: Array.from({ length: MOST_ON_CHANNEL }, (_, i) => ({ value: i + 1, label: String(i + 1) })), value: pick.count, label: 'How many', onChange: (v) => { pick = Object.assign({}, pick, { count: v }); } })),
           rSize, rColor,
         );
         body.appendChild(opts);
@@ -2007,7 +2072,7 @@
           }
         }));
       },
-      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => { const { series, ...mine } = pick; K.setPref('fans', Object.assign({}, K.prefs.fans, { [lightId]: mine })); toast(`${lightLabel(lightId)}: ${fanText(lightId, false)}.`); } }],
+      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => { const { series, ...mine } = pick; K.setPref('fans', Object.assign({}, K.prefs.fans, { [lightId]: { ...mine, of: MOST_ON_CHANNEL } })); toast(`${lightLabel(lightId)}: ${fanText(lightId, false)}.`); } }],
     });
   }
 
@@ -2045,9 +2110,26 @@
 
   function drawLight(cv, id, time, angles, fanId) {
     if (!D.visible(cv)) return false;
-    if (isRing(id)) {
+    if (onHead(id) && logoCooler(S.devOf(id))) {
+      const o = logoHeadOpts(S.devOf(id), time, { shadowColor: 'rgba(0,0,0,.45)' });
+      D.paint(cv, o, (ctx, w, hh) => D.logoHead(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 10, o));
+      return true;
+    }
+    if (onHead(id)) {
       const o = headOpts(S.devOf(id), time, { leds: S.renderLight(S.lightOf(id), time, 24), shadowColor: 'rgba(0,0,0,.45)' });
       D.paint(cv, o, (ctx, w, hh) => D.head(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 10, o));
+      return true;
+    }
+    if (nothingOn(id)) {
+      D.paint(cv, ['nothing', K.prefs.theme], (ctx, w, hh) => {
+        const s = Math.min(w, hh) * 0.34;
+        ctx.strokeStyle = 'rgba(140,140,155,.55)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 6]);
+        D.roundRect(ctx, w / 2 - s, hh / 2 - s, s * 2, s * 2, s * 0.16);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      });
       return true;
     }
     const f = fanSpec(id);
@@ -2057,15 +2139,20 @@
       return true;
     }
     const resolvedFanId = fanId !== undefined ? fanId : ((S.fans().find((x) => lightForFan(x.id) === id) || {}).id || null);
-    const rpm = resolvedFanId ? rpmOf(resolvedFanId) : 0;
+    const rpm = lightRpm(id, resolvedFanId);
     const n = f.count;
     const all = fanLeds(id, f, time);
     const leds = Array.from({ length: n }, (_, i) => all(i));
     const at = angles.slice(0, n).map((a) => a || 0);
     D.paint(cv, [f, rpm, at, leds], (ctx, w, hh) => {
       if (n > 1) {
-        const r = Math.min(w / 2.4, hh / (2.3 * n + 0.1));
-        for (let i = 0; i < n; i++) drawFan(ctx, w / 2, hh / 2 + (i - (n - 1) / 2) * r * 2.3, r, at[i] || 0, leds[i], f, rpm / 1800);
+        // One column up to three, then two; an odd last one is in the middle.
+        const cols = n > 3 ? 2 : 1, lines = Math.ceil(n / cols);
+        const r = Math.min(w / (2.3 * cols + 0.1), hh / (2.3 * lines + 0.1));
+        for (let i = 0; i < n; i++) {
+          const line = Math.floor(i / cols), here = Math.min(cols, n - line * cols);
+          drawFan(ctx, w / 2 + ((i % cols) - (here - 1) / 2) * r * 2.3, hh / 2 + (line - (lines - 1) / 2) * r * 2.3, r, at[i] || 0, leds[i], f, rpm / 1800);
+        }
       } else {
         drawFan(ctx, w / 2, hh / 2, Math.min(w, hh) / 2.6, at[0] || 0, leds[0], f, rpm / 1500);
       }
@@ -2077,7 +2164,7 @@
     const el = h('<div class="cam-panel cam-light"><div class="cam-light-prev"><div class="cam-prev-box"><canvas role="img"></canvas><p></p></div></div><div class="cam-light-ctl cam-rows"></div></div>');
     const cv = el.querySelector('canvas'), cap1 = el.querySelector('.cam-light-prev p');
     const ctl = el.querySelector('.cam-light-ctl');
-    const ring = isRing(id);
+    const head = onHead(id);
     // A light that lists its modes takes only those; NZXT's Hue 2 lights take them all.
     const hw = (S.lights().find((x) => x.id === id) || {}).hw;
     const takes = (k) => !(hw && hw.modes && hw.modes.length) || hw.modes.includes(k);
@@ -2108,30 +2195,31 @@
     const rDir = row('Reverse direction', null, dir);
     ctl.append(rEffect, rColors, rBr, rSpeed, rDir);
     const l = S.lights().find((x) => x.id === id);
-    cap1.textContent = ring ? `${(l && l.leds) || 24} LEDs around the screen` : '';
+    const leds = (l && l.leds) || 24;
+    cap1.textContent = !head ? '' : id.endsWith('/logo') ? `${leds} LED${leds > 1 ? 's' : ''} behind the logo` : `${leds} LEDs around the ${logoCooler(S.devOf(id)) ? 'logo' : 'screen'}`;
 
     // The preview's label follows every edit, a new name or color included.
     function label() {
-      const x = S.lightOf(id), plain = !ring && fanSpec(id).model === 'plain';
-      cv.setAttribute('aria-label', `${lightLabel(id)}${ring ? '' : ', ' + fanText(id)}: ${plain ? 'no LEDs' : S.describeLight(x)}`);
+      const x = S.lightOf(id), plain = !head && fanSpec(id).model === 'plain';
+      cv.setAttribute('aria-label', `${lightLabel(id)}${head ? '' : ', ' + fanText(id)}: ${plain ? 'no LEDs' : S.describeLight(x)}`);
     }
     // What the light really gets: its own brightness times the global one.
     function brHint() {
       const all = S.allBrightness();
-      rBr.hint(!S.takesBrightness(S.effectKey(S.lightOf(id).mode))
+      rBr.hint(!S.takesBrightness(id, S.lightOf(id).mode)
         ? 'This effect makes its own colors on the device, so it runs at full brightness. camless cannot dim it yet.'
         : all < 100 ? globalHint(brightness(), all) : '');
     }
     function refresh() {
-      const x = S.lightOf(id), k = S.effectKey(x.mode), E = S.EFFECTS[k];
-      const plain = !ring && fanSpec(id).model === 'plain';
+      const x = S.lightOf(id), k = S.effectKey(x.mode), E = S.effectOn(id, k);
+      const plain = !head && fanSpec(id).model === 'plain';
       fx.set(x.unmanaged ? LEAVE : k);
       rEffect.hint(x.unmanaged ? 'camless leaves this channel as it is. Pick an effect to set it.' : '');
       rEffect.hidden = plain;
       rColors.hidden = plain || x.unmanaged || E.colors[1] === 0;
       rSpeed.hidden = plain || x.unmanaged || !E.speed;
       // The rainbows make their own colors on the device, and no known command dims them.
-      const dims = S.takesBrightness(k);
+      const dims = S.takesBrightness(id, k);
       rBr.hidden = plain || x.unmanaged || k === 'off';
       brIn.disabled = !dims;
       br.set(brightness());
@@ -2139,12 +2227,13 @@
       rDir.hidden = plain || x.unmanaged || !E.dir;
       sp.set(speedIx());
       dir.set(!!x.backward);
-      if (!ring) cap1.textContent = plain ? 'These fans have no LEDs, so this channel has nothing to light.' : fanText(id);
+      if (!head) cap1.textContent = plain ? 'These fans have no LEDs, so this channel has nothing to light.'
+        : nothingOn(id) ? 'Nothing detected on this channel. If something is plugged in, pick it in Channel settings.' : fanText(id);
       label();
       sw.paint();
     }
     // Only a change of effect rebuilds the controls, so a color picker stays open while it is dragged.
-    const findFanId = () => (ring ? null : ((S.fans().find((f) => lightForFan(f.id) === id) || {}).id || null));
+    const findFanId = () => (head ? null : ((S.fans().find((f) => lightForFan(f.id) === id) || {}).id || null));
     let fanId = findFanId();
     let drewOnce = false;
     let lastMode = null;
@@ -2159,13 +2248,14 @@
     lastMode = S.lightOf(id).unmanaged ? LEAVE : S.lightOf(id).mode;
     refresh();
     let time = 0;
-    const angles = [0, 0.7, 1.4];
+    const angles = Array.from({ length: MOST_ON_CHANNEL }, (_, i) => i * 0.7);
     track(S.on('frame', (dt) => {
       const active = document.hasFocus() && K.prefs.motion !== 'off';
       if (active) {
         time += dt;
-        if (fanId) {
-          const step = D.spin(rpmOf(fanId)) * dt * TAU;
+        const rpm = head ? 0 : lightRpm(id, fanId);
+        if (rpm) {
+          const step = D.spin(rpm) * dt * TAU;
           for (let i = 0; i < angles.length; i++) angles[i] += step;
         }
       } else if (drewOnce && dt > 0) {
@@ -2179,6 +2269,8 @@
   /* ------------------------------------------------------------------- LCD */
 
   const KRAKENDIAL = 'http://127.0.0.1:30640/';
+  // Match Lcd::builtin_turns. Switching modes leaves the precise angle saved.
+  const builtinAngle = (angle) => (Math.round(angle / 90) * 90) % 360;
   // The service's Local API when camless.toml sets none: camless_core::DEFAULT_API.
   const API_DEFAULT = { enabled: true, listen: '127.0.0.1:30641' };
 
@@ -2203,11 +2295,12 @@
   function drawHeadInstalled(cv, dev, time, o) {
     if (!D.visible(cv)) return;
     const opts = headOpts(dev, time, { shadow: o.shadow, shadowColor: 'rgba(0,0,0,.4)' });
-    D.paint(cv, [o.orientation, opts], (ctx, w, hh) => {
+    // With the picture upright, the fittings move opposite the display rotation.
+    // The Z series starts on the right, the other heads at the bottom (protocol.md).
+    const tubes = (dev.split('#')[0] === 'kraken-z3' ? 0 : 90) - o.orientation;
+    D.paint(cv, [tubes, opts], (ctx, w, hh) => {
       const r = Math.min(w, hh) / 2 / 1.42;
-      // With the picture held upright, the tubes are at the bottom at 0° and go the
-      // other way round from the picture's clockwise turn: see docs/protocol.md.
-      D.cached(ctx, `tubes|${r}|${o.orientation}`, w / 2, hh / 2, r * 1.45, (c, x, y) => drawTubes(c, x, y, r, 90 - o.orientation));
+      D.cached(ctx, `tubes|${r}|${tubes}`, w / 2, hh / 2, r * 1.45, (c, x, y) => drawTubes(c, x, y, r, tubes));
       D.head(ctx, w / 2, hh / 2, r, opts);
     });
   }
@@ -2215,8 +2308,91 @@
   // KrakenDial is made for the Kraken Elite's round 640 × 640 screen.
   function dialHint(dev) {
     const d = S.device(dev), lcd = d && d.lcd;
-    const fits = !lcd || (lcd.width === 640 && lcd.height === 640 && lcd.round);
+    const fits = !lcd || !!d.z3_web || (lcd.width === 640 && lcd.height === 640 && lcd.round);
     return ` <button type="button" class="cam-link" data-a="krakendial">KrakenDial</button> has ready-made faces.${fits ? '' : ' It is made for the Kraken Elite’s round 640 × 640 screen, so on this one it may not fit.'}`;
+  }
+
+  function z3PageControls(dev) {
+    let busy = false;
+    const state = () => S.device(dev)?.z3_web;
+    const limit = () => Math.min(15, S.lcdOf(dev).fps || 10);
+    const start = button('Preview on LCD', { small: true, onClick: () => run('preview') });
+    const live = button('Start live updates', { small: true, primary: true, onClick: () => run('live') });
+    const stop = button('Stop', { small: true, onClick: () => run('stop') });
+    const r = row('Web Integration', '', [start, live, stop]);
+    const auto = toggle({ checked: !!S.lcdOf(dev).autostart, label: 'Start with the PC', onChange: setAuto });
+    const rAuto = row('Start with the PC', '', auto);
+    async function setAuto(on) {
+      const page = S.lcdOf(dev).url;
+      if (on) {
+        auto.set(false);
+        const accepted = await confirmBox({
+          title: 'Show this page whenever the PC starts?',
+          text: 'camless will start live updates by itself when its service starts, and after sleep if the page was on. There is no preview then, so do this only if the page and cooling look right now.'
+            + '<br><br><b>Each start clears and reuses LCD slots</b>, and the page keeps sending images for as long as the PC is on. Flash wear is possible. A lower frame limit and a page without animation mean fewer writes.'
+            + '<br><br>If the cooler or the page fails, camless goes back to liquid temperature and waits for you.',
+          ok: 'Start with the PC',
+        });
+        if (!accepted) return;
+        if (page !== S.lcdOf(dev).url || state()?.stage !== 'live') { toast('The page or service changed. Start live updates first.'); return; }
+      }
+      S.editLcd(dev, (l) => { if (on) l.autostart = true; else delete l.autostart; });
+    }
+    async function run(action) {
+      if (busy) return;
+      const preview = action === 'preview';
+      const page = S.lcdOf(dev).url, rate = limit();
+      if (action !== 'stop') {
+        const accepted = await confirmBox({
+          title: preview ? 'Preview this page on your Kraken?' : 'Did the page and cooling look right?',
+          text: (preview
+            ? 'Quit NZXT CAM from the tray and keep the PC idle. Use a page you trust. Watch for up to two images, then liquid temperature after about five seconds. Check colors, orientation, pump and fans.'
+            : `Continue only if the page looked right, liquid temperature returned and cooling stayed normal. The limit is ${rate} fps. Closing the window keeps the page running until you press Stop or the service exits.`)
+            + '<br><br><b>camless automatically clears and reuses LCD slots as needed.</b> This can replace images left by CAM or a previous session. Images may remain on the cooler after you stop.'
+            + '<br><br>NZXT CAM used the same slot commands for Web Integration on the tested Z53. Flash wear is possible. Faster animation can mean more writes.',
+          ok: preview ? 'Preview on LCD' : 'Start live updates',
+        });
+        if (!accepted || busy) return;
+        if (page !== S.lcdOf(dev).url || page !== state()?.url || rate !== limit() || rate !== state()?.fps_limit || state()?.stage !== (preview ? 'idle' : 'ready')) {
+          toast('The page or service changed. Check the LCD settings first.');
+          return;
+        }
+      }
+      busy = true;
+      refresh();
+      try {
+        const confirmation = action === 'stop' ? { confirm: true } : { confirm: true, replace_slots: true };
+        await S.api('POST', 'lcd/z3-web/' + action, confirmation);
+        if (action === 'stop') toast('Z3 page stopped. Check the LCD.');
+      } catch (e) { toast(e.message); }
+      finally { busy = false; refresh(); }
+    }
+    function refresh() {
+      const z = state(), l = S.lcdOf(dev);
+      r.hidden = rAuto.hidden = !z || l.mode !== 'web';
+      if (r.hidden) return;
+      start.hidden = z.stage !== 'idle';
+      live.hidden = z.stage !== 'ready';
+      stop.hidden = z.stage === 'idle';
+      stop.disabled = busy;
+      const saved = z.url && z.url === l.url && z.fps_limit === limit();
+      start.disabled = live.disabled = busy || !saved || !!S.server.service_busy || !!S.status?.header_scan?.running
+        || !S.device(dev)?.connected || S.devices().filter(d => d.id.split('#')[0] === 'kraken-z3').length !== 1;
+      r.hint(z.error ? `<span class="cam-bad">${esc(z.error)}</span>`
+        : !saved ? 'Waiting for the service to load the page settings…'
+        : z.stage === 'preview' ? (z.images ? 'Watch the LCD for the page and the return to liquid temperature.' : 'Opening the page…')
+        : z.stage === 'ready' ? 'Liquid temperature restored. Check the screen and cooling before starting live updates within 90 seconds.'
+        : z.stage === 'live' && !z.images ? 'Waiting for the page. It goes on the LCD as soon as it loads.'
+        : z.stage === 'live' ? `Live · ${z.fps.toFixed(1)} fps confirmed · ${z.images} images. Unchanged images are skipped.`
+        : 'Preview may replace existing LCD images. Live updates require a second confirmation.');
+      auto.set(!!l.autostart);
+      // On only from a page that runs now, so what starts unseen has been seen.
+      auto.disabled = !l.autostart && (z.stage !== 'live' || !z.images);
+      rAuto.hint(l.autostart ? 'Live updates start by themselves with the camless service. Changing the address turns this off.'
+        : auto.disabled ? 'Start live updates first. Then you can turn this on.'
+        : 'Go on without a click after a restart. Off by default, as each image is a write to the cooler.');
+    }
+    return { rows: [r, rAuto], refresh };
   }
 
   function lcdEditor(host, dev) {
@@ -2224,15 +2400,21 @@
     const cv = el.querySelector('canvas'), cap1 = el.querySelector('.cam-light-prev p');
     const ctl = el.querySelector('.cam-light-ctl');
     const L = () => S.lcdOf(dev);
-    // Some coolers take pictures only into flash memory, which camless does not write.
+    const z3 = !linux() && !S.server.sandbox && S.device(dev)?.z3_web ? z3PageControls(dev) : null;
+    // The Z3 accepts only its own page control, never arbitrary frames.
     const stills = () => { const d = S.device(dev); return !!(d && d.lcd && d.lcd.frames === false); };
+    const precise = () => L().mode !== 'liquid' && (!stills() || (!!z3 && L().mode === 'web'));
+    const angle = () => precise() ? L().orientation : builtinAngle(L().orientation);
     const mode = choice({
-      options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
+      options: [{ value: 'liquid', label: 'Liquid temperature' }].concat(z3 ? [{ value: 'web', label: 'Web page (experimental)' }] : stills() ? [] : [{ value: 'web', label: 'Web page' }, { value: 'frames', label: 'Frames from a program' }]),
       value: L().mode, label: 'Display mode',
       onChange: (v) => S.editLcd(dev, (l) => {
         l.mode = v;
         // Web mode needs an address; KrakenDial's until another is entered.
-        if (v === 'web' && !/^https?:\/\//.test(l.url || '')) l.url = KRAKENDIAL;
+        if (v === 'web' && !/^https?:\/\//.test(l.url || '')) {
+          l.url = KRAKENDIAL;
+          if (z3) l.fps = 15;
+        }
       }),
     });
     const rMode = row('Display mode', '', mode);
@@ -2243,20 +2425,26 @@
       onChange: (v, inp) => {
         v = v.trim();
         if (!/^https?:\/\/\S+$/.test(v)) { toast('The address starts with http:// or https://.'); inp.value = L().url || ''; return; }
-        S.editLcd(dev, (l) => { l.url = v; });
+        // Nobody has seen the new page on this cooler yet.
+        S.editLcd(dev, (l) => { if (l.url !== v) delete l.autostart; l.url = v; });
       },
     });
     const rUrl = row('Page', '', url);
-    const fps = slider({ min: 1, max: 30, value: L().fps || 10, label: 'Frames per second', format: (v) => `${v} fps`, onInput: (v) => S.editLcd(dev, (l) => { l.fps = v; }, { live: true }), onChange: () => S.save() });
-    const rFps = row('Frame rate', 'More frames look smoother and cost the browser more CPU.', fps);
+    const fps = slider({ min: 1, max: z3 ? 15 : 30, value: L().fps || 10, label: 'Frames per second', format: (v) => `${v} fps`, onInput: (v) => S.editLcd(dev, (l) => { l.fps = v; }, { live: true }), onChange: () => S.save() });
+    const rFps = row(z3 ? 'Live frame limit' : 'Frame rate', z3
+      ? 'Adjust while live. The first images are slower while camless checks the slots. Pages with little movement send fewer images.'
+      : 'More frames look smoother and cost the browser more CPU.', fps);
     const br = slider({ min: 0, max: 100, step: 5, value: L().brightness, label: 'Brightness', format: (v) => v + '%', onInput: (v) => S.editLcd(dev, (l) => { l.brightness = v; }, { live: true }), onChange: () => S.save() });
     const rBr = row('Brightness', '', br);
     const rotVal = h('<span class="cam-small num"></span>');
-    const rRot = row('Rotate display', 'Match the tubes to how the cooler is installed.', [rotVal, button('Rotate 90°', { icon: 'rotate', small: true, onClick: () => rotateDialog(dev) })]);
-    ctl.append(rMode, rUrl, rFps, rBr, rRot);
+    const rotate = button('Rotate', { icon: 'rotate', small: true, onClick: () => rotateDialog(dev, angle(), precise()) });
+    const rRot = row('Rotate display', '', [rotVal, rotate]);
+    ctl.append(rMode, rUrl, rFps);
+    if (z3) ctl.append(...z3.rows);
+    ctl.append(rBr, rRot);
     function refresh() {
       const l = { ...L() };
-      if (stills()) l.mode = 'liquid';
+      if (stills() && (!z3 || l.mode !== 'web')) l.mode = 'liquid';
       mode.set(l.mode);
       if (document.activeElement !== url) url.value = l.url || '';
       br.set(l.brightness);
@@ -2264,22 +2452,29 @@
       const all = S.allBrightness(), managed = ((S.config && S.config.lcd) || []).some((x) => x.device === dev);
       rBr.hint(managed && all < 100 ? globalHint(l.brightness, all) : '');
       fps.set(l.fps || 10);
-      rotVal.textContent = l.orientation + '°';
-      rUrl.hidden = rFps.hidden = l.mode !== 'web';
+      rotVal.textContent = angle() + '°';
+      rotate.lastElementChild.textContent = precise() ? 'Rotate' : 'Rotate 90°';
+      rRot.hint(precise() ? 'Choose a preset or adjust the angle in 0.1° steps.'
+        : 'The built-in screen rotates in 90° steps.');
+      rUrl.hidden = l.mode !== 'web';
+      rFps.hidden = rUrl.hidden;
       const api = Object.assign({}, API_DEFAULT, S.config && S.config.api);
-      rMode.hint(stills()
-        ? 'The cooler draws this screen itself. It shows other pictures only from its flash memory, and camless does not write there, so web pages and frames are not offered.'
+      rMode.hint(z3
+        ? `The Z3 can show a web page at 320 × 320, as an experiment. Live updates support up to 15 fps.${dialHint(dev)}`
+        : stills()
+        ? 'Only the built-in liquid temperature screen is available. Streaming web pages or frames could write to the cooler’s flash memory.'
         : l.mode === 'liquid'
         ? 'The cooler draws this screen itself, so it stays on when camless is closed.'
         : l.mode === 'web'
           ? `CAM's pages work here, in a hidden ${linux() ? 'Chrome, Chromium, Edge or Brave' : 'Edge'} window that takes memory and CPU.${dialHint(dev)}`
           : `A program on this PC posts frames to <code>http://${esc(api.listen)}/v1/lcd/frame</code>. When they stop, the screen goes back to the cooler’s own display.${api.enabled === false ? ' <b>Turn on Local API in Settings first.</b>' : ''}`);
       cap1.textContent = l.mode === 'liquid' ? 'Liquid temperature, drawn by the cooler' : l.mode === 'web' ? '' : 'Frames from a program';
-      cv.setAttribute('aria-label', `Screen preview: ${cap1.textContent || 'a web page'}, ${l.brightness}% brightness, rotated ${l.orientation}°`);
+      cv.setAttribute('aria-label', `Screen preview: ${cap1.textContent || 'a web page'}, ${l.brightness}% brightness, rotated ${angle()}°`);
       webState();
     }
     function webState() {
       const l = L(), d = S.device(dev), w = d && d.web;
+      if (z3) { z3.refresh(); return; }
       if (l.mode !== 'web' || stills()) return;
       const text = !S.status ? '' : !w ? 'Starting the page…' : w.error ? `<span class="cam-bad">${esc(cap(w.error))}</span>` : w.background_frames === 1 ? 'Over a still background that the page handed over.' : w.background_frames ? `Over a background of ${w.background_frames} frames that the page handed over.` : '';
       rUrl.hint(text);
@@ -2288,30 +2483,84 @@
     track(S.on('state', webState));
     refresh();
     let time = 0;
-    track(S.on('frame', (dt) => { time += dt; drawHeadInstalled(cv, dev, time, { orientation: L().orientation }); }));
+    track(S.on('frame', (dt) => { time += dt; drawHeadInstalled(cv, dev, time, { orientation: angle() }); }));
     host.appendChild(el);
   }
 
-  function rotateDialog(dev) {
-    let pick = S.lcdOf(dev).orientation;
+  function rotateDialog(dev, initial, precise) {
+    let pick = initial;
     modal({
       title: 'Screen rotation',
-      render(body) {
+      render(body, dialog) {
         body.appendChild(h('<p class="cam-hint cam-lead">Match the tubes to how the cooler is installed.</p>'));
         const grid = h('<div class="cam-rot" role="radiogroup" aria-label="Screen rotation"></div>');
+        const presets = [0, 90, 180, 270];
         const cvs = [];
-        for (const d of [0, 90, 180, 270]) {
+        const rotationHint = () => `Clockwise in 0.1° steps. The built-in screen uses ${builtinAngle(pick)}°.`;
+        let preview, range, field, error, hint;
+        function choose(degrees, typing = false) {
+          pick = degrees;
+          presets.forEach((d, i) => grid.children[i].setAttribute('aria-checked', String(d === pick)));
+          if (!precise) return;
+          if (!typing) field.value = n1(pick);
+          range.set(pick);
+          field.removeAttribute('aria-invalid');
+          error.textContent = '';
+          dialog.buttons[1].disabled = false;
+          hint.textContent = rotationHint();
+          draw();
+        }
+        for (const d of presets) {
           const b = h(`<button type="button" role="radio" aria-checked="${d === pick}"><canvas aria-hidden="true"></canvas><span>${d}°</span></button>`);
-          b.addEventListener('click', () => { pick = d; grid.querySelectorAll('button').forEach((x, i) => x.setAttribute('aria-checked', String([0, 90, 180, 270][i] === pick))); });
+          b.addEventListener('click', () => choose(d));
           grid.appendChild(b);
           cvs.push([b.querySelector('canvas'), d]);
         }
         body.appendChild(grid);
-        const draw = () => { for (const [cv, d] of cvs) drawHeadInstalled(cv, dev, 0, { orientation: d, shadow: false }); };
+        if (precise) {
+          const section = h('<div class="cam-rot-fine"><canvas aria-hidden="true"></canvas><div><div class="cam-rot-heading"><b>Advanced rotation</b><span class="cam-num">°</span></div><p class="cam-field-err" role="alert"></p><p class="cam-hint"></p></div></div>');
+          preview = section.querySelector('canvas');
+          hint = section.querySelector('.cam-hint');
+          hint.textContent = rotationHint();
+          error = section.querySelector('.cam-field-err');
+          range = slider({ min: 0, max: 359.9, step: 0.1, value: pick, label: 'Screen angle', format: (v) => v + '°', onInput: (v) => choose(v) });
+          field = input({ value: n1(pick), label: 'Rotation in degrees', onEnter: () => dialog.buttons[1].click() });
+          field.inputMode = 'decimal';
+          field.addEventListener('input', () => {
+            const text = field.value.trim().replace(',', '.');
+            if (/^\d{1,3}(\.\d)?$/.test(text) && Number(text) < 360) {
+              choose(Number(text), true);
+            } else {
+              field.setAttribute('aria-invalid', 'true');
+              error.textContent = 'Enter 0 to 359.9 degrees with up to one decimal place.';
+              dialog.buttons[1].disabled = true;
+            }
+          });
+          field.addEventListener('keydown', (e) => {
+            if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+            e.preventDefault();
+            choose((Math.round(pick * 10) + (e.key === 'ArrowUp' ? 1 : -1) + 3600) % 3600 / 10);
+          });
+          section.querySelector('.cam-num').prepend(field);
+          error.before(range);
+          body.appendChild(section);
+          if (S.device(dev)?.z3_web) {
+            body.appendChild(h('<p class="cam-hint">Changing the angle stops live updates. Preview the page again to resume.</p>'));
+          }
+        }
+        function draw() {
+          for (const [cv, d] of cvs) drawHeadInstalled(cv, dev, 0, { orientation: d, shadow: false });
+          if (preview) drawHeadInstalled(preview, dev, 0, { orientation: pick, shadow: false });
+        }
         requestAnimationFrame(draw);
         track(S.on('state', draw));
       },
-      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => { S.editLcd(dev, (l) => { l.orientation = pick; }); toast(`Screen rotated to ${pick}°.`); } }],
+      actions: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => {
+        // Opening the built-in screen's dialog must not round a saved web angle.
+        if (pick === initial && S.config?.lcd?.some((l) => l.device === dev)) return;
+        S.editLcd(dev, (l) => { l.orientation = pick; });
+        toast(`Screen rotation set to ${pick}°.`);
+      } }],
     });
   }
 
@@ -2342,7 +2591,10 @@
   function deviceThumb(cv, dev, time) {
     if (!D.visible(cv)) return;
     const d = S.device(dev);
-    if ((d && d.lcd) || S.lights().some((l) => l.id === `${dev}/ring`)) {
+    if (logoCooler(dev)) {
+      const o = logoHeadOpts(dev, time, { shadow: false });
+      D.paint(cv, o, (ctx, w, hh) => D.logoHead(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 2, o));
+    } else if ((d && d.lcd) || S.lights().some((l) => l.id === `${dev}/ring`)) {
       const o = headOpts(dev, time, { shadow: false });
       D.paint(cv, o, (ctx, w, hh) => D.head(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 2, o));
     } else {
@@ -2392,14 +2644,14 @@
       const tabs = (S.screens().some((s) => s.id === dev) ? [{ id: 'lcd', label: 'LCD Display' }] : [])
         .concat(S.lights().filter((l) => l.dev === dev).map((l) => {
           // A port with nothing detected on it says so by being dimmer.
-          const f = fanOfLight(l.id), absent = !!(f && f.connected === false);
-          return { id: l.id, label: lightLabel(l.id), muted: absent, title: absent ? 'No fan detected' : '' };
+          const f = fanOfLight(l.id), absent = !!(f && f.connected === false), nothing = nothingOn(l.id);
+          return { id: l.id, label: lightLabel(l.id), muted: absent || nothing, title: absent ? 'No fan detected' : nothing ? 'Nothing detected' : '' };
         }));
       if (!tabs.some((t) => t.id === lightState.tab[dev])) lightState.tab[dev] = tabs[0].id;
       tabsHost.textContent = '';
       tabsHost.appendChild(K.tabStrip(tabs, lightState.tab[dev], (k) => { lightState.tab[dev] = k; showTab(); }, { sub: true, label: `${devName(dev)} channels` }));
       paintDots();
-      const fanLights = S.lights().filter((l) => l.dev === dev && fanOfLight(l.id));
+      const fanLights = S.lights().filter((l) => l.dev === dev && (fanOfLight(l.id) || namesFans(l.id)));
       // Copies effect, colors, brightness, speed and direction; for a moment after, the same button takes it back.
       let undo = null, undoTimer = 0;
       const looks = (x) => ({ mode: x.mode, colors: (x.colors || []).slice(), brightness: x.brightness, speed: x.speed, backward: x.backward });
@@ -2448,7 +2700,7 @@
         b.querySelector('.dots')?.remove();
         const x = b.dataset.id !== 'lcd' && S.lightOf(b.dataset.id);
         if (!x || x.unmanaged || b.classList.contains('muted')) continue;
-        const cols = (x.colors || []).slice(0, Math.min(2, S.EFFECTS[S.effectKey(x.mode)]?.colors[1] ?? 2));
+        const cols = (x.colors || []).slice(0, Math.min(2, S.effectOn(b.dataset.id, x.mode).colors[1]));
         if (!cols.length) continue;
         const d = h('<span class="dots" aria-hidden="true"></span>');
         for (const c of cols) { const i = document.createElement('i'); i.style.background = `#${c}`; d.appendChild(i); }
@@ -2460,7 +2712,7 @@
     // A channel set to a strip or to fans changes its name, and whether Copy to all fans counts it.
     track(K.on('prefs', (k) => { if (k === 'fans' || k === 'stripAsked') renderDevice(); }));
     // Accessories a device names after it opened change the tabs, the question and Copy to all fans.
-    const reports = () => JSON.stringify(S.lights().map((l) => [l.id, reported(l.id)]));
+    const reports = () => JSON.stringify(S.lights().map((l) => [l.id, reported(l.id), nothingOn(l.id)]));
     let reportKey = reports();
     track(S.on('state', () => { const k = reports(); if (k !== reportKey) { reportKey = k; renderDevice(); } }));
   }
@@ -2570,7 +2822,7 @@
       const d = S.device(s.id.split('.')[0]);
       return { id: s.id, label: d ? d.name : S.sourceLabel(s.id), now: () => S.value(s.id) };
     });
-    const fans = S.fans().filter((f) => f.hw && f.hw.connected !== false)
+    const fans = S.fans().filter((f) => f.hw && f.hw.connected !== false && !quietSensor(f.id))
       .map((f) => ({ id: `${f.id}.rpm`, label: fanLabel(f.id), now: () => { const x = S.fan(f.id); return x && x.hw ? x.hw.rpm : null; } }));
     const stat = (id, label) => ({ label, value: () => (hasSensor(id) ? reading(id, S.value(id)) : null) });
     const chip = (id, title) => ({ id: `hero:${id}`, title, kind: 'temp', hero: true, mark: tempLimits(id)[0], markWarm: true, series: sensorsOf([[id, title]]), stats: [stat(id.replace('.temp', '.load'), 'Load'), stat(id.replace('.temp', '.power'), 'Power')] });
@@ -2835,7 +3087,8 @@
     const during = () => (zoom ? (win ? `from ${elapsed(zoom[0])} to ${elapsed(zoom[1])}` : `from ${histTime(zoom[0], (zoom[1] - zoom[0]) / 1000)} to ${histTime(zoom[1], (zoom[1] - zoom[0]) / 1000)}`)
       : win ? 'during the game' : `over the last ${HIST_RANGES.find((r) => r.value === span).label}`);
     const keyOf = (list) => list.map((p) => `${p.id}:${p.series.map((s) => s.id).join(',')}`).join('|');
-    const has = (id) => !!data && !!data.series[id] && data.series[id].avg.some((v) => v != null);
+    // A board sensor that read nothing but 0 has no readings to show.
+    const has = (id) => { const least = /\.rpm$/.test(id) && S.hostOf(S.devOf(id)) ? 0 : -Infinity; return !!data && !!data.series[id] && data.series[id].avg.some((v) => v != null && v > least); };
     const wanted = () => (win ? win.panels.map((p) => ({ ...p, series: p.series.filter((s) => has(s.id)) })).filter((p) => p.series.length) : histPanels());
     // Pointer moves draw once a frame.
     const redraw = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; drawAll(); }); };
@@ -2948,7 +3201,9 @@
     async function load() {
       const ask = ++asked;
       viewNow = Date.now();
-      const ids = [...new Set((win ? win.panels : panels).flatMap((p) => p.series.map((s) => s.id)))].map(encodeURIComponent).join(',');
+      // A board sensor that is still now may have run in this time, and is shown then.
+      const quiet = win ? [] : S.fans().filter((f) => quietSensor(f.id)).map((f) => f.id);
+      const ids = [...new Set((win ? win.panels : panels).flatMap((p) => p.series.map((s) => s.id)).concat(quiet.map((id) => `${id}.rpm`)))].map(encodeURIComponent).join(',');
       const between = ([t0, t1]) => `from=${Math.floor(t0 / 1000)}&to=${Math.ceil(t1 / 1000)}`;
       // Monitoring zoomed in on a stretch of time loads it again, finer where the
       // service has it.
@@ -2972,7 +3227,8 @@
       linedUpCdata = win && win.cmp ? lineUp(unpackedCdata) : [];
       dataVer++;
       cachedPtsVer = '';
-      if (win && keyOf(wanted()) !== key) build(wanted());
+      for (const id of quiet) if (unpackedData.some((q) => q.v[`${id}.rpm`]?.[1] > 0)) sensorsSeen.add(id);
+      if ((win || quiet.some((id) => sensorsSeen.has(id))) && keyOf(wanted()) !== key) build(wanted());
       const step = data ? data.step : 0;
       const every = step >= 7200 ? `${step / 3600} hours` : step >= 3600 ? 'an hour' : step > 60 ? `${step / 60} minutes` : 'a minute';
       note.textContent = !S.status ? (win ? 'The service is not running, so the readings of the session cannot be read now.' : 'The service records history while it runs. It is not running now.')
@@ -4266,6 +4522,148 @@
 
   /* -------------------------------------------------------------- settings */
 
+  // Remain visible while the daemon is stopped and the device list is empty.
+  function memoryRow() {
+    const power = 'Disable automatic startup for NZXT CAM. Shut down Windows, switch the power supply off for 60 seconds, then power up and return here without opening CAM. A restart alone is not enough.';
+    let busy = false;
+    async function run(step) {
+      busy = true;
+      refresh();
+      try {
+        const result = await S.api('POST', 'capture/memory', { step });
+        if (step === 'discard') return;
+        const c = result.comparison;
+        if (!c) {
+          modal({ title: 'First reading saved', render(body) {
+            body.textContent = result.occupied + ' of 16 slots occupied. ' + power;
+          }, actions: [{ label: 'Done', primary: true }] });
+          return;
+        }
+        const summary = c.occupied_after == null
+          ? 'All 16 slots were already empty. No need to shut down.'
+          : c.occupied_before + ' slots were occupied before power off and ' + c.occupied_after
+            + ' after power up. ' + c.unchanged_occupied_slots + ' occupied entries stayed the same.';
+        modal({ title: 'LCD memory report saved', render(body) {
+          body.appendChild(h(`<p class="cam-hint cam-lead">${esc(summary)} This check cannot prove whether the cooler writes to flash.<br><br>Review <b>${esc(result.file)}</b> in the config folder before sharing it. Nothing was uploaded.</p>`));
+        }, actions: [{ label: 'Done' }, { label: 'Open config folder', primary: true, onClick: () => act('open-folder', {}) }] });
+      } catch (e) {
+        if (step === 'discard') return toast(e.message);
+        const title = step === 'before' ? 'Could not save the first reading' : 'Could not compare LCD memory';
+        modal({ title, render(body) {
+          const pre = h('<pre class="cam-report" tabindex="0"></pre>');
+          pre.textContent = e.message;
+          body.append(pre, h('<p class="cam-hint">No need to power off. Review the error before sharing it.</p>'));
+        }, actions: [{ label: 'Copy error', onClick() {
+          navigator.clipboard.writeText(title + '\n' + e.message)
+            .then(() => toast('Error copied.'), () => toast('Select the error text and copy it manually.'));
+          return false;
+        } }, { label: 'Done', primary: true }] });
+      } finally { busy = false; await S.poll(); refresh(); }
+    }
+
+    const read = button('Check LCD memory', { small: true, onClick: async () => {
+      const after = S.server.memory_pending;
+      const ok = await confirmBox(after ? {
+        title: 'Compare after a full power cut?',
+        text: power + '<br><br>Continue only if the Kraken lost power and CAM has not run since. Otherwise discard the first reading and start again.',
+        ok: 'I powered off. Compare',
+      } : {
+        title: 'Check Kraken Z3 LCD memory?',
+        text: 'Keep the PC idle. If you have not run KrakenDial yet, use Settings → Service → Stop before opening NZXT CAM. Show KrakenDial for 30 seconds, quit CAM from the tray, then start the camless service again.<br><br>camless reads the LCD slot table without sending pictures. It keeps a device hash locally to match the second reading. The report contains slot details and firmware version, with no pictures or device hash. Nothing is uploaded.',
+        ok: 'Save first reading',
+      });
+      if (ok) await run(after ? 'after' : 'before');
+    } });
+    const discard = button('Discard', { small: true, onClick: async () => {
+      if (await confirmBox({ title: 'Discard the first reading?', text: 'This removes the local reading. Saved ZIP reports stay in the config folder.', ok: 'Discard reading' })) await run('discard');
+    } });
+    const r = row('Kraken Z3 LCD memory', '', [discard, read]);
+    function refresh() {
+      const sv = S.server;
+      const devices = S.devices().filter((d) => d.id.split('#')[0] === 'kraken-z3');
+      const ready = devices.length === 1 && devices[0].connected && devices[0].firmware === '5.11.0';
+      discard.hidden = !sv.memory_pending;
+      read.lastElementChild.textContent = sv.memory_pending ? 'Compare LCD memory' : 'Check LCD memory';
+      discard.disabled = busy || !!sv.service_busy;
+      read.disabled = discard.disabled || !ready || !!S.status?.header_scan?.running;
+      r.hint(esc(busy ? 'Checking…' : !ready ? 'Connect one Kraken Z3 with firmware 5.11.0.'
+        : sv.memory_pending ? 'First reading saved. ' + power
+          : 'Compare image slots before and after a full power cut. Use only if asked for diagnostics.'));
+    }
+    track(S.on('state', refresh));
+    refresh();
+    return r;
+  }
+
+  function lcdTestRow() {
+    let active = false;
+    const start = button('Test LCD', { small: true, onClick: async () => {
+      const ok = await confirmBox({
+        title: 'Show a previous CAM image for 5 seconds?',
+        text: 'Keep the PC idle and quit NZXT CAM from the tray first. Leave the camless service running.<br><br>The Kraken may show an older, private image from its memory. Watch the LCD for a still image and then the liquid temperature.<br><br>camless checks USB access and keeps cooling active. It sends no pictures, deletes no slots and does not upload the result.',
+        ok: 'Start test',
+      });
+      if (!ok || active) return;
+      active = true;
+      refresh();
+      let title, text;
+      try {
+        const result = await S.api('POST', 'capture/test', { confirm: true });
+        title = result.ok ? 'LCD switches confirmed' : 'LCD test incomplete';
+        text = `WinUSB: ${result.usb}\n${result.message}`;
+      } catch (e) {
+        title = 'Could not complete the LCD test';
+        text = e.message;
+      } finally {
+        active = false;
+        refresh();
+      }
+      modal({ title, render(body) {
+        const pre = h('<pre class="cam-report" tabindex="0"></pre>');
+        pre.textContent = text;
+        body.append(pre, h('<p class="cam-hint">Check the LCD and fan speeds. If you share the result, please describe what appeared and whether liquid temperature came back. No photo needed.</p>'));
+      }, actions: [{ label: 'Copy result', onClick() {
+        navigator.clipboard.writeText(title + '\n' + text)
+          .then(() => toast('Result copied.'), () => toast('Select the result and copy it manually.'));
+        return false;
+      } }, { label: 'Done', primary: true }] });
+    } });
+    const r = row('Kraken Z3 display test', '', start);
+    function refresh() {
+      const sv = S.server;
+      const devices = S.devices().filter(d => d.id.split('#')[0] === 'kraken-z3');
+      const ready = devices.length === 1 && devices[0].connected && devices[0].firmware === '5.11.0';
+      start.disabled = active || !ready || !!sv.service_busy || !!S.status?.header_scan?.running;
+      r.hint(esc(active || sv.service_busy === 'testing LCD' ? 'Watch the LCD. Cooling stays active.'
+        : !ready ? 'Connect one Kraken Z3 with firmware 5.11.0.'
+          : 'Check USB access and show a still image left by CAM for 5 seconds.'));
+    }
+    track(S.on('state', refresh));
+    refresh();
+    return r;
+  }
+
+  function captureRow() {
+    const start = button('Capture NZXT CAM', { small: true, onClick: async () => {
+      const ok = await confirmBox({
+        title: 'Record CAM commands and Kraken Z3 replies?',
+        text: 'Quit NZXT CAM from its tray icon first. Keep the PC idle.<br><br>camless downloads temporary copies of Python and Frida (75 MB) from python.org and PyPI and verifies both. Frida observes USB calls inside NZXT CAM.<br><br>The camless service stops and its software curves pause. CAM opens and can change cooling and lighting. Show a web page on the LCD for 30 seconds, then quit CAM from the tray so camless can resume.<br><br>Recording ends after 90 seconds. The local ZIP contains display commands, selected reply fields, transfer sizes and timing, including when sensor reports arrive. It excludes pictures, sensor readings and device identifiers. Nothing is uploaded.',
+        ok: 'Download and record',
+      });
+      if (ok) await act('capture/start', {});
+    } });
+    const r = row('Kraken Z3 diagnostics', '', start);
+    const refresh = () => {
+      const sv = S.server;
+      const ready = S.devices().some((d) => d.connected && d.id.split('#')[0] === 'kraken-z3');
+      start.disabled = !ready || !!sv.service_busy || !!S.status?.header_scan?.running;
+      r.hint(esc(sv.capture.message || (ready ? 'Record only if requested for troubleshooting. Review the ZIP before sharing it.' : 'Connect a Kraken Z3 to record CAM display commands.')));
+    };
+    track(S.on('state', refresh));
+    refresh();
+    return r;
+  }
+
   function settings(page) {
     const host = h('<div class="cam-settings"></div>');
     page.appendChild(host);
@@ -4351,7 +4749,9 @@
       row('Config folder', `<code>${esc(sv.config_path)}</code>`, sv.sandbox ? null : button('Open folder', { small: true, onClick: () => act('open-folder', {}) })),
     ]);
 
-    const devRows = S.devices().map((d) => row(d.name, `Firmware ${esc(d.firmware || 'unknown')}. ${d.verified ? 'Verified: reported working on this model.' : `${d.experimental ? EXPERIMENTAL : 'Not verified yet: this driver follows other projects’ notes and captures of CAM.'} <button type="button" class="cam-link" data-a="verify">Tell us how it works</button>`}`, deviceStatus(d.id)));
+    const chipsOf = (d) => S.devices().filter((x) => S.hostOf(x.id)?.id === d.id).map((x) => x.name.slice(d.name.length).replace(/[ ()]/g, ''));
+    const chipText = (d) => { const c = chipsOf(d); return c.length ? ` Also reads fan speeds from the board’s ${esc(listText(c))} chip.` : ''; };
+    const devRows = S.devices().filter((d) => !S.hostOf(d.id)).map((d) => row(d.name, `Firmware ${esc(d.firmware || 'unknown')}. ${d.verified ? 'Verified: reported working on this model.' : `${d.experimental ? EXPERIMENTAL : 'Not verified yet: this driver follows other projects’ notes and captures of CAM.'} <button type="button" class="cam-link" data-a="verify">Tell us how it works</button>`}${chipText(d)}`, deviceStatus(d.id)));
     for (const r of devRows) r.addEventListener('click', (e) => { if (e.target.closest('[data-a=verify]')) verifyDialog(); });
     const unsupported = ((S.status && S.status.unsupported) || []).map((u) => row(u.product || 'NZXT device', `No camless driver yet (${usbId(u)}).`, null));
     // Off by default: other brands' own apps drive these hubs too.
@@ -4392,6 +4792,9 @@
       board,
       board && !linux() ? boardRows() : null,
       gpu,
+      !linux() && !sv.sandbox && sv.capture && S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3') ? lcdTestRow() : null,
+      !linux() && !sv.sandbox && sv.capture && (sv.memory_pending || S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3')) ? memoryRow() : null,
+      !linux() && !sv.sandbox && sv.capture && (sv.capture.message || S.devices().some((d) => d.id.split('#')[0] === 'kraken-z3')) ? captureRow() : null,
       row('Hardware report', 'A device camless does not drive yet, a wrong reading, or an LCD that stays dark: a report opens a GitHub issue with what a fix needs. You see all of it first.', button('Create report', { small: true, onClick: reportDialog })),
       row('Firmware updates', `camless shows firmware versions but does not install updates. To update, open NZXT CAM${linux() ? ' on Windows' : ''} once.`, null),
     ]));
@@ -4471,7 +4874,8 @@
     const upd = () => {
       const sv = S.server, st = S.status, info = st && st.service, busy = sv.service_busy;
       let hint;
-      if (busy) hint = `${cap(busy)}…`;
+      if (busy === 'capturing') hint = esc(sv.capture.message);
+      else if (busy) hint = `${cap(busy)}…`;
       else if (!st) hint = 'Not running, so curves that camless sets are not applied. Curves stored on a cooler keep running.';
       else if (!info) hint = 'Running. This service is older than the app, so it does not say whether it has administrator rights.';
       else if (linux()) hint = info.cpu_sensor_error ? `Running, but CPU temperature is off: ${esc(sentence(info.cpu_sensor_error))}` : 'Running as you, with the devices through camless’s udev rules.';

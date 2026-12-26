@@ -252,6 +252,37 @@ impl Backend {
                 let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 self.import_file(body)
             }
+            ("POST", "capture/start" | "capture/stop" | "capture/memory" | "capture/test"
+                | "lcd/z3-web/preview" | "lcd/z3-web/live" | "lcd/z3-web/stop") if self.sandbox || self.ui_dir.is_some() => {
+                return Reply::error(409, "capture requires the installed desktop UI");
+            }
+            #[cfg(windows)]
+            ("POST", path @ ("lcd/z3-web/preview" | "lcd/z3-web/live" | "lcd/z3-web/stop")) => {
+                let confirmation = if path == "lcd/z3-web/stop" { r#"{"confirm":true}"# } else { camless_core::Z3_REPLACE_SLOTS };
+                if body != confirmation.as_bytes() || self.lock().external_service_config.is_some() {
+                    return Reply::error(409, "Confirm the action in the installed app with your local configuration.");
+                }
+                service::capture::z3_page(&self.path(), path, confirmation).map_err(Into::into)
+            }
+            #[cfg(windows)]
+            ("POST", "capture/test") if service::capture::enabled() => {
+                if body != br#"{"confirm":true}"# || self.lock().external_service_config.is_some() {
+                    return Reply::error(409, "Confirm the test in the app with your local configuration.");
+                }
+                service::capture::test_lcd(&self.path()).map_err(Into::into)
+            }
+            #[cfg(windows)]
+            ("POST", "capture/memory") if service::capture::enabled() => {
+                let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.memory_check(body)
+            }
+            #[cfg(windows)]
+            ("POST", "capture/start") if service::capture::enabled() => self.service(Action::Capture),
+            #[cfg(windows)]
+            ("POST", "capture/stop") if service::capture::enabled() => {
+                service::capture::cancel();
+                Ok(json!({}))
+            }
             ("POST", "service/start") => self.service(Action::Start),
             ("POST", "service/stop") => self.service(Action::Stop),
             ("POST", "service/restart") => self.service(Action::Restart),
@@ -363,7 +394,17 @@ impl Backend {
         let task = if self.sandbox { task::State::default() } else { task::state() };
         let (autostart, admin_task, can_start, requirements) = self.system_state(task.busy);
 
+        #[cfg(windows)]
+        let capture = (!self.sandbox && self.ui_dir.is_none() && service::capture::enabled()).then(service::capture::state);
+        #[cfg(not(windows))]
+        let capture = Value::Null;
+        #[cfg(windows)]
+        let memory_pending = capture.is_some() && service::memory::pending(&path);
+        #[cfg(not(windows))]
+        let memory_pending = false;
         json!({
+            "capture": capture,
+            "memory_pending": memory_pending,
             "app_version": env!("CARGO_PKG_VERSION"),
             // The page words what differs: administrator rights, the tray, Start with Windows.
             "platform": if cfg!(windows) { "windows" } else { "linux" },
@@ -621,11 +662,22 @@ impl Backend {
         Ok(json!({ "name": name }))
     }
 
+    #[cfg(windows)]
+    fn memory_check(&self, body: &[u8]) -> Answer {
+        #[derive(Deserialize)]
+        struct Request { step: service::memory::Step }
+        let request: Request = parse(body)?;
+        if self.lock().external_service_config.is_some() {
+            bail_refused("Use the local camless configuration for this check.")?;
+        }
+        Ok(service::memory::check(&self.path(), request.step)?)
+    }
+
     fn service(&self, action: Action) -> Answer {
         if self.sandbox {
             bail_refused("the sandbox does not start or stop the service")?;
         }
-        if matches!(action, Action::Restart) {
+        if !matches!(action, Action::Stop | Action::Start) {
             if let Some(ext) = self.lock().external_service_config.clone() {
                 bail_refused(format!(
                     "the running service uses {ext}, outside camless's config folders; start camless-gui with --config to manage or restart it"
@@ -684,6 +736,9 @@ impl Backend {
     fn install_update(&self) -> Answer {
         if self.sandbox {
             bail_refused("the sandbox does not install updates")?;
+        }
+        if service::state().busy == Some("capturing") {
+            bail_refused("finish the CAM capture before updating")?;
         }
         update::install()?;
         Ok(json!({}))
@@ -1177,6 +1232,10 @@ mod tests {
     #[test]
     fn the_sandbox_touches_nothing_outside_the_config() {
         let (b, _) = fixture("camless-gui-sandbox");
+        for path in ["/api/capture/start", "/api/capture/stop", "/api/capture/memory", "/api/capture/test",
+            "/api/lcd/z3-web/preview", "/api/lcd/z3-web/live", "/api/lcd/z3-web/stop"] {
+            assert_eq!(call(&b, "POST", path, json!({})).0, 409);
+        }
         for action in ["start", "stop", "restart"] {
             assert_eq!(call(&b, "POST", &format!("/api/service/{action}"), json!({})).0, 409);
         }

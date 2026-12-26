@@ -60,10 +60,13 @@ pub fn parse_status(msg: &[u8], ports: usize) -> Option<Status> {
     Some(Status { fans, noise_db: msg[56] })
 }
 
-/// Sets the listed fan ports at once (`62 01 <mask> d1..d5`).
+/// Sets the listed fan ports at once (`62 01 <mask> d1..d5`, plus d6 on the N7 Z390).
 pub fn duties_report(duties: &[(usize, u8)]) -> Vec<u8> {
     let mut msg = vec![0x62, 0x01, 0x00, 0, 0, 0, 0, 0];
     for &(i, d) in duties {
+        if i >= PORTS {
+            msg.resize(3 + FAN_IDS.len(), 0);
+        }
         msg[2] |= 1 << i;
         msg[3 + i] = d.min(100);
     }
@@ -179,7 +182,7 @@ impl Driver for ControlHub {
     }
 }
 
-const FAN_IDS: [&str; PORTS] = ["fan1", "fan2", "fan3", "fan4", "fan5"];
+const FAN_IDS: [&str; 6] = ["fan1", "fan2", "fan3", "fan4", "fan5", "fan6"];
 
 #[cfg(test)]
 mod tests {

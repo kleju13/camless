@@ -109,7 +109,9 @@ fn request(addr: &str, method: &str, path: &str, json: Option<&str>) -> Result<S
         bail!("{addr:?} is not a loopback address");
     }
     let mut s = TcpStream::connect_timeout(&sock, Duration::from_millis(300))?;
-    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    // The Z3 test returns only after the service has switched back to liquid.
+    let timeout = if path == "/v1/lcd/z3-test" { 12 } else { 2 };
+    s.set_read_timeout(Some(Duration::from_secs(timeout)))?;
     write!(s, "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n")?;
     match json {
         Some(b) => write!(s, "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())?,
@@ -128,6 +130,16 @@ fn read_reply(reader: impl Read, path: &str, max_bytes: u64) -> Result<String> {
     let (head, body) = text.split_once("\r\n\r\n").context("malformed reply")?;
     let code = head.split_whitespace().nth(1).unwrap_or_default();
     if !code.starts_with('2') {
+        if matches!(path, "/v1/lcd/z3-memory" | "/v1/lcd/z3-test") || path.starts_with("/v1/lcd/z3-web/") {
+            if code == "404" || body == "could not read the complete LCD slot table" {
+                bail!("Update the camless service to match this beta and restart it.");
+            }
+            if matches!(code, "409" | "503") && (1..=256).contains(&body.len())
+                && body.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            {
+                bail!("LCD check ({code}): {body}");
+            }
+        }
         bail!("{path} answered {code}");
     }
     Ok(body.to_string())
@@ -277,6 +289,21 @@ mod tests {
         }
         let err = post_json("10.0.0.1:30641", "/v1/stop", "{}").unwrap_err();
         assert!(err.to_string().contains("loopback"), "{err:#}");
+    }
+
+    #[test]
+    fn only_lcd_diagnostics_pass_through_short_single_line_errors() {
+        let error = |path, body| {
+            let msg = format!("HTTP/1.0 409 Conflict\r\n\r\n{body}");
+            read_reply(msg.as_bytes(), path, 1024).unwrap_err().to_string()
+        };
+        let path = "/v1/lcd/z3-memory";
+        assert_eq!(error(path, "LCD slot 6: HID read failed"), "LCD check (409): LCD slot 6: HID read failed");
+        assert!(error(path, "could not read the complete LCD slot table").contains("Update"));
+        assert_eq!(error("/v1/stop", "private"), "/v1/stop answered 409");
+        for s in ["a\nb", &"x".repeat(257)] {
+            assert_eq!(error(path, s), "/v1/lcd/z3-memory answered 409");
+        }
     }
 
     #[test]

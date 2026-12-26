@@ -183,10 +183,33 @@ pub struct Device {
     /// The web page camless renders on the LCD, and how that goes.
     #[serde(default)]
     pub web: Option<WebState>,
+    /// A separately armed Kraken Z3 page, on Windows only. This is not a general frame target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z3_web: Option<Z3WebState>,
     /// What the driver saw that a hardware report should carry, such as a reply it
     /// did not expect. `camless report` prints them; the app does not show them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Z3WebState {
+    pub stage: Z3Stage,
+    pub url: Option<String>,
+    pub images: u32,
+    pub fps_limit: u8,
+    /// Confirmed live image transfers over the last two seconds.
+    pub fps: f32,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Z3Stage {
+    Idle,
+    Preview,
+    Ready,
+    Live,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -212,6 +235,11 @@ pub struct FanChannel {
     pub min_duty: u8,
     /// The device can run a curve on its own sensors (or a fixed duty) without camless.
     pub device_curves: bool,
+    /// The first curve stored on this channel puts the device's other channels on a
+    /// default curve until they get their own: the device needs them all on the same
+    /// temperatures. Until then it runs the curves it had. A Kraken X2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resets_others: bool,
     /// Something is plugged in, when the device can tell.
     pub connected: Option<bool>,
     pub rpm: Option<u16>,
@@ -278,9 +306,20 @@ pub struct LightChannel {
     pub leds: u16,
     /// What the device reports on this channel, e.g. accessory ids.
     pub accessories: Vec<String>,
+    /// The device named what is on its other channels and nothing on this one. False
+    /// when it named nothing at all, which says little: some fans and strips have no id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
     /// The modes it takes, by config name; empty for every NZXT Hue 2 effect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modes: Vec<String>,
+    /// The effects that show the device's own colors here, though they take some on
+    /// other devices. camless sends them none, so it cannot dim them either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_colors: Vec<String>,
+    /// The effects that run one way only here, though they have a direction elsewhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_way: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -288,8 +327,7 @@ pub struct LcdInfo {
     pub width: u16,
     pub height: u16,
     pub round: bool,
-    /// Takes streamed pictures: web pages and frames. Some coolers take pictures only
-    /// into flash memory, which camless does not write; they keep their own display.
+    /// camless can stream web pages and frames without risking writes to flash.
     #[serde(default = "yes")]
     pub frames: bool,
 }
@@ -350,4 +388,34 @@ pub struct Unsupported {
     pub vid: u16,
     pub pid: u16,
     pub product: String,
+}
+
+/// Only the LCD fields needed for the Z3 power-cycle diagnostic. The USB
+/// replies also contain a device identifier, which must stay in the driver.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Z3Memory {
+    pub firmware: [u8; 3],
+    pub usable_kib: u32,
+    pub max_flash_size: u16,
+    pub slots: [Option<Z3Slot>; 16],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Z3Slot {
+    pub asset: u8,
+    pub status: u8,
+    pub start_kib: u16,
+    pub size_kib: u16,
+    pub asset_type: u8,
+    pub graphics: u8,
+}
+
+/// Only for the local comparison. The shared ZIP contains Z3Memory alone.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Z3Sample {
+    pub device_hash: [u8; 32],
+    pub memory: Z3Memory,
 }

@@ -18,6 +18,10 @@ use windows_sys::Wdk::Graphics::Direct3D::{
     KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_GETSEGMENTSIZE, KMTQUERYADAPTERINFOTYPE,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, LUID, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_CSTATUS_NEW_DATA,
+    PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetSystemTimes, ReleaseMutex, WaitForSingleObject};
@@ -136,6 +140,62 @@ pub fn cpu_times() -> Option<(u64, u64)> {
         return None;
     }
     Some((ft(idle), ft(kernel) + ft(user)))
+}
+
+/// How fast the CPU runs, the way Task Manager's Speed has it: the base speed times
+/// the "% Processor Performance" counter, which goes over 100 while the CPU boosts.
+/// It needs no administrator rights.
+pub struct CpuClock {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+    base_mhz: f32,
+}
+
+// The query is only ever used through `&mut self`, and PDH ties it to no thread.
+unsafe impl Send for CpuClock {}
+
+impl CpuClock {
+    /// None when Windows has no base speed or its counters are damaged.
+    pub fn open() -> Option<CpuClock> {
+        let base_mhz = reg_dword(CPU_KEY, "~MHz").filter(|&mhz| mhz > 0)? as f32;
+        // By its English name, whatever language Windows is in.
+        let path: Vec<u16> = r"\Processor Information(_Total)\% Processor Performance".encode_utf16().chain([0]).collect();
+        let mut query: PDH_HQUERY = std::ptr::null_mut();
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
+            return None;
+        }
+        let mut clock = CpuClock { query, counter: std::ptr::null_mut(), base_mhz };
+        if unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut clock.counter) } != 0 {
+            return None;
+        }
+        // The counter is an average between two samples, and this is the first.
+        unsafe { PdhCollectQueryData(query) };
+        Some(clock)
+    }
+
+    /// The average since the last call.
+    pub fn mhz(&mut self) -> Option<f32> {
+        /// Without it PDH cuts percentages at 100, so a boost would never show.
+        const PDH_FMT_NOCAP100: u32 = 0x8000;
+        if unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return None;
+        }
+        let mut v: PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
+        let format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+        if unsafe { PdhGetFormattedCounterValue(self.counter, format, std::ptr::null_mut(), &mut v) } != 0
+            || !matches!(v.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+        {
+            return None;
+        }
+        let pct = unsafe { v.Anonymous.doubleValue } as f32;
+        (pct.is_finite() && pct > 0.0).then(|| self.base_mhz * pct / 100.0)
+    }
+}
+
+impl Drop for CpuClock {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
+    }
 }
 
 /// Memory: total and in use in bytes, and the share in use in percent.
@@ -1146,6 +1206,16 @@ impl Drop for WddmGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cpu_runs_at_a_speed_a_cpu_can_run_at() {
+        // A PC whose counters are damaged has none, and that must not fail the test.
+        let Some(mut clock) = CpuClock::open() else { return };
+        std::thread::sleep(Duration::from_millis(300));
+        if let Some(mhz) = clock.mhz() {
+            assert!((100.0..10_000.0).contains(&mhz), "{mhz} MHz");
+        }
+    }
 
     /// Windows names its own folder, whatever `%SystemRoot%` says.
     #[test]

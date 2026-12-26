@@ -32,6 +32,7 @@ When a required component is missing, the app shows a prompt at startup naming t
 ## Fan control
 
 - **On-device curves.** Fixed duties and graphs driven by a device's own sensor (such as Kraken liquid temperature) are stored on the cooler itself, with fan offsets and limits baked in. The Kraken keeps running them if camless exits. Hysteresis and smoothing always run on the host.
+- **Kraken X2: pump and fans together.** camless stores nothing on an X2 until its pump or its fans get a curve; until then the cooler runs the curves it has. Its firmware needs both on the same temperature points, so the first curve on one puts the other on a default curve (liquidctl's) until it gets its own. Stored curves stay for as long as the cooler has power, also while the PC is off (liquidctl's guide). Firmware before 3 stores no curves: camless sends the pump and the fans a duty instead, again every minute, so a preset needs the service running and there is no safety floor on the cooler. On a clean stop they get `failsafe_duty` or their fixed duty. After a crash camless sends nothing more; what this firmware does then is not checked.
 - **Host-driven curves.** Everything else is evaluated by the service every `interval_ms`. Only changed duties are sent; unchanged duties refresh once a minute.
 - **Kraken safety floor.** Every curve stored on a Kraken (including flat tables for host-driven duties) is raised to at least a ramp from 0% at 45 °C liquid to 100% at 55 °C. Even if camless hangs, the cooler speeds up on its own.
 - **55 °C liquid override.** If any device reports liquid at 55 °C or above, camless forces every managed fan and pump to 100%.
@@ -52,6 +53,8 @@ Enabled with `[devices] other_brands = true` or *Settings → Devices → Other 
 - **No flash writes.** camless never writes hub flash or EEPROM (firmware, saved modes or LED counts). [Protocol notes](protocol.md) lists excluded commands per hub.
 
 ## Motherboard fans
+
+The NZXT N7 Z390 has a separate USB controller. Its three lighting channels and six fan channels appear without the motherboard setting or a scan. Fan curves apply only to ports reporting DC or PWM. Fans 1 to 6 are the headers `SYS_FAN1` to `SYS_FAN6`. On Windows the motherboard setting adds speed readings from the IT8625E chip, shown in the same section once they read a speed: `CPU_FAN` and `AIO_PUMP`, and `Board sensor` with a number for a counter that matches no known header. Those readings cannot be used to set a duty.
 
 Experimental. Enabled with `[devices] motherboard = true` or *Settings → Devices → Motherboard fans*. The first five points are Linux; Windows works another way, see the last three.
 
@@ -144,6 +147,12 @@ For Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
+## LCD rotation
+
+In *Lighting → LCD Display*, select *Web page* or *Frames from a program* and click **Rotate**. Pick a preset or enter a clockwise angle under **Advanced rotation**. The field accepts `37.6` and `37,6`. The arrow keys adjust it by 0.1°. Match the tubes in the preview to the fittings on your cooler, then click **Save**.
+
+camless rotates the complete picture, including any background the page handed over. The cooler draws the built-in liquid temperature screen itself, so it uses the nearest 90° preset. Switching back to a page or frames restores the precise angle. In the Z3 beta, changing the angle stops live updates. Preview the page again before restarting them.
+
 ## Web pages on the LCD
 
 `mode = "web"` emulates NZXT CAM's Web Integration so pages like [KrakenDial](https://github.com/kleju13/krakendial) work unmodified:
@@ -151,6 +160,31 @@ For Claude Desktop (`claude_desktop_config.json`):
 - Launches a headless Chromium browser (Edge or Chrome 118+ on Windows; first found of Chrome, Chromium, Edge, Brave or Chromium snap on Linux) with GPU disabled and an isolated profile (`%LOCALAPPDATA%\camless\browser` or `~/.local/share/camless/browser`).
 - Appends `?kraken=1` to the URL, injects `window.nzxt.v1` (`width`, `height`, `shape`, `targetFps`) and calls `window.nzxt.v1.onMonitoringDataUpdate` every second.
 - Streams frames at up to `fps` (refreshing static pages once per second). If loading fails, falls back to liquid temperature and retries every 10 seconds. Test a page without hardware via `camless lcd page URL`.
+
+For an offline [Kraken Z3 preview](protocol.md#z53-web-display), run `camless lcd page URL --z3 -o z3.png`. This renders the page at 320×320 with up to 255 visible colors.
+
+### Kraken Z3 pages on Windows
+
+This is an experiment, off until you start it. It requires the same version of the app and service on Windows, one Kraken Z3 (`1e71:3008`, firmware 5.11.0), the local API and Edge or Chrome. [A Z53 owner](https://github.com/kleju13/camless/issues/62#issuecomment-7868937247) confirmed live monitoring and the return to liquid temperature in beta.7. Custom angles and automatic slot reuse after a restart still need a hardware check.
+
+**Preview and live updates can replace images left by NZXT CAM or an earlier session.** The cooler can also keep images after you stop. On the tested Z53, NZXT CAM used the same commands to clear and reuse occupied image slots for Web Integration. The recording does not establish how often CAM writes with an animated background or whether repeated writes wear out flash memory. See [the evidence and limits](protocol.md#image-slots-and-the-flash-splash-screen).
+
+1. Keep the PC idle. Quit CAM from the tray, close other cooler control apps and check liquid temperature, pump and fans. Run the camless window as a regular user with the service running.
+2. On the Kraken's LCD panel, select **Web page (experimental)** and enter the address of a page you trust. For a local KrakenDial server the default is `http://127.0.0.1:30640/`. Saving the address leaves the built-in screen active.
+3. Choose **Preview on LCD**. Watch for up to two different images, then liquid temperature about five seconds after the first image. Check colors, orientation and cooling. If anything looks wrong, stop here. If liquid temperature fails to return, follow the [recovery steps](../CONTRIBUTING.md#test-the-kraken-z3-display).
+4. If everything looks right, choose **Start live updates** within 90 seconds. Set **Live frame limit** from 1 to 15 fps. You can adjust it while the page is running. Faster updates mean more slot writes. Closing the window keeps the page running. **Stop** ends the session and requests the liquid screen.
+
+The counter shows transfers confirmed by the cooler over the last two seconds. camless sends sensor readings once a second and skips identical images. A page showing only readings can show 0.5 or 1 fps. A still page can read 0 fps. Full checks make the first uploads slower. The faster path starts once this driver has written and verified all 16 slots. With a 15 fps limit and an animated KrakenDial background, [the Z53 owner reported about 13.5 fps on average](https://github.com/kleju13/camless/issues/62#issuecomment-7883838043). The counter cannot measure the panel's physical refresh rate.
+
+After a restart, choose **Preview on LCD** as usual. camless uses empty slots first. If all existing slots match the web image layout, it automatically clears and reuses one inactive slot at a time as new images arrive. The slot table cannot tell which app created an image. Starting the service or saving the page address never clears slots or resumes playback, unless you turned on **Start with the PC**.
+
+**Start with the PC** is off by default. You can turn it on while live updates run. The page then goes on without a preview when the service starts, and after sleep if it was on before. camless waits for the cooler's readings, for CAM to be closed and for the page to load, and tries again every 10 seconds until the first image is sent. After that, a page or a cooler that fails stays on liquid temperature until you start the page again, so a cooler that refuses images is not sent more of them. **Stop** ends it until the next start of the service. Changing the page address turns the setting off. A Z73 owner [reported that it works](https://github.com/kleju13/camless/issues/126#issuecomment-8072229884) on beta.16. It clears and reuses slots like the buttons do, and the page keeps writing for as long as the PC is on, so prefer a still page and a low frame limit.
+
+If **Web Integration** reports a USB transfer timeout, note the full error. Check that the LCD returned to liquid temperature and cooling is normal. Leave the service running, keep CAM closed and choose **Preview on LCD** again. camless can reuse the interrupted slot if the device and the rest of the table still match. Restarting the service loses this information. If the preview fails, save the new error too. If it succeeds, check the LCD and cooling before choosing **Start live updates**.
+
+If camless cannot find two usable slots, it leaves unrecognized images alone. Disable CAM startup, shut down the PC fully, switch off the power supply for 30 seconds, then power up with CAM closed and recheck cooling.
+
+If CAM starts, the page stops responding, the cooler refuses an upload, cooling readings fail or the service shuts down normally, camless stops and tries to restore liquid temperature. Changing other LCD settings, global brightness or the API configuration also ends the session.
 
 ### Browser isolation and debugging pipes
 
@@ -184,10 +218,11 @@ Listens on `127.0.0.1:30641` by default (loopback only).
 | `GET /v1/history` | `?span=<sec>` (default 600, max 30 d) or `?from=<unix>&to=<unix>`, optional `&ids=<id,...>`. Returns up to 721 points per series with `avg` and `max` |
 | `GET /v1/games` | Saved game sessions newest first (`{"sessions": [...]}`). Active game is in `/v1/status` |
 | `GET /v1/board` | Windows, with `LpcIO.bin` next to `camless.exe`: the motherboard's fan speeds, read from its Super I/O chip when asked, at most once in 10 s (`camless_core::status::BoardFans`). 404 otherwise |
-| `GET /v1/monitoring` | CAM Web Integration monitoring payload (`cpus`, `gpus`, `kraken`, `ram`) |
+| `GET /v1/monitoring` | CAM Web Integration monitoring payload (`cpus`, `gpus`, `kraken`, `ram`). `cpus[0].frequency` is the CPU's speed now in MHz, averaged over its cores |
 | `POST /v1/board/scan` | `{"device": "<id>"}` starts a scan of a motherboard's fan headers, `{"stop": true}` ends it. `header_scan` in `/v1/status` says how it goes. Requires `Content-Type: application/json` |
 | `POST /v1/stop` | Stops the service cleanly. Requires `Content-Type: application/json` |
 | `POST /v1/lcd/frame` | Pushes one raw RGBA or RGB565 big-endian frame (`Content-Type: application/octet-stream`) in `frames` mode. Returns 202, 409 (no matching LCD) or 429 (queue full) |
+| `POST /v1/lcd/z3-web/{preview,live,stop}` | Kraken Z3 on Windows only. Preview and live use the saved Web page. Send exactly `{"confirm":true,"replace_slots":true}` for both to allow automatic replacement of matching images, or `{"confirm":true}` for both to preserve pre-existing images. Stop takes only `{"confirm":true}`. No URL, slot number or image is accepted. See `devices[].z3_web` in status for progress and errors |
 
 Browser access from web pages is blocked: foreign `Host` headers receive `421` (preventing DNS rebinding), and requests with a cross-origin `Origin` or `Sec-Fetch-Site` other than `same-origin`/`none` receive `403`. There is no authentication, so any local process or signed-in user on the machine can access the API.
 

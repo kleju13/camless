@@ -38,7 +38,8 @@
 //!   `4B4`, `4B6`, `4B8`, `4BA`, `4CC`: `high << 5 | low & 1F`, and
 //!   `rpm = 1350000 / count`. ITE: a 16-bit count, low byte at `0D 0E 0F 80 82 4C`,
 //!   high at `18 19 1A 81 83 4D`, and `rpm = 1350000 / (count * 2)`; register `0C`
-//!   says which of fans 4 to 6 have a 16-bit counter.
+//!   says which of fans 4 to 6 have a 16-bit counter. The IT8625E on the N7 Z390
+//!   (#122, untested) has its sixth counter at 93/94 instead of 4C/4D.
 //!
 //! Other programs read the same chip. They all take the mutex
 //! `Global\Access_ISABUS.HTP.Method` around their port access, and so does camless
@@ -98,16 +99,27 @@ pub struct Chip {
     /// ITE: reading the index port back gives the register just read, except on the
     /// IT8688E.
     reads_back: bool,
+    /// IT87XX.cs: _hasAlt6thFanReg. No bank change on the IT8625E.
+    alt_fan6: bool,
     /// Fan outputs camless can set: a Nuvoton's, one for each tachometer as
     /// LibreHardwareMonitor counts them. None on an ITE, which camless only reads.
     pub controls: usize,
     /// Nuvoton: the sixth and seventh output's duty is read at `A09` and `B09`, not
     /// `017` and `029`.
     late_outputs: bool,
+    /// What the board prints at a tachometer's header, by its index: only what someone
+    /// saw on that board (`on_board`).
+    labels: &'static [(usize, &'static str)],
+}
+
+impl Chip {
+    pub fn label(&self, fan: usize) -> Option<&'static str> {
+        self.labels.iter().find(|(i, _)| *i == fan).map(|(_, l)| *l)
+    }
 }
 
 const fn nuvoton(name: &'static str, fans: usize, io_lock: bool) -> Chip {
-    Chip { name, family: Family::Nuvoton, fans, io_lock, reads_back: false, controls: fans, late_outputs: false }
+    Chip { name, family: Family::Nuvoton, fans, io_lock, reads_back: false, alt_fan6: false, controls: fans, late_outputs: false, labels: &[] }
 }
 
 /// A Nuvoton from the NCT6797D on.
@@ -116,7 +128,7 @@ const fn nuvoton_late(name: &'static str) -> Chip {
 }
 
 const fn ite(name: &'static str, fans: usize) -> Chip {
-    Chip { name, family: Family::Ite, fans, io_lock: false, reads_back: true, controls: 0, late_outputs: false }
+    Chip { name, family: Family::Ite, fans, io_lock: false, reads_back: true, alt_fan6: false, controls: 0, late_outputs: false, labels: &[] }
 }
 
 /// LibreHardwareMonitor's `DetectWinbondFintek`, for the Nuvoton chips whose fan
@@ -147,10 +159,15 @@ pub fn nuvoton_chip(id: u8, revision: u8) -> Option<Chip> {
 /// LibreHardwareMonitor takes the id `d42a` for an NCT5585D on a board whose model
 /// is `X870E Nova WiFi`, and reads the duty of its sixth and seventh output at `A09`
 /// and `B09`; on every other board the id is the NCT6796D-R's.
+/// The second tachometer of the N7 Z390's IT8625E is its `AIO_PUMP` header: its owner
+/// saw it follow the Kraken's pump (#122). The other five are not known yet.
 pub fn on_board(chip: Chip, board: Option<&str>) -> Chip {
     let nova = board.is_some_and(|b| b.trim().to_ascii_lowercase().ends_with("x870e nova wifi"));
     if nova && chip.name == "NCT6796D-R" {
         return Chip { name: "NCT5585D", late_outputs: true, ..chip };
+    }
+    if chip.name == "IT8625E" && board.is_some_and(|b| b.trim().eq_ignore_ascii_case("NZXT N7 Z390")) {
+        return Chip { labels: &[(0, "CPU_FAN"), (1, "AIO_PUMP")], ..chip };
     }
     chip
 }
@@ -161,6 +178,7 @@ pub fn ite_chip(id: u16) -> Option<Chip> {
     Some(match id {
         0x8613 => ite("IT8613E", 5),
         0x8620 => ite("IT8620E", 5),
+        0x8625 => Chip { alt_fan6: true, ..ite("IT8625E", 6) },
         0x8628 => ite("IT8628E", 6),
         0x8631 => ite("IT8631E", 2),
         0x8638 => ite("IT8638E", 2),
@@ -181,8 +199,7 @@ pub fn ite_chip(id: u16) -> Option<Chip> {
     })
 }
 
-/// An ITE id as the report gives it, with the name of a chip camless knows and does
-/// not read.
+/// An ITE id for the report, including chips left alone on the second port.
 fn ite_name(id: u16) -> String {
     let name = match id {
         0x8625 => "IT8625E",
@@ -603,8 +620,9 @@ impl Monitor {
                         out.push(None);
                         continue;
                     }
-                    let low = self.checked(io, ITE_FAN_LOW[i])?;
-                    let high = self.checked(io, ITE_FAN_HIGH[i])?;
+                    let (lo, hi) = if i == 5 && self.chip.alt_fan6 { (0x93, 0x94) } else { (ITE_FAN_LOW[i], ITE_FAN_HIGH[i]) };
+                    let low = self.checked(io, lo)?;
+                    let high = self.checked(io, hi)?;
                     out.push(match (low, high) {
                         (Some(low), Some(high)) => ite_rpm(u16::from(high) << 8 | u16::from(low)),
                         _ => None,
@@ -1122,6 +1140,25 @@ mod tests {
     }
 
     #[test]
+    fn it8625_reads_the_alternate_sixth_counter_only_when_enabled() {
+        let mut f = it8686();
+        f.global.insert(CHIP_ID + 1, 0x25);
+        let Slot::Monitor(m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
+        assert_eq!((m.chip.name, m.chip.fans, m.chip.controls), ("IT8625E", 6, 0));
+        assert!(!f.open);
+        assert!(m.answers(&mut f).unwrap());
+        f.writes.clear();
+        f.registers.extend([(0x0c, 0x34), (0x80, 0x46), (0x81, 5), (0x82, 0xff), (0x83, 0xff)]);
+        f.registers.extend([(0x93, 0xa3), (0x94, 2), (0x4c, 0x8c), (0x4d, 0x0a)]);
+        assert_eq!(&m.fans(&mut f).unwrap()[3..], &[Some(500), Some(0), Some(1000)]);
+        assert!(f.writes.iter().all(|&(port, reg)| port == 0xa45 && !matches!(reg, 0x4c | 0x4d)));
+        f.writes.clear();
+        f.registers.insert(0x0c, 0x30);
+        assert_eq!(m.fans(&mut f).unwrap()[5], None);
+        assert!(!f.writes.iter().any(|&(_, reg)| matches!(reg, 0x93 | 0x94)));
+    }
+
+    #[test]
     fn a_monitor_that_does_not_answer_as_its_makers_is_not_trusted() {
         let mut f = nct6798();
         let Slot::Monitor(m) = detect(&mut f, 0).unwrap() else { panic!("no monitor") };
@@ -1272,6 +1309,18 @@ mod tests {
         assert!(m.restore(&mut f, 0, fixed).is_err());
         f.stuck = None;
         m.restore(&mut f, 0, fixed).unwrap();
+    }
+
+    #[test]
+    fn the_n7_z390_names_the_header_its_owner_saw() {
+        let chip = ite_chip(0x8625).unwrap();
+        let n7 = on_board(chip, Some("NZXT N7 Z390"));
+        assert_eq!((n7.label(0), n7.label(1), n7.label(2)), (Some("CPU_FAN"), Some("AIO_PUMP"), None));
+        assert_eq!(Chip { labels: &[], ..n7 }, chip);
+        assert_eq!(on_board(chip, Some("NZXT N7 Z490")), chip);
+        assert_eq!(on_board(chip, None), chip);
+        let other = ite_chip(0x8686).unwrap();
+        assert_eq!(on_board(other, Some("NZXT N7 Z390")), other);
     }
 
     #[test]

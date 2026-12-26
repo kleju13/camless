@@ -16,7 +16,8 @@
 //! fan headers, and with `{"stop": true}` ends the one that runs; `header_scan` in
 //! the status says how it goes.
 
-use crate::daemon::{Event, Snapshot};
+use crate::daemon::{Event, Snapshot, Z3Action};
+use crate::drivers::kraken3::SlotPolicy;
 use crate::games::Session;
 use crate::history::{self, History};
 use crate::q565;
@@ -54,6 +55,7 @@ const MAX_CLIENT_REPLY: u64 = 16 << 20;
 const BUSY_RESPONSE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 21\r\nConnection: close\r\n\r\ntoo many connections\n";
 
 struct ApiContext {
+    last_z3_read: Mutex<Option<Instant>>,
     hosts: [String; 3],
     shared: Arc<Mutex<Snapshot>>,
     history: Arc<Mutex<History>>,
@@ -192,6 +194,7 @@ fn spawn_on(
     let listener = TcpListener::bind(addr).with_context(|| format!("cannot listen on {listen}"))?;
     let bound = listener.local_addr().unwrap_or(addr);
     let ctx = Arc::new(ApiContext {
+        last_z3_read: Mutex::new(None),
         hosts: [
             format!("127.0.0.1:{}", bound.port()),
             format!("localhost:{}", bound.port()),
@@ -537,6 +540,72 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             ctx.stop.store(true, Ordering::SeqCst);
             write_empty(stream, 202)
         }
+        ("POST", "/v1/lcd/z3-memory" | "/v1/lcd/z3-test" | "/v1/lcd/z3-web/preview"
+            | "/v1/lcd/z3-web/live" | "/v1/lcd/z3-web/stop")
+            // The page works in every Windows build, the diagnostics only in betas.
+            if cfg!(test) || (cfg!(windows)
+                && (path.starts_with("/v1/lcd/z3-web/") || env!("CARGO_PKG_VERSION_PRE").starts_with("beta."))) => {
+            if !req.headers("Content-Type").eq(["application/json"]) {
+                return write_empty(stream, 415);
+            }
+            let display = path == "/v1/lcd/z3-test";
+            // Only preview and live can opt into replacing existing web images.
+            // Match the entire body below, including for older beta clients.
+            let replace = camless_core::Z3_REPLACE_SLOTS.as_bytes();
+            let expected: &[u8] = match path {
+                "/v1/lcd/z3-memory" => b"{}",
+                "/v1/lcd/z3-web/preview" | "/v1/lcd/z3-web/live"
+                    if req.headers("Content-Length").eq([replace.len().to_string()]) => replace,
+                _ => br#"{"confirm":true}"#,
+            };
+            if !query.is_empty() || !req.headers("Content-Length").eq([expected.len().to_string()]) || req.headers("Transfer-Encoding").next().is_some()
+                || !matches!(read_exact_body(stream, &req.body_prefix, expected.len())?, Ok(body) if body == expected)
+            {
+                return write_empty(stream, 400);
+            }
+            if let Some(op) = path.strip_prefix("/v1/lcd/z3-web/") {
+                let policy = if expected == replace { SlotPolicy::ReplaceMatching } else { SlotPolicy::KeepExisting };
+                let action = match op {
+                    "preview" => Z3Action::Preview(policy),
+                    "live" => Z3Action::Live(policy),
+                    "stop" => Z3Action::Stop,
+                    _ => return write_empty(stream, 404),
+                };
+                let (reply, result) = std::sync::mpsc::sync_channel(1);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                if ctx.stop.load(Ordering::Relaxed) || ctx.frames.try_send(Event::Z3Web { action, deadline, reply }).is_err() {
+                    return write_text(stream, 503, "service busy");
+                }
+                return match result.recv_timeout(Duration::from_millis(1500)) {
+                    Ok(Ok(())) => respond_json(stream, &json!({ "ok": true })),
+                    Ok(Err(e)) => write_text(stream, 409, &e.to_string()),
+                    Err(_) => write_text(stream, 503, "check the Z3 web page status"),
+                };
+            }
+            {
+                let Ok(mut last) = ctx.last_z3_read.try_lock() else {
+                    return write_text(stream, 409, "LCD check already running");
+                };
+                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                    return write_text(stream, 409, "wait five seconds before checking again");
+                }
+                *last = Some(Instant::now());
+                if display {
+                    return test_z3_display(stream, ctx);
+                }
+            }
+            let (reply, result) = std::sync::mpsc::sync_channel(1);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            if ctx.frames.try_send(Event::Z3Memory { deadline, reply }).is_err() {
+                return write_text(stream, 503, "service could not queue the LCD check");
+            }
+            match result.recv_timeout(Duration::from_millis(1500)) {
+                Ok(Ok(sample)) => respond_json(stream, &sample),
+                // Z3 errors contain the failed step and metadata, never raw HID data.
+                Ok(Err(e)) => write_text(stream, 409, &format!("{e:#}")),
+                Err(_) => write_text(stream, 503, "service did not finish the LCD check in time"),
+            }
+        }
         ("POST", "/v1/board/scan") => {
             // JSON only, as for `/v1/stop`: no web page can start a scan.
             let mut cts = req.headers("Content-Type");
@@ -594,7 +663,7 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
             if cts.next().is_some() || ct != Some("application/octet-stream") {
                 return write_text(stream, 415, "Content-Type must be application/octet-stream");
             }
-            let Some((device, width, height)) = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).frame_target.clone() else {
+            let Some((device, width, height, angle_tenths)) = ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).frame_target.clone() else {
                 return write_text(stream, 409, "no connected LCD is in frames mode");
             };
             if req.headers("Transfer-Encoding").next().is_some() {
@@ -646,8 +715,16 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
                     return write_text(stream, 400, &msg);
                 }
             };
-            // Encoded here, so the cooling loop only has to send it.
-            let code = match ctx.frames.try_send(Event::Frame { device, q565: q565::encode(width, height, &pixels) }) {
+            // Keep the driver's quarter-turn path. For a precise angle, sample on
+            // this worker and bypass the driver's rotation to avoid turning twice.
+            let frame = if angle_tenths % 900 == 0 {
+                Event::Frame { device, q565: q565::encode(width, height, &pixels) }
+            } else {
+                let mut out = Vec::new();
+                q565::encode_rotated_into(width, height, &pixels, angle_tenths, &mut Vec::new(), &mut out);
+                Event::ReadyFrame { device, q565: out.into(), rotated: true }
+            };
+            let code = match ctx.frames.try_send(frame) {
                 Ok(()) => 202,
                 // The device is still busy with earlier frames; the client should slow down.
                 Err(TrySendError::Full(_)) => 429,
@@ -657,6 +734,50 @@ fn handle_request(stream: &mut TcpStream, req: &RawRequest, ctx: &ApiContext) ->
         }
         _ => write_empty(stream, 404),
     }
+}
+
+// Probe WinUSB on the HTTP worker, never on the fan-control thread. The Z3
+// has a separate HID interface for display selection. Do not send bulk data.
+#[cfg(not(test))]
+fn z3_usb_probe(ctx: &ApiContext) -> Result<&'static str> {
+    let running = crate::drivers::vendor::running_processes();
+    anyhow::ensure!(!running.is_empty() && !running.contains("nzxt cam.exe"), "check that NZXT CAM is closed");
+    {
+        let snap = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(!snap.status.header_scan.as_ref().is_some_and(|s| s.running), "fan scan running");
+        let mut devices = snap.status.devices.iter().filter(|d| d.id.split('#').next() == Some("kraken-z3"));
+        anyhow::ensure!(devices.next().is_some_and(|d| d.connected && d.firmware.as_deref() == Some("5.11.0"))
+            && devices.next().is_none(), "connect exactly one Z3 on firmware 5.11.0");
+    }
+    let model = &crate::drivers::kraken3::Z3;
+    let mut devices = nusb::list_devices().map_err(|_| anyhow::anyhow!("could not list USB devices"))?
+        .filter(|d| d.vendor_id() == model.vid && d.product_id() == model.pid);
+    let device = devices.next().context("Z3 USB device not found")?;
+    anyhow::ensure!(devices.next().is_none(), "multiple Kraken Z3 devices detected");
+    let Ok(dev) = device.open() else { return Ok("could not open device") };
+    let Ok(_interface) = dev.claim_interface(0) else { return Ok("could not claim interface 0") };
+    Ok("interface 0 opened")
+}
+
+fn test_z3_display(stream: &mut TcpStream, ctx: &ApiContext) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    #[cfg(not(test))]
+    let usb = match z3_usb_probe(ctx) {
+        Ok(note) => note,
+        Err(e) => return write_text(stream, 409, &e.to_string()),
+    };
+    #[cfg(test)]
+    let usb = "simulated";
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    if Instant::now() >= deadline || ctx.stop.load(Ordering::Relaxed) || ctx.frames.try_send(Event::Z3Test { deadline, reply }).is_err() {
+        return write_text(stream, 503, "could not start LCD test");
+    }
+    let (ok, message) = match result.recv_timeout(Duration::from_secs(9)) {
+        Ok(Ok(message)) => (true, message),
+        Ok(Err(e)) => (false, format!("{e:#}")),
+        Err(_) => (false, "LCD test interrupted. Check the display and service.".into()),
+    };
+    respond_json(stream, &json!({ "usb": usb, "ok": ok, "message": message }))
 }
 
 /// Whether a browser sent this for a page that is not the API's own: one with an
@@ -755,7 +876,7 @@ fn round(v: Option<f32>, places: i32) -> Option<f64> {
     v.map(|v| (v as f64 * k).round() / k)
 }
 
-/// CAM's monitoring object: loads are 0..1, memory in MB. `kraken` is the first
+/// CAM's monitoring object: loads are 0..1, memory in MB, the CPU's speed in MHz. `kraken` is the first
 /// device with a liquid sensor, its pump and its first fan.
 pub fn monitoring(s: &Snapshot) -> Value {
     let r = &s.readings;
@@ -786,6 +907,7 @@ pub fn monitoring(s: &Snapshot) -> Value {
             "temperature": round(r.cpu_temp_c, 1),
             "load": round(r.cpu_load_pct.map(|l| l / 100.0), 3),
             "power": round(r.cpu_power_w, 1),
+            "frequency": round(r.cpu_mhz, 0),
         }],
         "gpus": gpus,
         "kraken": kraken,
@@ -796,6 +918,15 @@ pub fn monitoring(s: &Snapshot) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages made for CAM read the CPU's speed as `frequency`, a number in MHz.
+    #[test]
+    fn pages_get_the_cpu_speed_the_way_cam_gives_it() {
+        let mut snap = Snapshot::default();
+        assert!(monitoring(&snap)["cpus"][0]["frequency"].is_null());
+        snap.readings.cpu_mhz = Some(4849.6);
+        assert_eq!(monitoring(&snap)["cpus"][0]["frequency"], json!(4850.0));
+    }
 
     #[test]
     fn history_queries_parse() {
@@ -837,11 +968,11 @@ mod tests {
     }
 
     fn start_test_api(
-        frame_target: Option<(&str, u16, u16)>,
+        frame_target: Option<(&str, u16, u16, u16)>,
     ) -> (SocketAddr, std::sync::mpsc::Receiver<Event>, &'static AtomicBool) {
         let mut snap = Snapshot::default();
         snap.status.version = "test".into();
-        snap.frame_target = frame_target.map(|(d, w, h)| (d.to_string(), w, h));
+        snap.frame_target = frame_target.map(|(d, w, h, angle)| (d.to_string(), w, h, angle));
         let shared = Arc::new(Mutex::new(snap));
         let history = Arc::new(Mutex::new(History::new(None)));
         let games = Arc::new(Mutex::new(Vec::new()));
@@ -927,7 +1058,7 @@ mod tests {
 
     #[test]
     fn stalled_clients_do_not_block_status_or_stop() {
-        let (addr, _rx, stop) = start_test_api(Some(("kraken", 4, 4)));
+        let (addr, _rx, stop) = start_test_api(Some(("kraken", 4, 4, 0)));
         let host = addr.to_string();
 
         // Open two slowloris connections: one partial header, one POST withholding its frame body.
@@ -963,8 +1094,125 @@ mod tests {
     }
 
     #[test]
+    fn z3_web_commands_are_explicit_and_never_accept_a_url_or_frame() {
+        let (addr, rx, stop) = start_test_api(None);
+        let post = |action: &str, body: &str, headers: &str| {
+            let req = format!("POST /v1/lcd/z3-web/{action} HTTP/1.0\r\nHost: {addr}\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len());
+            raw_exchange(addr, req.as_bytes()).0
+        };
+        let json = "Content-Type: application/json\r\n";
+        let confirm = r#"{"confirm":true}"#;
+        let replace = r#"{"confirm":true,"replace_slots":true}"#;
+        assert_eq!(post("preview", confirm, "Origin: https://example.com\r\n"), 403);
+        assert_eq!(post("preview", replace, "Origin: https://example.com\r\n"), 403);
+        assert_eq!(post("stop", replace, json), 400);
+        assert_eq!(post("preview", r#"{"confirm":true,"replace_slots":null}"#, json), 400);
+        assert_eq!(post("preview", r#"{"confirm":null,"replace_slots":true}"#, json), 400);
+        assert_eq!(post("live", r#"{"confirm":true,"replace_slots":true,"slot":1}"#, json), 400);
+        assert_eq!(post("preview", confirm, "Content-Type: text/plain\r\n"), 415);
+        assert_eq!(post("live", "{}", json), 400);
+        assert_eq!(post("live", r#"{"confirm":null}"#, json), 400);
+        assert_eq!(post("preview", r#"{"confirm":true,"url":"http://example.com/"}"#, json), 400);
+        assert_eq!(post("preview?slot=1", confirm, json), 400);
+        assert_eq!(post("frame", confirm, json), 404);
+        assert!(rx.try_recv().is_err());
+        for (path, body, expected) in [
+            ("preview", confirm, Z3Action::Preview(SlotPolicy::KeepExisting)),
+            ("live", confirm, Z3Action::Live(SlotPolicy::KeepExisting)),
+            ("preview", replace, Z3Action::Preview(SlotPolicy::ReplaceMatching)),
+            ("live", replace, Z3Action::Live(SlotPolicy::ReplaceMatching)),
+            ("stop", confirm, Z3Action::Stop),
+        ] {
+            std::thread::scope(|s| {
+                let worker = s.spawn(|| post(path, body, json));
+                let Event::Z3Web { action, reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+                assert_eq!(action, expected);
+                reply.send(Ok(())).unwrap();
+                assert_eq!(worker.join().unwrap(), 200);
+            });
+        }
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn z3_screen_test_requires_confirmation_and_rejects_concurrent_requests() {
+        let (addr, rx, stop) = start_test_api(None);
+        let post = |query: &str, ct: &str, body: &str| {
+            let req = format!("POST /v1/lcd/z3-test{query} HTTP/1.0\r\nHost: {addr}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            raw_exchange(addr, req.as_bytes())
+        };
+        let json = "application/json";
+        let confirm = r#"{"confirm":true}"#;
+        assert_eq!(post("", "text/plain", confirm).0, 415);
+        assert_eq!(post("", json, "{}").0, 400);
+        assert_eq!(post("", json, r#"{"confirm":null}"#).0, 400);
+        assert_eq!(post("", json, r#"{"confirm":true,"slot":4}"#).0, 400);
+        assert_eq!(post("?slot=4", json, confirm).0, 400);
+        assert!(rx.try_recv().is_err());
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| post("", json, confirm));
+            let Event::Z3Test { reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+            assert_eq!(post("", json, confirm).0, 409);
+            assert!(rx.try_recv().is_err());
+            reply.send(Ok("switches confirmed".into())).unwrap();
+            let (code, _, body) = worker.join().unwrap();
+            assert_eq!(code, 200);
+            let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(data, json!({"usb":"simulated", "ok":true, "message":"switches confirmed"}));
+        });
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn memory_check_only_accepts_a_fixed_query_and_limits_repeats() {
+        let (addr, rx, stop) = start_test_api(None);
+        let post = |ct: &str, body: &str| {
+            let req = format!("POST /v1/lcd/z3-memory HTTP/1.0\r\nHost: {addr}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            raw_exchange(addr, req.as_bytes())
+        };
+        assert_eq!(post("text/plain", "{}").0, 415);
+        assert_eq!(post("application/json", "[1]").0, 400);
+        assert!(rx.try_recv().is_err());
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| post("application/json", "{}"));
+            let Event::Z3Memory { reply, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+            reply.send(Err(anyhow::anyhow!("HID read failed").context("LCD slot 6"))).unwrap();
+            let (code, _, body) = worker.join().unwrap();
+            assert_eq!(code, 409);
+            assert_eq!(body, "LCD slot 6: HID read failed");
+        });
+        let (code, _, body) = post("application/json", "{}");
+        assert_eq!(code, 409);
+        assert!(body.contains("five seconds"));
+        assert!(rx.try_recv().is_err());
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn precise_lcd_frames_arrive_rotated_once_in_both_input_formats() {
+        let (addr, rx, stop) = start_test_api(Some(("kraken", 3, 3, 1276)));
+        for bytes in [vec![255, 0, 0, 255], vec![0xf8, 0]] {
+            let mut body = vec![0; bytes.len() * 9];
+            body[bytes.len()..2 * bytes.len()].copy_from_slice(&bytes);
+            let mut req = format!("POST /v1/lcd/frame HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+            req.extend_from_slice(&body);
+            assert_eq!(raw_exchange(addr, &req).0, 202);
+            let Event::ReadyFrame { device, q565, rotated: true } = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+                panic!("expected a pre-rotated frame");
+            };
+            assert_eq!(device, "kraken");
+            let (w, h, pixels) = q565::decode(&q565).unwrap();
+            assert_eq!((w, h), (3, 3));
+            // Top centre moved clockwise to the lower right.
+            assert!(pixels[8] > pixels[5] && pixels[5] > 0);
+            assert_eq!(pixels[1], 0);
+        }
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
     fn lcd_frame_validates_length_encoding_and_accepts_frames() {
-        let (addr, rx, _stop) = start_test_api(Some(("kraken", 2, 2)));
+        let (addr, rx, _stop) = start_test_api(Some(("kraken", 2, 2, 0)));
         let host = addr.to_string();
 
         // Missing Content-Length -> 411.
