@@ -63,7 +63,7 @@ def check(page, z3=False):
     assert not field.count()
     assert page.get_by_role("radio", name="0°", exact=True).is_checked()
     cancel.click()
-    page.get_by_role("radio", name="Web page (beta)" if z3 else "Frames from a program").click()
+    page.get_by_role("radio", name="Web page (experimental)" if z3 else "Frames from a program").click()
     rotate.click()
     assert field.input_value() == "37.6"
     field.fill("359.9")
