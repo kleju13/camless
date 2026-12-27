@@ -180,9 +180,14 @@ pub struct Readings {
     pub ram_total_gb: Option<f32>,
 }
 
+/// The CPU's speed, shown and recorded but never followed by a curve: it jumps with
+/// every burst of load and says little about heat.
+pub const CPU_CLOCK: &str = "cpu.clock";
+
 impl Readings {
     /// Host sensors by the ids curves use. CPU temperature is listed even without a
-    /// reading, so a curve can name it before PawnIO is set up.
+    /// reading, so a curve can name it before PawnIO is set up. The CPU's speed is only
+    /// listed with one: not every PC has it.
     pub fn list(&self, gpu: bool) -> Vec<Sensor> {
         let s = |id: &str, name: &str, unit, value| Sensor { id: id.into(), name: name.into(), unit, value };
         let mut out = vec![
@@ -190,6 +195,9 @@ impl Readings {
             s("cpu.load", "CPU load", Unit::Percent, self.cpu_load_pct),
             s("cpu.power", "CPU power", Unit::Watt, self.cpu_power_w),
         ];
+        if self.cpu_mhz.is_some() {
+            out.push(s(CPU_CLOCK, "CPU speed", Unit::Megahertz, self.cpu_mhz));
+        }
         if gpu {
             out.extend([
                 s("gpu.temp", "GPU temperature", Unit::Celsius, self.gpu_temp_c),
@@ -441,6 +449,15 @@ impl Nvml {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn cpu_speed_is_listed_only_with_a_reading() {
+        let mut r = Readings::default();
+        assert!(r.list(true).iter().all(|s| s.id != CPU_CLOCK));
+        r.cpu_mhz = Some(4849.6);
+        let clock = r.list(false).into_iter().find(|s| s.id == CPU_CLOCK).unwrap();
+        assert_eq!((clock.unit, clock.value), (Unit::Megahertz, Some(4849.6)));
+    }
 
     #[test]
     fn pawnio_module_rejects_unc_and_device_paths() {

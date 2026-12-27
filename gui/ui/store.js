@@ -206,7 +206,7 @@
 
   /* --------------------------------------------------------------- sensors */
 
-  const UNIT = { celsius: '°C', percent: '%', watt: 'W' };
+  const UNIT = { celsius: '°C', percent: '%', watt: 'W', megahertz: 'MHz' };
   const FALLBACK_SENSORS = [
     ['cpu.temp', 'CPU temperature', 'celsius'], ['cpu.load', 'CPU load', 'percent'], ['cpu.power', 'CPU power', 'watt'],
     ['gpu.temp', 'GPU temperature', 'celsius'], ['gpu.load', 'GPU load', 'percent'], ['gpu.power', 'GPU power', 'watt'],
@@ -220,7 +220,7 @@
     for (const c of curves()) if (c.sensor && !out.some((s) => s.id === c.sensor)) out.push({ id: c.sensor, name: c.sensor, unit: unitGuess(c.sensor), value: null });
     return out;
   }
-  const unitGuess = (id) => (/load$/.test(id || '') ? 'percent' : /power$/.test(id || '') ? 'watt' : 'celsius');
+  const unitGuess = (id) => (/load$/.test(id || '') ? 'percent' : /power$/.test(id || '') ? 'watt' : /clock$/.test(id || '') ? 'megahertz' : 'celsius');
   const sensor = (id) => sensors().find((s) => s.id === id) || null;
   const value = (id) => { const s = st.status && st.status.sensors.find((x) => x.id === id); return s ? s.value : null; };
   const unitOf = (id) => (sensor(id) || { unit: unitGuess(id) }).unit;

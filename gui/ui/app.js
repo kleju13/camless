@@ -31,6 +31,7 @@
     const u = S.unitOf(id);
     if (u === 'celsius') return K.temp(v, dp);
     if (u === 'percent') return `${Math.round(v)}%`;
+    if (u === 'megahertz') return `${(v / 1000).toFixed(2)} GHz`;
     return `${Math.round(v)} W`;
   }
   function axisText(id, t) {
@@ -1238,7 +1239,8 @@
   // Liquid first, then CPU and GPU, then everything else the daemon reads.
   function sourceOptions(current) {
     const rank = (s) => (S.isLiquid(s.id) ? 0 : s.id === 'cpu.temp' ? 1 : s.id === 'gpu.temp' ? 2 : s.unit === 'celsius' ? 3 : s.unit === 'percent' ? 4 : 5);
-    const opts = S.sensors().slice().sort((a, b) => rank(a) - rank(b)).map((s) => ({ value: s.id, label: S.sourceLabel(s.id), desc: s.value == null ? 'no reading' : reading(s.id, s.value) }));
+    // The service gives curves no CPU speed.
+    const opts = S.sensors().filter((s) => s.unit !== 'megahertz').sort((a, b) => rank(a) - rank(b)).map((s) => ({ value: s.id, label: S.sourceLabel(s.id), desc: s.value == null ? 'no reading' : reading(s.id, s.value) }));
     if (current && !opts.some((o) => o.value === current)) opts.push({ value: current, label: current, desc: 'not found' });
     return opts;
   }
@@ -2825,7 +2827,7 @@
     const fans = S.fans().filter((f) => f.hw && f.hw.connected !== false && !quietSensor(f.id))
       .map((f) => ({ id: `${f.id}.rpm`, label: fanLabel(f.id), now: () => { const x = S.fan(f.id); return x && x.hw ? x.hw.rpm : null; } }));
     const stat = (id, label) => ({ label, value: () => (hasSensor(id) ? reading(id, S.value(id)) : null) });
-    const chip = (id, title) => ({ id: `hero:${id}`, title, kind: 'temp', hero: true, mark: tempLimits(id)[0], markWarm: true, series: sensorsOf([[id, title]]), stats: [stat(id.replace('.temp', '.load'), 'Load'), stat(id.replace('.temp', '.power'), 'Power')] });
+    const chip = (id, title) => ({ id: `hero:${id}`, title, kind: 'temp', hero: true, mark: tempLimits(id)[0], markWarm: true, series: sensorsOf([[id, title]]), stats: [stat(id.replace('.temp', '.load'), 'Load'), stat(id.replace('.temp', '.power'), 'Power'), stat(id.replace('.temp', '.clock'), 'Speed')] });
     const coolers = liquid.map((s) => {
       const d = S.device(s.id.split('.')[0]), pump = d && d.fans.find((f) => f.pump), fans = d ? d.fans.filter((f) => !f.pump) : [];
       const stats = [];
@@ -2837,19 +2839,21 @@
       chip('cpu.temp', 'CPU'), chip('gpu.temp', 'GPU'), ...coolers,
       { id: 'load', title: 'Load, %', kind: 'load', series: sensorsOf([['cpu.load', 'CPU'], ['gpu.load', 'GPU'], ['ram.load', 'Memory']]) },
       { id: 'power', title: 'Power, W', kind: 'power', series: sensorsOf([['cpu.power', 'CPU'], ['gpu.power', 'GPU']]) },
+      { id: 'clock', title: 'CPU speed, GHz', kind: 'clock', series: sensorsOf([['cpu.clock', 'CPU']]) },
       { id: 'fans', title: 'Fans and pump, RPM', kind: 'rpm', series: fans },
       // Frame rates are recorded only while Games is on.
       gamesOn() ? { id: 'fps', title: 'Frame rate, fps', kind: 'fps', series: [{ id: 'fps', label: 'Game in front', now: () => { const g = S.status && S.status.game; return g ? g.fps : null; } }] } : null,
     ].filter((p) => p && p.series.length);
   }
 
-  // A temperature is drawn in the unit picked in Settings, so its grid lines are round.
-  const histConv = (kind) => (kind === 'temp' ? K.toUnit : (v) => v);
+  // A temperature is drawn in the unit picked in Settings and a clock in GHz, so their
+  // grid lines are round.
+  const histConv = (kind) => (kind === 'temp' ? K.toUnit : kind === 'clock' ? (v) => v / 1000 : (v) => v);
   const NICE = [0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000];
   // A round step that fits `range` in at most `most` steps, a power of ten past the table.
   const niceStep = (range, most) => NICE.filter((k) => k !== 2.5 || most > 4).find((k) => range / k <= most) ?? 10 ** Math.ceil(Math.log10(range / most));
   // The least a chart zooms in to on its values, in drawn units.
-  const HIST_LEAST = { temp: 0.5, load: 1, power: 2, rpm: 20, fps: 2 };
+  const HIST_LEAST = { temp: 0.5, load: 1, power: 2, clock: 0.1, rpm: 20, fps: 2 };
 
   /* { lo, hi, step, label } of an axis around the readings from lo0 to hi0 (drawn
      units), in at most `most` steps, or over `zoom`, [lo, hi], when the chart is zoomed
@@ -2874,13 +2878,13 @@
       const half = step / 2;
       [lo, hi] = [Math.floor(a / half) * half, Math.ceil(b / half) * half];
     } else {
-      const least = kind === 'power' ? 50 : kind === 'rpm' ? 1000 : 60;
+      const least = kind === 'power' ? 50 : kind === 'rpm' ? 1000 : kind === 'clock' ? 2 : 60;
       const want = Math.max(least, (hi0 ?? 0) * 1.06);
       step = niceStep(want, most);
       [lo, hi] = [0, Math.ceil(want / (step / 4)) * (step / 4)];
     }
     const dp = (String(step).split('.')[1] || '').length;
-    const unit = kind === 'temp' ? '°' : kind === 'load' ? '%' : kind === 'power' ? ' W' : '';
+    const unit = kind === 'temp' ? '°' : kind === 'load' ? '%' : kind === 'power' ? ' W' : kind === 'clock' ? ' GHz' : '';
     return { lo, hi, step, label: kind === 'rpm' ? (v) => K.rpm(v) : (v) => `${v.toFixed(dp)}${unit}` };
   }
 

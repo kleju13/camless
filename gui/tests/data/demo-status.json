@@ -260,6 +260,12 @@
    "value": null
   },
   {
+   "id": "cpu.clock",
+   "name": "CPU speed",
+   "unit": "megahertz",
+   "value": 4849.6
+  },
+  {
    "id": "gpu.temp",
    "name": "GPU temperature",
    "unit": "celsius",

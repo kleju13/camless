@@ -79,7 +79,7 @@ Experimental and off by default (`[devices] gpu = true` or *Settings → Devices
 
 ## History
 
-The service records every sensor plus fan speeds and duties:
+The service records every sensor plus fan speeds and duties. The CPU's speed (`cpu.clock`, averaged over its cores) is recorded and shown, but a curve cannot follow it: a curve that names it holds the failsafe duty.
 
 - **In memory:** the last hour at 1-second resolution.
 - **On disk:** per-minute average and maximum in daily UTC CSV files under `history/` (in [the service's data folder](#service-data-files)), retained for 30 days (~300 KB/day with a Kraken and Control Hub).

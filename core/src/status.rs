@@ -343,6 +343,7 @@ pub enum Unit {
     Celsius,
     Percent,
     Watt,
+    Megahertz,
 }
 
 impl Unit {
@@ -351,6 +352,7 @@ impl Unit {
             Unit::Celsius => "°C",
             Unit::Percent => "%",
             Unit::Watt => "W",
+            Unit::Megahertz => "MHz",
         }
     }
 }

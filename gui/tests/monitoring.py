@@ -52,6 +52,16 @@ def check(page):
         }""")
         return page.locator(".cam-hgrid canvas").evaluate_all("cs => cs.map(c => c.clientHeight)")
 
+    # The CPU's speed, asked for in #126, is on the CPU card and has its own chart.
+    page.get_by_text("4.85 GHz").first.wait_for()
+    assert "4.85 GHz" in page.locator(".cam-hero", has=page.get_by_role("heading", name="CPU")).inner_text()
+    assert "CPU speed, GHz" in page.locator(".cam-hgrid h3").all_text_contents()
+
+    # Four charts in a row are narrow enough for borders to change their height, so the
+    # layout that Reset goes back to is measured without them.
+    page.set_viewport_size({"width": 2560, "height": 1440})
+    plain = heights()
+
     click("Layout")
     page.get_by_role("switch", name="Chart borders").click()
     for width, height in [(900, 560), (1312, 868), (2560, 1440)]:
@@ -73,7 +83,7 @@ def check(page):
     click("Reset layout")
     page.reload()
     page.wait_for_selector('.cam-hist[data-size="default"]:not(.bordered)')
-    assert heights() == sizes[1]
+    assert heights() == plain
     assert not page.locator(".cam-hgrid .big").count()
 
     # Exercise the actual hit targets, including a move between rows.
@@ -107,8 +117,8 @@ def check(page):
     def widths():
         return grid.locator("canvas").evaluate_all("cs => cs.map(c => c.clientWidth)")
 
-    page.get_by_label("Size of CPU").select_option("compact")
-    page.get_by_label("Size of GPU").select_option("large")
+    page.get_by_label("Size of CPU", exact=True).select_option("compact")
+    page.get_by_label("Size of GPU", exact=True).select_option("large")
     before = heights()
     assert before[0] > before[2] > before[1]
     drag("Adjust CPU height", 0, 57)
@@ -149,7 +159,7 @@ def check(page):
     assert heights()[:2] == custom[:2]
 
     click("Layout")
-    page.get_by_label("Size of CPU").select_option("auto")
+    page.get_by_label("Size of CPU", exact=True).select_option("auto")
     assert heights()[1] != custom[1]
     click("Reset layout")
     assert names() == original

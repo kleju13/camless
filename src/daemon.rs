@@ -16,7 +16,7 @@ use crate::drivers::{self, Driver, Found, Reading};
 use crate::games::Games;
 use crate::history::History;
 use crate::scan::{self, Scan};
-use crate::sensors::{Readings, Sensors};
+use crate::sensors::{Readings, Sensors, CPU_CLOCK};
 use crate::web;
 use camless_core::config::{self, Config, Lcd, LcdMode};
 use camless_core::curve::{DeviceCurve, Duty, Engine};
@@ -233,6 +233,12 @@ struct Rendering {
     shown: bool,
 }
 
+/// What curves can follow: every reading but the CPU's speed. A curve that names that
+/// one has no reading, so its fans hold the failsafe duty.
+fn curve_values(sensors: &[Sensor]) -> HashMap<&str, f32> {
+    sensors.iter().filter(|s| s.id != CPU_CLOCK).filter_map(|s| Some((s.id.as_str(), s.value?))).collect()
+}
+
 impl Daemon {
     /// `cfg_error` says why the file at `cfg_path` is not what `cfg` came from.
     pub fn new(
@@ -303,6 +309,8 @@ impl Daemon {
             let is_host = host.iter().any(|s| s.id == sensor);
             let why = if sensor == "cpu.temp" && !self.sensors.has_cpu_temp() {
                 crate::sensors::NO_CPU_TEMP
+            } else if sensor == CPU_CLOCK {
+                "a curve cannot follow the CPU's speed"
             } else if sensor.starts_with("gpu.") && !is_host {
                 if cfg!(windows) { "no GPU sensors" } else { "no NVIDIA or AMD GPU sensors" }
             } else {
@@ -422,7 +430,7 @@ impl Daemon {
         self.step_scan();
         let readings = self.sensors.read();
         let sensors = self.sensors_now(&readings);
-        let values: HashMap<&str, f32> = sensors.iter().filter_map(|s| Some((s.id.as_str(), s.value?))).collect();
+        let values = curve_values(&sensors);
         let critical = self.has_critical_liquid();
         self.engine.step(&|id| values.get(id).copied(), dt, critical);
         self.drive(false);
@@ -1529,6 +1537,14 @@ mod tests {
             d.sensors_now(&Readings::default()).iter().find(|s| s.id == "cooler.liquid").and_then(|s| s.value),
             None
         );
+    }
+
+    #[test]
+    fn a_curve_cannot_follow_the_cpu_speed() {
+        let readings = Readings { cpu_load_pct: Some(20.0), cpu_mhz: Some(4800.0), ..Default::default() };
+        let sensors = readings.list(false);
+        assert!(sensors.iter().any(|s| s.id == CPU_CLOCK));
+        assert_eq!(curve_values(&sensors), HashMap::from([("cpu.load", 20.0)]));
     }
 
     #[test]
