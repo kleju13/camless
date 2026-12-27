@@ -105,7 +105,7 @@ Linux runs the same drivers via hidraw and usbfs without root. Differences from 
 
 ## Not done yet
 
-- NZXT H1 V2, HUE 2 Motherboard and lighting on 3+6 channel RGB & Fan Controllers (`2011`, `201f`).
+- NZXT H1 V2, HUE 2 Motherboard and lighting on one 3+6 channel RGB & Fan Controller (`201f`).
 - Frame rate capture on Linux.
 - Lian Li wireless controllers, multi-effect lighting on third-party hubs and hardware verification of experimental drivers.
 

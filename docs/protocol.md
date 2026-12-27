@@ -263,7 +263,7 @@ After an acknowledged setup and a failed transfer with `replace_slots` and an al
 
 - **Smart Device V2:** `1e71:2006`, `200d` (experimental), `200f` (lighting verified fw 1.13.0, #88). 3 fans, 2 LED channels.
 - **RGB & Fan Controller:** `2009`, `200e` (experimental), `2010` (verified fw 1.13.0, Linux, #95). 3 fans, 2 LED channels.
-- **RGB & Fan Controller (3+6 ch):** `2011`, `201f` (experimental, fans only), `2019` (verified fw 1.7.0, #126), `2020` (verified fw 1.7.0, Reddit & #68). 3 fans, 6 LED channels.
+- **RGB & Fan Controller (3+6 ch):** `2011` (experimental), `201f` (experimental, fans only), `2019` (verified fw 1.7.0, #126), `2020` (verified fw 1.7.0, Reddit & #68). 3 fans, 6 LED channels.
 - **HUE 2 / HUE 2 Ambient:** `2001` (4 LEDs, experimental), `2002` (2 LEDs, verified fw 2.6.0, #68; no ambient mode).
 
 Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Controller`.
@@ -275,7 +275,9 @@ Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Contr
   - **Firmware:** `10 01` → `11 01`, version at `[0x11..0x13]`.
   - **Lighting (`28 03` layout):** Single report `28 03 <ch> 00 <mode> <speed 0..4> 00 <01 backward> <color count> 00` + GRB colors. Channels are bitmasks (`1 << i`: `01`, `02`, up to `20`). Modes: `00` fixed/off (speed `02`), `01` fading, `02` spectrum wave, `04` covering marquee, `06` pulse, `07` breathing, `08` candle, `0b` rainbow flow, `0c` super rainbow, `0d` rainbow pulse.
 - **3+6 channel controller quirks:**
-  - `2011`, `201f`: ignore `28 03` (liquidctl #541; only `22 10`/`22 11`/`22 a0` `super-fixed` worked before lighting was disabled). camless drives fans only until a `camless report` shows whether they have report `2a`.
+  - `2011`, `201f`: ignore `28 03` (liquidctl #541; only `22 10`/`22 11`/`22 a0` `super-fixed` worked before lighting was disabled).
+  - `2011`: up to 0.6.3 fans only. The [report of one with firmware 1.7.0](https://github.com/kleju13/camless/issues/129) has the `2019`'s output reports: `2a` and no `28`. After 0.6.3 it gets the same `2A 04` on bits `01..20`. Not confirmed on hardware yet.
+  - `201f`: fans only until a `camless report` shows whether it has report `2a`.
   - `2019`: up to 0.6.3-beta.14 fans only, like the two above. The [report of one with firmware 1.7.0](https://github.com/kleju13/camless/issues/126) has output reports `10 12 20 22 24 26 2a 60 62 66 f2 fe e2 f4`: no `28`, and the same as the `2020` but for `2c 1c`. From 0.6.3-beta.15 it gets the `2020`'s `2A 04` on bits `01..20`, and [its owner confirmed](https://github.com/kleju13/camless/issues/126#issuecomment-8068021979) the colors on `led1`, `led2`, `led5` (AER RGB 2) and `led6` (HUE 2 Underglow), and the fan curves. `led3` and `led4` were empty.
   - The LED channels are not tied to the fan ports: that owner has the cooler's fans on `led2` with fan port 2 empty, so an empty port says nothing about the channel with its number.
   - `2020`: fw 1.7.0 lacks output report `28` in its descriptor (`10 12 20 22 24 26 2a 60 62 66 f2 fe e2 f4 2c 1c`). camless uses the RGB Controller `2A 04` layout on bits `01..20` (confirmed working on hardware; a CAM capture is still welcome to verify bit-to-port order).

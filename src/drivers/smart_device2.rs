@@ -21,11 +21,11 @@
 //! build and parse. The rest is older: the fan reports start after `60 03` where the
 //! hub takes `66 01`, the firmware comes from `10 01`, and LED channels are bits,
 //! `1 << i`. The lights take the `28 03` layout (`SmartDevice2`), except on the RGB
-//! Controller and the 3+6 channel `2019` and `2020`, which take `2A 04` with a fixed LED
-//! count (`Nzxt2023RgbController`).
+//! Controller and the 3+6 channel `2011`, `2019` and `2020`, which take `2A 04` with a
+//! fixed LED count (`Nzxt2023RgbController`).
 //!
-//! The 3+6 channel controllers `2011` and `201f` get no lighting: they ignore `28 03`,
-//! and liquidctl disabled their lights for it (#541). Their fans work.
+//! The 3+6 channel controllers `2011` and `201f` ignore `28 03`, and liquidctl disabled
+//! their lights for it (#541). Their fans work. The `201f` gets no lighting here either.
 //!
 //! The `2020` is in `SmartDevice2` with six LED channels, but one with firmware 1.7.0
 //! has no output report `28` in its report descriptor, and its lights did not change
@@ -37,8 +37,11 @@
 //! The `2019` (firmware 1.7.0, #126) has no report `28` either. Its output reports are
 //! `10 12 20 22 24 26 2a 60 62 66 f2 fe e2 f4`: the ones the N7 Z790 (`201d`) has, whose
 //! lights took `2A 04`, and the fans'. It takes `2A 04` too: its owner saw the right
-//! colors on four channels on 0.6.3-beta.15. The descriptors of a `2011` and a `201f`
-//! are not known.
+//! colors on four channels on 0.6.3-beta.15.
+//!
+//! A `2011` with firmware 1.7.0 (#129) has the `2019`'s output reports, byte for byte, so
+//! it gets the same `2A 04`. Nobody has seen its lights take that yet. The descriptor of a
+//! `201f` is not known.
 //!
 //! Sources: liquidctl `smart_device.py` (`SmartDevice2`, `Nzxt2023RgbController`) with
 //! #541, which logged liquidctl's writes to a `2011` and its replies, and #690, the RGB
@@ -89,7 +92,7 @@ pub enum Layout {
     /// `28 03`, liquidctl's `SmartDevice2`.
     Hue2,
     /// `2A 04` with 8 for the LED count, liquidctl's `Nzxt2023RgbController`; also
-    /// for the `2019` and the `2020`.
+    /// for the `2011`, the `2019` and the `2020`.
     Rgb2023,
 }
 
@@ -101,14 +104,15 @@ pub struct Channels {
     pub layout: Layout,
 }
 
-/// liquidctl's `_MATCHES`, with the motherboards and the lights of the `2019` and `2020`.
+/// liquidctl's `_MATCHES`, with the motherboards and the lights of the `2011`, `2019` and
+/// `2020`.
 pub fn channels(pid: u16) -> Option<Channels> {
     let (fans, lights, layout) = match pid {
         0x2006 | 0x200d | 0x200f | 0x2009 | 0x200e | 0x2010 => (3, 2, Layout::Hue2),
-        // Six on the board, but they ignore `28 03` (liquidctl#541).
-        0x2011 | 0x201f => (3, 0, Layout::Hue2),
+        // Six on the board, but it ignores `28 03` (liquidctl#541).
+        0x201f => (3, 0, Layout::Hue2),
         // Their descriptors have no report `28`, but the RGB Controller's `2a`.
-        0x2019 | 0x2020 => (3, 6, Layout::Rgb2023),
+        0x2011 | 0x2019 | 0x2020 => (3, 6, Layout::Rgb2023),
         0x2001 => (0, 4, Layout::Hue2),
         0x2002 => (0, 2, Layout::Hue2),
         0x2005 => (Z390_PORTS, 3, Layout::Hue2),
@@ -601,9 +605,10 @@ mod tests {
     #[test]
     fn channels_follow_liquidctl() {
         for (pid, fans, lights, layout) in LIQUIDCTL {
-            // Where camless differs: liquidctl has no lights on the `2019` (#126).
-            let lights = if pid == 0x2019 { 6 } else { lights };
-            let layout = if matches!(pid, 0x2019 | 0x2020) { Layout::Rgb2023 } else { layout };
+            // Where camless differs: liquidctl has no lights on the `2011` (#129) and the
+            // `2019` (#126).
+            let lights = if matches!(pid, 0x2011 | 0x2019) { 6 } else { lights };
+            let layout = if matches!(pid, 0x2011 | 0x2019 | 0x2020) { Layout::Rgb2023 } else { layout };
             assert_eq!(channels(pid), Some(Channels { fans, lights, layout }), "{pid:04x}");
             let m = MODELS.iter().find(|m| (m.vid, m.pid) == (NZXT_VID, pid)).expect("listed in MODELS");
             assert!(m.experimental && m.vendor.is_none(), "{pid:04x}");
@@ -752,15 +757,13 @@ mod tests {
     }
 
     #[test]
-    fn the_2019_and_2020_lights_take_2a_04() {
-        for pid in [0x2019, 0x2020] {
+    fn the_2011_2019_and_2020_lights_take_2a_04() {
+        for pid in [0x2011, 0x2019, 0x2020] {
             let c = channels(pid).unwrap();
             assert_eq!((c.fans, c.lights, c.layout), (3, 6, Layout::Rgb2023), "{pid:04x}");
         }
-        // Nobody has reported the descriptor of these two.
-        for pid in [0x2011, 0x201f] {
-            assert_eq!(channels(pid).unwrap().lights, 0, "{pid:04x}");
-        }
+        // Nobody has reported this one's descriptor.
+        assert_eq!(channels(0x201f).unwrap().lights, 0);
         // led6 in red: channel 20 twice, fixed at speed 32 00, red as GRB, 8 LEDs.
         let p = hue2::packet_2023(channel_bit(5), &Lighting::Fixed([0xff, 0x00, 0x00])).unwrap();
         assert_eq!(&p[..10], &[0x2a, 0x04, 0x20, 0x20, 0x00, 0x32, 0x00, 0x00, 0xff, 0x00]);
