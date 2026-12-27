@@ -2,43 +2,71 @@
 //!
 //! CAM keeps its state as JSON in `%APPDATA%\NZXT CAM\DataStorage\latest\user`.
 //! The master profile picks a cooling and a lighting profile; cooling curves are in
-//! `coolingController.json`, per-channel lighting in `lightingV2Store.json`, the LCD
-//! in `lightingController.json`.
+//! `coolingController.json`, per-channel lighting in `lightingV2Store.json`, the LCD and
+//! the lighting of older devices in `lightingController.json`.
 //!
-//! CAM names devices by a unique id that starts with its model (`KrakenEliteV2…`,
-//! `ControlHub…`); `DEVICES` maps those to camless device ids and channel names.
+//! CAM names devices by a unique id that starts with its model (`KrakenEliteV2-…`,
+//! `ControlHub-…`); `DEVICES` maps those to camless device ids and channel names.
+//!
+//! Sources: the files and the code of an installed CAM, and the ids `KrakenPlus-…` and
+//! `smartdevice3-…` from the import of someone with a Kraken Plus `3014` and an RGB & Fan
+//! Controller `2011` (#129). Nobody has run the import for those two with their channels
+//! yet: the Kraken Plus is taken to have the Elite V2's, and the `smartdevice3` those of
+//! a Smart Device V2 (`smartdevice2f401-…`), which CAM calls `channel 1` and on.
 
 use anyhow::{Context, Result};
 use crate::config::{Config, CurveSpec, Fan, Fixed, Graph, Lcd, LcdMode};
 use crate::lighting::{Effect, Light, Speed};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// CAM's unique id prefix, the camless device id, and channel maps: CAM cooling
+/// The model CAM's unique id starts with, the camless device id, and channel maps: CAM cooling
 /// channel → camless fan, CAM LED channel index → camless light.
 struct CamDevice {
-    prefix: &'static str,
+    model: &'static str,
     id: &'static str,
     fan: fn(&str) -> Option<String>,
     light: fn(usize) -> Option<String>,
     lcd: bool,
 }
 
+/// A Kraken's pump and fan in CAM's current device layer.
+fn kraken_fan(ch: &str) -> Option<String> {
+    match ch {
+        "cooler_pump" => Some("pump".into()),
+        "cooler_fan_1" => Some("fan".into()),
+        _ => None,
+    }
+}
+
+/// CAM's channel 0 is the pump ring and 1 the RGB header, as on the device.
+fn kraken_light(ch: usize) -> Option<String> {
+    ["ring", "rgb"].get(ch).map(|s| s.to_string())
+}
+
+/// The number in the `channel 1` that CAM's older device layer uses for fans and lights.
+fn old_channel(ch: &str) -> Option<usize> {
+    ch.strip_prefix("channel ")?.parse().ok()
+}
+
 const DEVICES: &[CamDevice] = &[
     CamDevice {
-        prefix: "KrakenEliteV2",
+        model: "KrakenEliteV2",
         id: "kraken-elite-v2",
-        fan: |ch| match ch {
-            "cooler_pump" => Some("pump".into()),
-            "cooler_fan_1" => Some("fan".into()),
-            _ => None,
-        },
-        // CAM's channel 0 is the pump ring and 1 the RGB header, as on the device.
-        light: |ch| ["ring", "rgb"].get(ch).map(|s| s.to_string()),
+        fan: kraken_fan,
+        light: kraken_light,
         lcd: true,
     },
+    CamDevice { model: "KrakenPlus", id: "kraken-plus-2024", fan: kraken_fan, light: kraken_light, lcd: true },
     CamDevice {
-        prefix: "ControlHub",
+        model: "smartdevice3",
+        id: "rgb-fan-controller-6",
+        fan: |ch| old_channel(ch).filter(|n| (1..=3).contains(n)).map(|n| format!("fan{n}")),
+        light: |ch| (ch < 6).then(|| format!("led{}", ch + 1)),
+        lcd: false,
+    },
+    CamDevice {
+        model: "ControlHub",
         id: "control-hub",
         fan: |ch| {
             let n: usize = ch.strip_prefix("fan_cooling_")?.parse().ok()?;
@@ -49,8 +77,15 @@ const DEVICES: &[CamDevice] = &[
     },
 ];
 
+/// The part of a unique id without the numbers of the one device, which notes leave out
+/// because people post them.
+fn model(uid: &str) -> &str {
+    uid.split('-').next().unwrap_or(uid)
+}
+
+/// By the whole model name: CAM also has a `KrakenPlusV3` and a `ControlHubLite`.
 fn device(uid: &str) -> Option<&'static CamDevice> {
-    DEVICES.iter().find(|d| uid.starts_with(d.prefix))
+    DEVICES.iter().find(|d| d.model == model(uid))
 }
 
 /// CAM's state folder. CAM runs on Windows only; on Linux this is where its Electron
@@ -102,21 +137,31 @@ pub fn import(dir: &Path) -> Result<Imported> {
         .as_array()
         .and_then(|ps| ps.iter().find(|p| p["id"] == cooling_id.as_str()))
         .with_context(|| format!("cooling profile {cooling_id} not found"))?;
-    for ch in profile["channelSettings"].as_array().into_iter().flatten() {
+    let channels = profile["channelSettings"].as_array().cloned().unwrap_or_default();
+    // CAM's Liquid is the cooler's, which other devices' fans can follow too.
+    let cooler = channels
+        .iter()
+        .find_map(|ch| device(ch["deviceIdentifier"]["uniqueId"].as_str()?).filter(|d| d.lcd))
+        .map_or("kraken-elite-v2", |d| d.id);
+    for ch in &channels {
         let uid = ch["deviceIdentifier"]["uniqueId"].as_str().unwrap_or_default();
         let name = ch["channelName"].as_str().unwrap_or_default();
         let Some(dev) = device(uid) else {
-            notes.push(format!("{uid}: camless has no driver for this device, skipped"));
+            notes.push(format!("{}: the import does not know this device yet, skipped", model(uid)));
             continue;
         };
         let Some(fan) = (dev.fan)(name) else {
-            notes.push(format!("{uid} {name}: unknown channel, skipped"));
+            notes.push(format!("{} {name}: unknown channel, skipped", model(uid)));
             continue;
         };
-        let Some(curve) = curve_from_cam(&ch["mode"]) else {
-            notes.push(format!("{uid} {name}: mode {} not understood, skipped", ch["mode"]["type"]));
+        let liquid = format!("{}.liquid", if dev.lcd { dev.id } else { cooler });
+        let Some(curve) = curve_from_cam(&ch["mode"], &liquid) else {
+            notes.push(format!("{} {name}: mode {} not understood, skipped", model(uid), ch["mode"]["type"]));
             continue;
         };
+        if let Some(preset @ ("Silent" | "Performance")) = ch["mode"]["type"].as_str() {
+            notes.push(format!("CAM keeps no points for its {preset} preset, so these fans get camless's own {preset}"));
+        }
         let curve = add_curve(&mut cfg.curves, curve);
         let mut f = Fan::new(&format!("{}/{fan}", dev.id));
         f.name = nickname(uid, name);
@@ -134,17 +179,35 @@ pub fn import(dir: &Path) -> Result<Imported> {
             let (uid, channel) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
             let Some(light) = device(uid).zip(channel.parse().ok()).and_then(|(d, c)| Some(format!("{}/{}", d.id, (d.light)(c)?)))
             else {
-                notes.push(format!("{uid} LED channel {channel}: no camless light for it, skipped"));
+                notes.push(format!("{} LED channel {channel}: no camless light for it, skipped", model(uid)));
                 continue;
             };
-            match light_from_cam(&light, &v["selectedMode"], v["brightness"].as_f64().unwrap_or(1.0)) {
-                // One light CAM stored with too few colors should not lose the rest of the import.
-                Some(l) => match l.to_lighting() {
-                    Ok(_) => cfg.lights.push(l),
-                    Err(e) => notes.push(format!("{light}: {e:#}, skipped")),
-                },
-                None => notes.push(format!("{light}: effect {} not supported, skipped", v["selectedMode"]["effect"])),
+            add_light(&mut cfg, &mut notes, &light, &v["selectedMode"], &v["brightness"]);
+        }
+    }
+    let old_lights = lighting_v1
+        .as_ref()
+        .and_then(|l| l["profiles"].as_array()?.iter().find(|p| p["id"] == lighting_id.as_str())?["channelSettings"].as_array())
+        .map_or(&[][..], |c| c);
+    for c in old_lights.iter().filter(|c| c["mode"]["name"] == "LEDMode") {
+        let uid = c["deviceUniqueId"].as_str().unwrap_or_default();
+        let name = c["channelName"].as_str().unwrap_or_default();
+        let Some(dev) = device(uid) else { continue };
+        // CAM's `all` stands for the channels together. CAM drops it when it moves a device
+        // to its newer files, and keeps each channel's own entry.
+        if name == "all" {
+            if !old_lights.iter().any(|o| o["deviceUniqueId"] == uid && o["channelName"] != "all") {
+                notes.push(format!("{}: CAM has one light setting for all channels, skipped", dev.id));
             }
+            continue;
+        }
+        let Some(light) = old_channel(name).and_then(|n| (dev.light)(n.checked_sub(1)?)) else {
+            notes.push(format!("{} LED {name}: no camless light for it, skipped", model(uid)));
+            continue;
+        };
+        let light = format!("{}/{light}", dev.id);
+        if !cfg.lights.iter().any(|l| l.channel == light) {
+            add_light(&mut cfg, &mut notes, &light, &mode_from_old(&c["mode"]), &c["brightness"]);
         }
     }
 
@@ -189,6 +252,50 @@ pub fn import(dir: &Path) -> Result<Imported> {
     Ok(Imported { config: cfg, notes: unique })
 }
 
+fn add_light(cfg: &mut Config, notes: &mut Vec<String>, light: &str, mode: &Value, brightness: &Value) {
+    match light_from_cam(light, mode, brightness.as_f64().unwrap_or(1.0)) {
+        // One light CAM stored with too few colors should not lose the rest of the import.
+        Some(l) => match l.to_lighting() {
+            Ok(_) => cfg.lights.push(l),
+            Err(e) => notes.push(format!("{light}: {e:#}, skipped")),
+        },
+        None => notes.push(format!("{light}: effect {} not supported, skipped", mode["effect"])),
+    }
+}
+
+/// A mode from CAM's older lighting file as its newer one has it, the way CAM's own
+/// migration of the Kraken Z3 converts it. Its `Custom` modes have a color for each LED.
+fn mode_from_old(mode: &Value) -> Value {
+    let colors: Vec<Value> = mode["ledRgbs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| u32::from_str_radix(c.as_str()?.trim_start_matches('#'), 16).ok())
+        .map(|c| json!({ "r": c >> 16 & 0xff, "g": c >> 8 & 0xff, "b": c & 0xff }))
+        .collect();
+    let name = mode["modeName"].as_str().unwrap_or_default();
+    let effect = if mode["modeGroup"] == "Custom" { format!("Custom {name}") } else { name.to_string() };
+    let backward = mode["direction"] == "backward";
+    json!({
+        "effect": effect,
+        "colors": colors,
+        "speed": mode["speed"],
+        "direction": if backward { "Backwards" } else { "Forwards" },
+    })
+}
+
+/// camless's Silent and Performance for a sensor, the same points as `presets` in
+/// `gui/ui/store.js`, so the window shows them by those names.
+fn preset(name: &str, liquid: bool) -> Option<&'static [(f32, u8)]> {
+    Some(match (name, liquid) {
+        ("Silent", true) => &[(25.0, 25), (30.0, 30), (35.0, 40), (40.0, 60), (45.0, 80), (50.0, 100)],
+        ("Performance", true) => &[(25.0, 40), (30.0, 50), (35.0, 65), (40.0, 85), (45.0, 100)],
+        ("Silent", false) => &[(30.0, 25), (50.0, 30), (65.0, 45), (75.0, 70), (85.0, 100)],
+        ("Performance", false) => &[(30.0, 40), (50.0, 50), (65.0, 70), (75.0, 90), (80.0, 100)],
+        _ => return None,
+    })
+}
+
 /// Adds `curve` unless an identical one is there, and returns the name it goes by.
 fn add_curve(curves: &mut Vec<CurveSpec>, mut curve: CurveSpec) -> String {
     let base = curve.name().to_string();
@@ -210,16 +317,28 @@ fn add_curve(curves: &mut Vec<CurveSpec>, mut curve: CurveSpec) -> String {
     name
 }
 
-fn curve_from_cam(mode: &Value) -> Option<CurveSpec> {
+/// `liquid` is the sensor CAM's Liquid stands for.
+fn curve_from_cam(mode: &Value, liquid: &str) -> Option<CurveSpec> {
     let fixed = |duty: u8| CurveSpec::Fixed(Fixed { name: format!("Fixed {duty} %"), duty });
-    if mode["type"].as_str()? == "Fixed" {
+    let kind = mode["type"].as_str()?;
+    if kind == "Fixed" {
         return Some(fixed(mode["fixedFanPercentage"].as_u64()?.min(100) as u8));
     }
     let (name, sensor) = match mode["temperatureOption"].as_str() {
         Some("GPU") => ("GPU", "gpu.temp"),
-        Some("Liquid") => ("Liquid", "kraken-elite-v2.liquid"),
+        Some("Liquid") => ("Liquid", liquid),
         _ => ("CPU", "cpu.temp"),
     };
+    if let Some(points) = preset(kind, sensor == liquid) {
+        return Some(CurveSpec::Graph(Graph {
+            name: format!("{name} {kind}"),
+            sensor: sensor.into(),
+            points: points.to_vec(),
+            hysteresis: 0.0,
+            response_up: 2.0,
+            response_down: 10.0,
+        }));
+    }
     let points: Vec<(f32, u8)> = mode["customThresholds"]
         .as_array()?
         .iter()
@@ -276,12 +395,17 @@ fn light_from_cam(channel: &str, mode: &Value, brightness: f64) -> Option<Light>
     if effect == "Off" {
         return Some(light("off", vec![]));
     }
-    // CAM names effects in PascalCase: TaiChi is tai-chi.
-    let e = Effect::parse(effect)?;
+    // CAM names effects in PascalCase: TaiChi is tai-chi. Its other breathing,
+    // BreathingFixed, has a color for each LED.
+    let e = if effect == "BreathingCycling" { Effect::Breathing } else { Effect::parse(effect)? };
     let colors = mode["colors"].as_array().map(|cs| cs.iter().filter_map(scale).collect()).unwrap_or_default();
     let speed = mode["speed"]
         .as_str()
-        .and_then(|s| Speed::ALL.into_iter().find(|x| format!("{x:?}").eq_ignore_ascii_case(s)))
+        .and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "slow" => Some(Speed::Slower),
+            "fast" => Some(Speed::Faster),
+            s => Speed::ALL.into_iter().find(|x| format!("{x:?}").eq_ignore_ascii_case(s)),
+        })
         .unwrap_or_default();
     Some(Light {
         speed,
@@ -293,7 +417,6 @@ fn light_from_cam(channel: &str, mode: &Value, brightness: f64) -> Option<Light>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn simplify_keeps_corners_only() {
@@ -305,14 +428,14 @@ mod tests {
     fn flat_custom_curve_becomes_fixed() {
         let m = json!({"type": "Custom", "temperatureOption": "CPU",
             "customThresholds": [{"temperature": 20, "fanPercentage": 100}, {"temperature": 100, "fanPercentage": 100}]});
-        assert_eq!(curve_from_cam(&m), Some(CurveSpec::Fixed(Fixed { name: "Fixed 100 %".into(), duty: 100 })));
+        assert_eq!(curve_from_cam(&m, "kraken-elite-v2.liquid"), Some(CurveSpec::Fixed(Fixed { name: "Fixed 100 %".into(), duty: 100 })));
     }
 
     #[test]
     fn identical_curves_are_shared_and_different_ones_numbered() {
         let graph = |p: u8| {
             curve_from_cam(&json!({"type": "Custom", "temperatureOption": "CPU",
-                "customThresholds": [{"temperature": 30, "fanPercentage": 20}, {"temperature": 80, "fanPercentage": p}]}))
+                "customThresholds": [{"temperature": 30, "fanPercentage": 20}, {"temperature": 80, "fanPercentage": p}]}), "kraken-elite-v2.liquid")
             .unwrap()
         };
         let mut curves = Vec::new();
@@ -324,11 +447,87 @@ mod tests {
 
     #[test]
     fn channels_map_to_camless_ids() {
-        let k = device("KrakenEliteV2_ABC").unwrap();
+        let k = device("KrakenEliteV2-1-2-0").unwrap();
         assert_eq!(((k.fan)("cooler_pump"), (k.light)(1)), (Some("pump".into()), Some("rgb".into())));
-        let h = device("ControlHub_XYZ").unwrap();
+        let h = device("ControlHub-1-2-3").unwrap();
         assert_eq!(((h.fan)("fan_cooling_3"), (h.light)(4)), (Some("fan3".into()), Some("led5".into())));
         assert_eq!((h.fan)("fan_cooling_6"), None);
+        let c = device("smartdevice3-1-2-3").unwrap();
+        assert_eq!(((c.fan)("channel 3"), (c.fan)("channel 4"), (c.light)(5)), (Some("fan3".into()), None, Some("led6".into())));
+        // CAM's other models whose names only start the same.
+        for uid in ["KrakenPlusV3-1-2-0", "ControlHubLite-1-2-3", "smartdevice2f401-1-2-3", ""] {
+            assert!(device(uid).is_none(), "{uid}");
+        }
+    }
+
+    /// The two devices of #129, in CAM's files as an installed CAM writes them.
+    #[test]
+    fn a_kraken_plus_and_a_smartdevice3_import() {
+        let dir = std::env::temp_dir().join(format!("camless-cam-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plus, sd3) = ("KrakenPlus-1-2-3", "smartdevice3-1-2-3");
+        let cooling = |uid: &str, name: &str, mode: Value| {
+            json!({ "deviceIdentifier": { "kind": "uniqueId", "uniqueId": uid }, "channelName": name, "mode": mode })
+        };
+        let silent = json!({ "type": "Silent", "fixedFanPercentage": 40, "customThresholds": [], "temperatureOption": "Liquid" });
+        let light = |name: &str, mode: Value| json!({ "deviceUniqueId": sd3, "channelName": name, "brightness": 0.5, "mode": mode });
+        let led = |name: &str, group: &str, speed: &str| {
+            json!({ "name": "LEDMode", "modeGroup": group, "modeName": name, "ledRgbs": ["AA00FF"], "speed": speed, "direction": "backward" })
+        };
+        let files = [
+            ("masterProfileController", json!({ "activeProfileId": "M", "profiles": [{ "id": "M", "coolingProfileId": "C", "lightingProfileId": "L" }] })),
+            ("coolingController", json!({ "activeProfileId": "C", "channelSettings": [], "profiles": [{ "id": "C", "channelSettings": [
+                cooling(sd3, "channel 1", silent.clone()),
+                cooling(sd3, "channel 2", json!({ "type": "Fixed", "fixedFanPercentage": 40 })),
+                cooling(plus, "cooler_pump", silent),
+            ] }] })),
+            ("lightingV2Store", json!({ "ledChannelMap": {
+                format!("L#{plus}#0"): { "brightness": 1, "selectedMode": { "effect": "BreathingCycling", "speed": "Slow", "colors": [{ "r": 1, "g": 2, "b": 3 }] } },
+            } })),
+            ("lightingController", json!({ "activeProfileId": "L", "profiles": [{ "id": "L", "channelSettings": [
+                light("all", led("Fixed", "Preset", "normal")),
+                light("channel 1", led("Fixed", "Preset", "normal")),
+                light("channel 2", led("CoveringMarquee", "Preset", "fast")),
+                light("channel 3", led("Fixed", "Custom", "normal")),
+                { "deviceUniqueId": plus, "channelName": "LCD Display", "brightness": 1,
+                  "mode": { "name": "WebIntegration", "activeUrl": "http://127.0.0.1:30640/" } },
+            ] }] })),
+        ];
+        for (name, v) in &files {
+            std::fs::write(dir.join(format!("{name}.json")), v.to_string()).unwrap();
+        }
+        let r = import(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let Imported { config: c, notes } = r.unwrap();
+
+        let fans: Vec<_> = c.fans.iter().map(|f| (f.channel.as_str(), f.curve.as_deref().unwrap())).collect();
+        assert_eq!(fans, [
+            ("kraken-plus-2024/pump", "Liquid Silent"),
+            ("rgb-fan-controller-6/fan1", "Liquid Silent"),
+            ("rgb-fan-controller-6/fan2", "Fixed 40 %"),
+        ]);
+        assert!(c.curves.iter().any(|x| x.sensor() == Some("kraken-plus-2024.liquid")));
+        let lights: Vec<_> = c.lights.iter().map(|l| (l.channel.as_str(), l.mode.as_str(), l.speed, l.backward, l.brightness)).collect();
+        assert_eq!(lights, [
+            ("kraken-plus-2024/ring", "breathing", Speed::Slower, false, 100),
+            ("rgb-fan-controller-6/led1", "fixed", Speed::Normal, false, 50),
+            ("rgb-fan-controller-6/led2", "covering-marquee", Speed::Faster, true, 50),
+        ]);
+        assert_eq!(c.lights[1].colors, ["aa00ff"]);
+        assert_eq!((c.lcds[0].device.as_str(), c.lcds[0].url.as_str()), ("kraken-plus-2024", "http://127.0.0.1:30640/"));
+        assert!(notes.iter().any(|n| n.contains("led3") && n.contains("Custom Fixed")), "{notes:?}");
+        assert_eq!(notes.iter().filter(|n| n.contains("Silent")).count(), 1, "{notes:?}");
+    }
+
+    #[test]
+    fn presets_match_the_window() {
+        let js: String = include_str!("../../gui/ui/store.js").split_whitespace().collect();
+        for (name, key) in [("Silent", "silent"), ("Performance", "performance")] {
+            for liquid in [true, false] {
+                let points: Vec<String> = preset(name, liquid).unwrap().iter().map(|(t, d)| format!("[{t},{d}]")).collect();
+                assert!(js.contains(&format!("{key}:[{}]", points.join(","))), "{name} {liquid}");
+            }
+        }
     }
 
     #[test]

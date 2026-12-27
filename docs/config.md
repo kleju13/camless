@@ -105,7 +105,7 @@ orientation = 0               # clockwise degrees, 0 to 359.9 in steps of 0.1
 
 For a cooler mounted at an angle, you can set `orientation = 37.6`. Web pages and frames from the API use the exact angle. The built-in liquid temperature screen uses the nearest 90° preset. Before downgrading to an older version, save a 0°, 90°, 180° or 270° preset in web or frames mode for each profile that uses a custom angle, and turn off **Start with the PC** (`autostart`), which versions before 0.6.3-beta.16 refuse.
 
-`camless import-cam` generates a config from CAM's files in `%APPDATA%\NZXT CAM\DataStorage\latest\user` (curves, fan nicknames, lighting and LCD mode). On Linux, pass a copy of that folder from Windows.
+`camless import-cam` generates a config from CAM's files in `%APPDATA%\NZXT CAM\DataStorage\latest\user` (curves, fan nicknames, lighting and LCD mode). It knows the Kraken Elite 2024, the Kraken Plus 2024, the Control Hub and the RGB & Fan Controller `1e71:2011`; the import for the Plus and the `2011` has not been confirmed by an owner yet. CAM keeps no points for its Silent and Performance presets, so those fans get camless's own. On Linux, pass a copy of that folder from Windows.
 
 ## Games
 
