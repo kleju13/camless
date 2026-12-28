@@ -115,7 +115,7 @@ Device protocol knowledge comes primarily from [liquidctl](https://github.com/li
 
 ## Support
 
-camless is free and open source under AGPL-3.0, with no paywalls or locked features. If it's useful to you and you want to support ongoing development, you can leave a one-time tip on Ko-fi:
+camless is free and open source under AGPL-3.0, with no paywalls or locked features. If it's useful to you and you want to support the project, you can leave a one-time donation on Ko-fi. Donations are completely voluntary and don't come with any perks or priority support.
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kleju13)
 
