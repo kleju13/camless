@@ -13,6 +13,7 @@ Tested on real hardware by the maintainer or community members:
 | Kraken 2023 (Kraken Base) | `1e71:300e` | pump and fan curves, LCD (fw 2.0.0) | [@dominixik](https://github.com/dominixik), [@Gold13821](https://github.com/Gold13821) |
 | Kraken Elite 2023 | `1e71:300c` | pump and fan curves, LCD (fw 2.1.0) | [@djinn2526](https://github.com/djinn2526) |
 | Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump and fan curves, RGB header, built-in LCD, [web page on Windows](how-it-works.md#kraken-z3-pages-on-windows) (experimental) (fw 5.11.0) | [@johngagefaulkner](https://github.com/johngagefaulkner), [@jacobmoses10](https://github.com/jacobmoses10) |
+| RGB & Fan Controller (3+6 ch) | `1e71:2011` | lighting (fw 1.7.0) | [@koshyn1992-stack](https://github.com/koshyn1992-stack) |
 | RGB & Fan Controller (3+6 ch) | `1e71:2019` | fan duties, lighting (fw 1.7.0) | [@ssx13337-ux](https://github.com/ssx13337-ux) |
 | RGB & Fan Controller (3+6 ch) | `1e71:2020` | fan duties, lighting (fw 1.7.0) | Reddit user, [@Gold13821](https://github.com/Gold13821) |
 | RGB Controller (H5 Flow) | `1e71:2012` | F140 and F120 lighting (fw 1.5.0) | [@jacobmoses10](https://github.com/jacobmoses10) |
@@ -45,7 +46,6 @@ Implemented from liquidctl, Linux drivers or hardware reports alone, without Nex
 | Grid+ V3 | `1e71:1711` | 6 fan ports |
 | Smart Device V2 (H510 Elite, H510i, H710i, H210i) | `1e71:2006`, `1e71:200d` | 3 fan ports, 2 LED channels |
 | RGB & Fan Controller | `1e71:2009`, `1e71:200e` | 3 fan ports, 2 LED channels |
-| RGB & Fan Controller (3+6 ch) | `1e71:2011` | 3 fan ports, 6 LED channels (lighting not confirmed on hardware) |
 | RGB & Fan Controller (3+6 ch) | `1e71:201f` | 3 fan ports (lighting disabled, protocol changed; see [Protocol notes](protocol.md)) |
 | HUE 2 | `1e71:2001` | 4 LED channels |
 
@@ -53,7 +53,7 @@ Implemented from liquidctl, Linux drivers or hardware reports alone, without Nex
 
 Off by default. Enable under *Settings → Devices → Other brands* or `[devices] other_brands = true` in `camless.toml`.
 
-None of these hubs have been verified with camless on real hardware yet. Lighting is limited to off or a single static color per channel. camless never opens keyboards or mice, and steps back while the vendor's own app is running (see [Other brands](how-it-works.md#other-brands)).
+One of these hubs is verified on real hardware so far: the Asiahorse Umbra V2, fans and lighting (fw 1.2.1, Linux), by [@Unitas81](https://github.com/Unitas81) ([#137](https://github.com/kleju13/camless/issues/137)). Lighting is limited to off or a single static color per channel. camless never opens keyboards or mice, and steps back while the vendor's own app is running (see [Other brands](how-it-works.md#other-brands)).
 
 | Device | USB ID | What camless drives |
 |---|---|---|
@@ -61,7 +61,7 @@ None of these hubs have been verified with camless on real hardware yet. Lightin
 | Lian Li Uni Fan TL controller | `0416:7372` | per-fan duties and speeds, per-port lighting |
 | Lian Li Galahad II (Trinity, Trinity Performance, LCD) | `0416:7373`, `0416:7371`, `0416:7395` | radiator fans and pump, liquid temperature on LCD model |
 | Lian Li Strimer Plus V2 | `0cf2:a200` | 24-pin and 8-pin cable lighting |
-| Asiahorse Umbra V2 | `1a86:fe04` | shared fan duty, single color across 10 ARGB ports |
+| Asiahorse Umbra V2 (verified) | `1a86:fe04` | shared fan duty, single color across 10 ARGB ports |
 | Nollie ARGB controllers (1 to 32 ch) | 16 models under `3061`, `16d2`, `16d5` ([full list](protocol.md#nollie-argb-controllers)) | per-channel lighting |
 | Corsair iCUE LINK System Hub | `1b1c:0c3f` | LINK fans and pumps, temperature probes, per-device lighting |
 | Corsair Commander Pro, Obsidian 1000D | `1b1c:0c10`, `1b1c:1d00` | 6 fan ports, 4 temperature probes (Linux requires unloading `corsair-cpro`) |

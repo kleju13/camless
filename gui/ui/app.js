@@ -4762,7 +4762,7 @@
     const brands = S.config && row('Other brands', 'camless also drives other brands’ fan hubs and LED controllers it has a driver for, experimental: Lian Li, Asiahorse, Nollie, Corsair iCUE LINK, HYTE and iBUYPOWER. Never keyboards, mice or other input devices. While the brand’s own app runs, such as L-Connect or iCUE, camless leaves the hub to it.', toggle({
       checked: !!(S.config.devices && S.config.devices.other_brands), label: 'Other brands',
       onChange: async (v) => {
-        if (v && !(await confirmBox({ title: 'Drive other brands’ hubs', text: 'camless then sets the fans you give a curve and the lights you set on these hubs, and leaves the rest as the hub runs it. Some hubs take all their fans’ duties at once: there the fans without a curve run at 50 to 70 %, on a Corsair iCUE LINK hub from the start. Nobody has reported camless working on one of these hubs yet. Turning this off hands the fans camless set back to the hub or the motherboard.', ok: 'Turn on' }))) { go(); return; }
+        if (v && !(await confirmBox({ title: 'Drive other brands’ hubs', text: 'camless then sets the fans you give a curve and the lights you set on these hubs, and leaves the rest as the hub runs it. Some hubs take all their fans’ duties at once: there the fans without a curve run at 50 to 70 %, on a Corsair iCUE LINK hub from the start. So far one hub is reported working, an Asiahorse Umbra V2. Turning this off hands the fans camless set back to the hub or the motherboard.', ok: 'Turn on' }))) { go(); return; }
         editCfg((x) => setDevice(x, 'other_brands', v));
       },
     }));

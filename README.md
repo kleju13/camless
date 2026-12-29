@@ -40,7 +40,7 @@ camless is not affiliated with or endorsed by NZXT. NZXT, CAM and Kraken are tra
 
 ## Supported devices
 
-These NZXT devices have been tested on real hardware ([hardware/verified.toml](hardware/verified.toml)):
+These devices have been tested on real hardware ([hardware/verified.toml](hardware/verified.toml)):
 
 | Device | USB ID | Verified | Tested by |
 |---|---|---|---|
@@ -49,6 +49,7 @@ These NZXT devices have been tested on real hardware ([hardware/verified.toml](h
 | Kraken 2023 (Kraken Base) | `1e71:300e` | pump, fans, LCD (fw 2.0.0) | [@dominixik](https://github.com/dominixik), [@Gold13821](https://github.com/Gold13821) |
 | Kraken Elite 2023 | `1e71:300c` | pump, fans, LCD (fw 2.1.0) | [@djinn2526](https://github.com/djinn2526) |
 | Kraken Z3 (Z53, Z63, Z73) | `1e71:3008` | pump, fans, RGB header, built-in LCD, web page on Windows (experimental) (fw 5.11.0) | [@johngagefaulkner](https://github.com/johngagefaulkner), [@jacobmoses10](https://github.com/jacobmoses10) |
+| RGB & Fan Controller (3+6 ch) | `1e71:2011` | lighting (fw 1.7.0) | [@koshyn1992-stack](https://github.com/koshyn1992-stack) |
 | RGB & Fan Controller (3+6 ch) | `1e71:2019` | fans, lighting (fw 1.7.0) | [@ssx13337-ux](https://github.com/ssx13337-ux) |
 | RGB & Fan Controller (3+6 ch) | `1e71:2020` | fans, lighting (fw 1.7.0) | Reddit user, [@Gold13821](https://github.com/Gold13821) |
 | RGB Controller (H5 Flow) | `1e71:2012` | F140 and F120 lighting (fw 1.5.0) | [@jacobmoses10](https://github.com/jacobmoses10) |
@@ -59,8 +60,9 @@ These NZXT devices have been tested on real hardware ([hardware/verified.toml](h
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting, 4 RGB headers (fw 1.1.0) | [@Izzlidat](https://github.com/Izzlidat) |
 | NZXT N7 Z390 (USB controller) | `1e71:2005` | fans, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
 | Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump, fans, lighting (fw 6.2); lighting (fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
+| Asiahorse Umbra V2 | `1a86:fe04` | fans, lighting (fw 1.2.1, Linux) | [@Unitas81](https://github.com/Unitas81) |
 
-camless also includes unverified and experimental drivers for older Krakens (X3, M22, Asetek X31/X41/X61), Kraken Plus 2024, Smart Device V1/V2, Grid+ V3, HUE 2, third-party hubs (Lian Li, Corsair, HYTE, Nollie, Asiahorse, iBUYPOWER), Linux motherboard fan headers and GPU fans. See the **[full device list](docs/devices.md)** for every USB ID and caveat.
+camless also includes unverified and experimental drivers for older Krakens (X3, M22, Asetek X31/X41/X61), Kraken Plus 2024, Smart Device V1/V2, Grid+ V3, HUE 2, third-party hubs (Lian Li, Corsair, HYTE, Nollie, iBUYPOWER), Linux motherboard fan headers and GPU fans. See the **[full device list](docs/devices.md)** for every USB ID and caveat.
 
 If the app marks your hardware as *Unverified* or *Experimental*, use *It works* or *Something is wrong* in the sidebar to file a pre-filled report. For unsupported NZXT devices, use *Settings → Devices → Create report*, or see [CONTRIBUTING.md](CONTRIBUTING.md) to add a driver.
 

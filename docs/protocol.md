@@ -80,6 +80,7 @@ No open-source reference has a hardware brightness command for NZXT lights (only
 `1e71:3014` (unverified).
 
 - Uses the Elite V2 driver based on Nexus (which treats it identically to Elite V2 with a 640×640 Q565 screen). liquidctl lists a 240×240 screen with no lighting or streaming.
+- **LCD streaming is not confirmed.** It gets the Elite V2's Q565 frames at the reported size. On 0.6.3 one owner saw no web page on the screen ([#136](https://github.com/kleju13/camless/issues/136)); the cooler's reply is not known yet.
 - LCD dimensions are queried via `30 01` → `31 01` (width and height as u16 LE at `[20]` and `[22]`, falling back to 240×240).
 - LED channels come from `21 03` (`[14]`, up to two channels: ring `0b001` and RGB header `0b010`). Queried up to 3 times on init because early replies can be empty.
 
@@ -263,7 +264,7 @@ After an acknowledged setup and a failed transfer with `replace_slots` and an al
 
 - **Smart Device V2:** `1e71:2006`, `200d` (experimental), `200f` (lighting verified fw 1.13.0, #88). 3 fans, 2 LED channels.
 - **RGB & Fan Controller:** `2009`, `200e` (experimental), `2010` (verified fw 1.13.0, Linux, #95). 3 fans, 2 LED channels.
-- **RGB & Fan Controller (3+6 ch):** `2011` (experimental), `201f` (experimental, fans only), `2019` (verified fw 1.7.0, #126), `2020` (verified fw 1.7.0, Reddit & #68). 3 fans, 6 LED channels.
+- **RGB & Fan Controller (3+6 ch):** `2011` (lighting verified fw 1.7.0, #129), `201f` (experimental, fans only), `2019` (verified fw 1.7.0, #126), `2020` (verified fw 1.7.0, Reddit & #68). 3 fans, 6 LED channels.
 - **HUE 2 / HUE 2 Ambient:** `2001` (4 LEDs, experimental), `2002` (2 LEDs, verified fw 2.6.0, #68; no ambient mode).
 
 Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Controller`.
@@ -276,7 +277,7 @@ Follows liquidctl `SmartDevice2`, Linux `nzxt-smart2` and OpenRGB `NZXTHue2Contr
   - **Lighting (`28 03` layout):** Single report `28 03 <ch> 00 <mode> <speed 0..4> 00 <01 backward> <color count> 00` + GRB colors. Channels are bitmasks (`1 << i`: `01`, `02`, up to `20`). Modes: `00` fixed/off (speed `02`), `01` fading, `02` spectrum wave, `04` covering marquee, `06` pulse, `07` breathing, `08` candle, `0b` rainbow flow, `0c` super rainbow, `0d` rainbow pulse.
 - **3+6 channel controller quirks:**
   - `2011`, `201f`: ignore `28 03` (liquidctl #541; only `22 10`/`22 11`/`22 a0` `super-fixed` worked before lighting was disabled).
-  - `2011`: up to 0.6.3 fans only. The [report of one with firmware 1.7.0](https://github.com/kleju13/camless/issues/129) has the `2019`'s output reports: `2a` and no `28`. After 0.6.3 it gets the same `2A 04` on bits `01..20`. Not confirmed on hardware yet.
+  - `2011`: up to 0.6.3 fans only. The [report of one with firmware 1.7.0](https://github.com/kleju13/camless/issues/129) has the `2019`'s output reports: `2a` and no `28`. After 0.6.3 it gets the same `2A 04` on bits `01..20`, and [its owner confirmed](https://github.com/kleju13/camless/issues/129#issuecomment-8173089229) on 0.6.4-beta.1 that the lights take colors set by hand, and that Fixed red is red. Its accessory report names `1f` on `led1`, where the owner has fans with LEDs in the hub.
   - `201f`: fans only until a `camless report` shows whether it has report `2a`.
   - `2019`: up to 0.6.3-beta.14 fans only, like the two above. The [report of one with firmware 1.7.0](https://github.com/kleju13/camless/issues/126) has output reports `10 12 20 22 24 26 2a 60 62 66 f2 fe e2 f4`: no `28`, and the same as the `2020` but for `2c 1c`. From 0.6.3-beta.15 it gets the `2020`'s `2A 04` on bits `01..20`, and [its owner confirmed](https://github.com/kleju13/camless/issues/126#issuecomment-8068021979) the colors on `led1`, `led2`, `led5` (AER RGB 2) and `led6` (HUE 2 Underglow), and the fan curves. `led3` and `led4` were empty.
   - The LED channels are not tied to the fan ports: that owner has the cooler's fans on `led2` with fan port 2 empty, so an empty port says nothing about the channel with its number.
@@ -368,7 +369,7 @@ Trinity `0416:7373`, Trinity Performance `7371`, LCD/Vision `7395` (experimental
 
 ## Asiahorse Umbra V2
 
-`1a86:fe04` (experimental, `[devices] other_brands`). Follows Nexus (`Peripherals/AsiahorseUmbra`). Yields to `Sync_light`.
+`1a86:fe04` (`[devices] other_brands`; fans and lighting verified on fw 1.2.1, Linux, #137). Follows Nexus (`Peripherals/AsiahorseUmbra`). Yields to `Sync_light`.
 
 - Vendor HID collection, 64-byte input/output reports. Framing (after zero report ID): `52 42 <len> 00 <cmd> <args> <checksum>` (sum of preceding bytes).
 - **Info `00`:** Model BE u32 at `[5]` (must equal `5`), firmware at `[17..19]`. Missed info reply does not drop the hub; duties still send.

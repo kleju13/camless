@@ -17,7 +17,8 @@
 //! state: `02` (a port's LED count, kept in flash), `0B`, `0C`, `F9`, `FA`, `FC`, `FF`.
 //!
 //! Sources: Nexus (`src/Peripherals/AsiahorseUmbra`, `src/Cooling/AsiahorseUmbraCoolingProvider.cs`),
-//! from the vendor app and USB captures of it. Not verified on hardware.
+//! from the vendor app and USB captures of it. The fans and lights of one with
+//! firmware 1.2.1 did what its owner set, on Linux (#137, 0.6.3).
 
 use super::{hid, Driver, FanReading, Found, Model, Reading, Usage, Vendor};
 use anyhow::{bail, Context, Result};

@@ -40,8 +40,8 @@
 //! colors on four channels on 0.6.3-beta.15.
 //!
 //! A `2011` with firmware 1.7.0 (#129) has the `2019`'s output reports, byte for byte, so
-//! it gets the same `2A 04`. Nobody has seen its lights take that yet. The descriptor of a
-//! `201f` is not known.
+//! it gets the same `2A 04`, and its owner saw the lights take the colors on
+//! 0.6.4-beta.1. The descriptor of a `201f` is not known.
 //!
 //! Sources: liquidctl `smart_device.py` (`SmartDevice2`, `Nzxt2023RgbController`) with
 //! #541, which logged liquidctl's writes to a `2011` and its replies, and #690, the RGB
