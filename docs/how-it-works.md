@@ -42,7 +42,7 @@ When a required component is missing, the app shows a prompt at startup naming t
 
 ## Other brands
 
-Enabled with `[devices] other_brands = true` or *Settings → Devices → Other brands* (off by default). None of these hubs have been verified with camless on real hardware yet.
+Enabled with `[devices] other_brands = true` or *Settings → Devices → Other brands* (off by default). One of these hubs is verified on real hardware so far, the Asiahorse Umbra V2 ([#137](https://github.com/kleju13/camless/issues/137)).
 
 - **Strict device matching.** camless only opens vendor-defined HID collections (usage page `FF00` and above) matching known drivers, or specific USB serial IDs for HYTE and iBUYPOWER. Keyboards, mice and other peripherals are never touched or listed in `camless report`.
 - **Vendor app yield.** Every 5 seconds camless checks for vendor software (`L-Connect`, `Sync_light`, `iCUE`, `HYTE Nexus`). If one starts, camless hands the hub back and closes it until the app exits. On Corsair iCUE LINK, camless also backs off for 60 seconds if it sees replies to commands it did not send.
@@ -159,7 +159,7 @@ camless rotates the complete picture, including any background the page handed o
 
 - Launches a headless Chromium browser (Edge or Chrome 118+ on Windows; first found of Chrome, Chromium, Edge, Brave or Chromium snap on Linux) with GPU disabled and an isolated profile (`%LOCALAPPDATA%\camless\browser` or `~/.local/share/camless/browser`).
 - Appends `?kraken=1` to the URL, injects `window.nzxt.v1` (`width`, `height`, `shape`, `targetFps`) and calls `window.nzxt.v1.onMonitoringDataUpdate` every second.
-- Streams frames at up to `fps` (refreshing static pages once per second). If loading fails, falls back to liquid temperature and retries every 10 seconds. Test a page without hardware via `camless lcd page URL`.
+- Streams frames at up to `fps` (refreshing static pages once per second). If loading fails, falls back to liquid temperature and retries every 10 seconds. If the cooler does not take a frame, the LCD page and `camless report` say why. Test a page without hardware via `camless lcd page URL`.
 
 For an offline [Kraken Z3 preview](protocol.md#z53-web-display), run `camless lcd page URL --z3 -o z3.png`. This renders the page at 320×320 with up to 255 visible colors.
 

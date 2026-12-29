@@ -73,7 +73,26 @@ def check(page, z3=False):
     assert field.input_value() == slider.input_value() == "270"
     save.click()
     assert page.evaluate("S.config.lcd[0].orientation") == 270
+    if not z3:
+        refused_frame(page, dev)
     assert not errors, errors
+
+
+def refused_frame(page, dev):
+    """The app says why the cooler did not take a picture (#136), until it takes one."""
+    why = page.get_by_text("The cooler did not take the last picture: the cooler refused the frame (code 0x04).")
+    dev["web"] = dict(url="http://127.0.0.1:30640/", browser="Edge", fps=0, error=None, background_frames=0)
+    dev["lcd_error"] = "the cooler refused the frame (code 0x04)"
+    for mode in ["Frames from a program", "Web page"]:
+        page.get_by_role("radio", name=mode, exact=True).click()
+        why.wait_for()
+        assert why.evaluate("el => getComputedStyle(el).color") == "rgb(255, 59, 47)"
+    page.get_by_role("radio", name="Liquid temperature").click()
+    why.wait_for(state="hidden")
+    page.get_by_role("radio", name="Web page", exact=True).click()
+    why.wait_for()
+    del dev["lcd_error"]
+    why.wait_for(state="detached")
 
 
 if __name__ == "__main__":

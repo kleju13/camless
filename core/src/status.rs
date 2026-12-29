@@ -183,6 +183,9 @@ pub struct Device {
     /// The web page camless renders on the LCD, and how that goes.
     #[serde(default)]
     pub web: Option<WebState>,
+    /// Why the LCD did not take the last frame sent to it. Gone once it takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lcd_error: Option<String>,
     /// A separately armed Kraken Z3 page, on Windows only. This is not a general frame target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z3_web: Option<Z3WebState>,

@@ -300,6 +300,7 @@ body.light { background: #f7f6fa; }
 .cam-row > .txt span b { font-weight: 600; color: var(--t2); }
 .cam-row > .txt span { display: block; margin-top: 2px; font-size: 12px; line-height: 1.5; color: var(--t3); max-width: 92ch; text-wrap: pretty; }
 .cam-row > .txt span:empty { display: none; }
+.cam-row > .txt span.cam-bad { color: var(--alert); }
 .cam-row > .ctl { flex: none; display: flex; align-items: center; gap: 10px; }
 .cam-row > .ctl .cam-select { width: 200px; }
 .cam-row > .ctl .cam-slider { width: 260px; }

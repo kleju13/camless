@@ -108,6 +108,9 @@ struct Slot {
     sent: HashMap<String, (u8, Instant)>,
     last_frame: Option<Instant>,
     lcd_error_at: Option<Instant>,
+    /// Why the last frame was not taken, until one is. The service on Windows keeps no
+    /// log, so the app and `camless report` show it (#136).
+    lcd_error: Option<String>,
     /// The last error of `release_unused`, logged once.
     release_error: Option<String>,
     /// The driver sets a channel only after a scan saw a fan follow it.
@@ -135,6 +138,7 @@ impl Slot {
             sent: HashMap::new(),
             last_frame: None,
             lcd_error_at: None,
+            lcd_error: None,
             release_error: None,
             needs_scan: false,
         }
@@ -1141,6 +1145,7 @@ impl Daemon {
         }
         let Some(lcd) = s.dev.as_mut().and_then(|d| d.lcd()) else { return };
         let res = if rotated { lcd.frame_preturned(q565) } else { lcd.frame(q565) };
+        s.lcd_error = res.as_ref().err().map(|e| format!("{e:#}"));
         if let Err(e) = res {
             s.lcd_error_at = Some(Instant::now());
             let id = s.found.id.clone();
@@ -1235,6 +1240,7 @@ impl Daemon {
                     dev.update_status(&mut d);
                 }
                 d.error = if s.dev.is_some() { None } else { s.last_error.clone() };
+                d.lcd_error = s.lcd_error.clone();
                 d.z3_web = self.z3_web_status(&d);
                 d.web = self.pages.get(s.id()).map(|r| {
                     let state = r.renderer.state();
@@ -1492,6 +1498,58 @@ mod tests {
         d.slots.pop();
         d.slots[1].dev = None;
         assert_eq!(d.z3_memory(&running).unwrap_err().to_string(), "Z3 disconnected");
+    }
+
+    #[test]
+    fn a_refused_frame_is_in_the_status_until_one_is_taken() {
+        struct Screen(Arc<AtomicBool>);
+        impl Driver for Screen {
+            fn describe(&self) -> Device { Device::default() }
+            fn sensors(&self) -> Vec<(&'static str, &'static str, Unit)> { vec![] }
+            fn poll(&mut self) -> anyhow::Result<Reading> { unreachable!() }
+            fn set_duties(&mut self, _: &[(&str, u8)]) -> anyhow::Result<()> { unreachable!() }
+            fn set_lighting(&mut self, _: &str, _: &camless_core::lighting::Lighting) -> anyhow::Result<()> { unreachable!() }
+            fn lcd(&mut self) -> Option<&mut dyn drivers::Lcd> { Some(self) }
+        }
+        impl drivers::Lcd for Screen {
+            fn settings(&mut self, _: u8, _: u8) -> anyhow::Result<()> { Ok(()) }
+            fn show_builtin(&mut self) -> anyhow::Result<()> { Ok(()) }
+            fn frame(&mut self, _: &[u8]) -> anyhow::Result<()> {
+                anyhow::ensure!(self.0.load(Ordering::Relaxed), "the cooler refused the frame (code 0x04)");
+                Ok(())
+            }
+            fn is_streaming(&self) -> bool { false }
+            fn size(&self) -> (u16, u16) { (240, 240) }
+        }
+
+        let mut d = test_daemon(Config::default());
+        d.cfg.lcds.push(config::Lcd {
+            device: "cooler".into(),
+            mode: LcdMode::Web,
+            brightness: 100,
+            orientation: 0.0,
+            url: "http://127.0.0.1:30640/".into(),
+            fps: 10,
+            autostart: false,
+        });
+        let takes = Arc::new(AtomicBool::new(false));
+        let mut s = dummy_slot("cooler");
+        s.dev = Some(Box::new(Screen(takes.clone())));
+        d.slots.push(s);
+        let shown = |d: &Daemon| {
+            d.publish(Readings::default(), vec![]);
+            d.shared.lock().unwrap().status.devices[0].lcd_error.clone()
+        };
+        assert_eq!(shown(&d), None);
+        d.frame("cooler", &[], false);
+        assert_eq!(shown(&d).as_deref(), Some("the cooler refused the frame (code 0x04)"));
+        // Frames dropped during the rest after an error say nothing new.
+        takes.store(true, Ordering::Relaxed);
+        d.frame("cooler", &[], false);
+        assert!(shown(&d).is_some());
+        d.slots[0].lcd_error_at = None;
+        d.frame("cooler", &[], false);
+        assert_eq!(shown(&d), None);
     }
 
     #[test]

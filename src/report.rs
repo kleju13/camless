@@ -523,6 +523,9 @@ fn render(f: &Facts) -> String {
                 if let Some(l) = &d.lcd {
                     let _ = writeln!(s, "  - LCD {}×{}{}", l.width, l.height, if l.round { ", round" } else { "" });
                 }
+                if let Some(e) = &d.lcd_error {
+                    let _ = writeln!(s, "  - last LCD frame: {e}");
+                }
                 if let Some(e) = &d.error {
                     let _ = writeln!(s, "  - error: {e}");
                 }
@@ -707,7 +710,7 @@ fn scrub_facts(f: &mut Facts) {
             clean(&mut st.version);
             for d in &mut st.devices {
                 clean(&mut d.name);
-                d.firmware.iter_mut().chain(d.error.iter_mut()).for_each(clean);
+                d.firmware.iter_mut().chain(d.error.iter_mut()).chain(d.lcd_error.iter_mut()).for_each(clean);
                 d.notes.iter_mut().for_each(clean);
                 d.fans.iter_mut().for_each(|c| clean(&mut c.id));
                 for l in &mut d.lights {
@@ -995,6 +998,7 @@ about the table"
             lcd: Some(LcdInfo { width: 640, height: 640, round: true, frames: true }),
             error: Some(r"lost A1B2C3D4E5F6A7B8C9D0E1F2 at \\?\hid#vid_1e71&pid_3012#a1b2c3d4e5f6a7b8c9d0e1f2, C:\Users\Example\x.toml".into()),
             notes: vec!["accessory report: 21 03 00".into()],
+            lcd_error: Some(r"the cooler refused the frame (code 0x04) at \\?\hid#vid_1e71&pid_3012#a1b2c3d4e5f6a7b8c9d0e1f2".into()),
             ..Default::default()
         };
         let status = Status {
@@ -1074,7 +1078,7 @@ about the table"
         assert!(text.contains("Service 0.3.0: running, as administrator, CPU temperature: yes, GPU readings: no\n"));
         assert!(text.contains("- Kraken Elite (2024) `1e71:3012`: firmware 1.2.0, verified, connected\n"));
         assert!(text.contains("  - fans: pump (pump, min 20 %, stores curves), fan (stores curves)\n"));
-        assert!(text.contains("  - LCD 640×640, round\n"));
+        assert!(text.contains("  - LCD 640×640, round\n  - last LCD frame: the cooler refused the frame (code 0x04) at <device path>\n"));
         assert!(text.contains("**NZXT devices without a driver**\n- NZXT H1 V2 `1e71:2015`\n"));
         assert!(text.contains("**Asetek devices (Asetek made the older Krakens: X31, X41, X61, X40, X60)**\n- Asetek cooler `2433:b201`\n"));
         assert!(text.contains(&format!("**USB descriptors** ({READ_ONLY})\n```text\n")));
