@@ -1,11 +1,13 @@
 //! NZXT Kraken Elite 2024 (`1e71:3012`, "KrakenEliteV2" in CAM): pump, the fan
 //! header for the radiator fans, the pump ring, the RGB header and the 640×640 LCD.
 //! The Kraken Plus 2024 (`1e71:3014`) runs on the same driver, with its screen size
-//! and lighting channels as the cooler reports them.
+//! and lighting channels as the cooler reports them, and raw RGB565 frames: it refused
+//! the Elite's Q565 with code `16` (camless #136).
 //!
 //! Sources: liquidctl `kraken3.py` and PRs #882, #927, #932, the Linux
 //! `nzxt-kraken3` driver, USB captures of NZXT CAM 4.76.6 on firmware 1.2.0, and for
-//! the Plus, Nexus (`KrakenModel.cs`, `KrakenProtocol.cs`, `KrakenHub.cs`).
+//! the Plus, Nexus (`KrakenModel.cs`, `KrakenProtocol.cs`, `KrakenHub.cs`), liquidctl
+//! PR #912 and avery-404/KrakenLCD, the last two run on a real one.
 //! Verified on hardware, the Elite only: pump and fan curves, lighting, LCD streaming,
 //! and the orientation of streamed frames.
 
@@ -19,8 +21,7 @@ use std::time::Duration;
 
 pub const MODEL: Model = Model { interface: Some(1), ..Model::hid(0x1e71, 0x3012, "kraken-elite-v2", "Kraken Elite (2024)", open) };
 
-/// liquidctl's name and 240×240 screen; Nexus lists it as a second Elite 2024 with the
-/// 640×640 one. The driver asks the cooler instead of picking one.
+/// liquidctl's name and 240×240 screen. The driver asks the cooler for the size.
 pub const PLUS: Model = Model { interface: Some(1), ..Model::hid(0x1e71, 0x3014, "kraken-plus-2024", "Kraken Plus (2024)", open) };
 
 /// The cooler evaluates its stored curves for liquid temperatures 20..=59 °C.
@@ -87,14 +88,20 @@ pub fn parse_status(msg: &[u8]) -> Option<Status> {
     })
 }
 
-/// LCD frames are Q565 (format 8), the only format the screen shows; see `q565`.
+/// The Elite's LCD frames are Q565 (format 8), the only format its screen shows; see `q565`.
 const LCD_FORMAT_Q565: u8 = 0x08;
+/// The Plus takes raw RGB565, high byte first, as the Kraken 2023 on firmware 2 does.
+const LCD_FORMAT_RGB565: u8 = 0x06;
 /// Starts every bulk transfer; the same bytes are in the firmware images CAM ships.
 const LCD_BULK_MAGIC: [u8; 12] = [0x12, 0xfa, 0x01, 0xe8, 0xab, 0xcd, 0xef, 0x98, 0x76, 0x54, 0x32, 0x10];
 pub const LCD_BULK_ENDPOINT: u8 = 0x02;
 /// LCD commands run inside the cooling loop, so a cooler that stops answering them
 /// must not hold the fans up for long. CAM sees these replies within 5 ms.
 pub const LCD_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long the Plus gets to answer the start of a frame. Its sources go on without the
+/// answer, so a missing one must not slow every frame by much.
+const RAW_START_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// One bulk transfer of a frame takes about 40 ms. The frames go out from the cooling
 /// loop, so a cooler that never takes one must not hold the fans.
@@ -124,6 +131,27 @@ pub fn parse_lcd_size(msg: &[u8]) -> Option<(u16, u16)> {
     }
     let (w, h) = (u16::from_le_bytes([msg[20], msg[21]]), u16::from_le_bytes([msg[22], msg[23]]));
     ((1..=1024).contains(&w) && (1..=1024).contains(&h)).then_some((w, h))
+}
+
+/// A Q565 frame as the raw pixels the Plus takes, two bytes each, high byte first.
+fn raw_rgb565(q565: &[u8], size: (u16, u16)) -> Result<Vec<u8>> {
+    let (w, h, px) = q565::decode(q565).context("not a Q565 frame")?;
+    // Raw pixels carry no size, so a frame of another one would show as noise.
+    if (w, h) != size {
+        bail!("a {w}×{h} frame for a {}×{} screen", size.0, size.1);
+    }
+    Ok(px.iter().flat_map(|p| p.to_be_bytes()).collect())
+}
+
+/// Whether the Plus took a frame, from the codes it answered its start and its end with.
+/// Only the end counts: KrakenLCD always reads `01` there on a real Plus, and none of the
+/// sources looks at the start's code.
+fn raw_frame_taken(start: Option<u8>, end: Option<u8>) -> Result<()> {
+    if end == Some(0x01) {
+        return Ok(());
+    }
+    let code = |c: Option<u8>| c.map_or("no reply".to_string(), |c| format!("code {c:#04x}"));
+    bail!("the cooler did not accept the raw frame (start: {}, end: {})", code(start), code(end))
 }
 
 struct Light {
@@ -194,9 +222,36 @@ fn open(api: &HidApi, found: &Found) -> Result<Box<dyn Driver>> {
 impl KrakenEliteV2 {
     /// An LCD command; its reply is `[cmd + 1, sub, …]` with a result code in byte 14.
     fn command(&self, payload: &[u8]) -> Result<u8> {
+        self.command_within(payload, LCD_REPLY_TIMEOUT)
+    }
+
+    fn command_within(&self, payload: &[u8], wait: Duration) -> Result<u8> {
         hid::write(&self.hid, payload)?;
-        let reply = hid::read_prefix_within(&self.hid, &[payload[0] + 1, payload[1]], LCD_REPLY_TIMEOUT)?;
+        let reply = hid::read_prefix_within(&self.hid, &[payload[0] + 1, payload[1]], wait)?;
         Ok(reply.get(14).copied().unwrap_or(0))
+    }
+
+    fn plus(&self) -> bool {
+        self.model.pid == PLUS.pid
+    }
+
+    /// The Plus's frame: start, header, pixels, end. Returns the start's code.
+    fn push_raw_frame(&self, pixels: Vec<u8>) -> Result<Option<u8>> {
+        // A late reply to the frame before must not answer this one.
+        hid::drain(&self.hid);
+        let start = self.command_within(&[0x36, 0x01, 0x00, 0x01, LCD_FORMAT_RGB565], RAW_START_TIMEOUT).ok();
+        let usb = self.usb.as_ref().context("LCD interface not open")?;
+        for data in [lcd_bulk_header(LCD_FORMAT_RGB565, pixels.len() as u32), pixels] {
+            if let Err(e) = lcd_bulk_out(usb, data) {
+                let _ = self.command(&[0x36, 0x03]);
+                return Err(e);
+            }
+        }
+        let taken = raw_frame_taken(start, self.command(&[0x36, 0x02]).ok());
+        if taken.is_err() {
+            let _ = self.command(&[0x36, 0x03]);
+        }
+        taken.map(|()| start)
     }
 
     fn push_frame(&self, q565: &[u8]) -> Result<()> {
@@ -225,7 +280,9 @@ impl KrakenEliteV2 {
             }
         }
     }
+
     fn stream_frame(&mut self, q565: &[u8]) -> Result<()> {
+        let raw = if self.plus() { Some(raw_rgb565(q565, self.lcd_size)?) } else { None };
         if self.usb.is_none() {
             self.usb = Some(open_lcd_interface(self.model)?);
         }
@@ -233,7 +290,21 @@ impl KrakenEliteV2 {
             // A transfer left open by an earlier process makes the device refuse new ones.
             let _ = self.command(&[0x36, 0x03]);
         }
-        self.push_frame(q565)?;
+        match raw {
+            Some(pixels) => {
+                if !self.streaming {
+                    // liquidctl sends the first picture twice: the screen has two buffers.
+                    let start = self.push_raw_frame(pixels.clone())?;
+                    if start != Some(0x01) {
+                        // Seen by `camless lcd test`, for a screen that stays as it was.
+                        let start = start.map_or("nothing".to_string(), |c| format!("code {c:#04x}"));
+                        eprintln!("{}: the cooler answered a frame's start with {start}, its end with 0x01", self.model.slug);
+                    }
+                }
+                self.push_raw_frame(pixels)?;
+            }
+            None => self.push_frame(q565)?,
+        }
         self.streaming = true;
         Ok(())
     }
@@ -416,6 +487,29 @@ mod tests {
         let h = lcd_bulk_header(LCD_FORMAT_Q565, 6617);
         assert_eq!(&h[..12], &LCD_BULK_MAGIC);
         assert_eq!(&h[12..], &[0x08, 0, 0, 0, 0xd9, 0x19, 0, 0]);
+    }
+
+    #[test]
+    fn the_plus_gets_raw_pixels_high_byte_first() {
+        // Red, green / blue, white; Nexus's test has red as f8 00 too.
+        let q = q565::encode(2, 2, &[0xf800, 0x07e0, 0x001f, 0xffff]);
+        assert_eq!(raw_rgb565(&q, (2, 2)).unwrap(), [0xf8, 0x00, 0x07, 0xe0, 0x00, 0x1f, 0xff, 0xff]);
+        assert!(raw_rgb565(&q, (240, 240)).is_err());
+        assert!(raw_rgb565(&[1, 2, 3], (2, 2)).is_err());
+        // The header Nexus's test and KrakenLCD have for 240×240.
+        let whole = raw_rgb565(&q565::encode(240, 240, &[0; 240 * 240]), (240, 240)).unwrap();
+        let h = lcd_bulk_header(LCD_FORMAT_RGB565, whole.len() as u32);
+        assert_eq!(&h[12..], &[0x06, 0, 0, 0, 0x00, 0xc2, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn a_raw_frame_is_judged_by_its_end() {
+        for start in [Some(0x01), Some(0x16), None] {
+            assert!(raw_frame_taken(start, Some(0x01)).is_ok());
+        }
+        let e = raw_frame_taken(Some(0x16), None).unwrap_err().to_string();
+        assert!(e.contains("start: code 0x16, end: no reply"), "{e}");
+        assert!(raw_frame_taken(Some(0x01), Some(0x16)).is_err());
     }
 
     #[test]
