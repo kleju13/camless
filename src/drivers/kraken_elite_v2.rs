@@ -339,7 +339,7 @@ impl Driver for KrakenEliteV2 {
                 .iter()
                 .map(|l| LightChannel { id: l.id.into(), name: l.name.into(), leds: l.leds, accessories: l.accessories.clone(), ..Default::default() })
                 .collect(),
-            lcd: Some(LcdInfo { width: self.lcd_size.0, height: self.lcd_size.1, round: true, frames: true }),
+            lcd: Some(LcdInfo { width: self.lcd_size.0, height: self.lcd_size.1, round: true, frames: true, draws_liquid: self.plus() }),
             ..Default::default()
         }
     }
@@ -398,6 +398,17 @@ impl Lcd for KrakenEliteV2 {
     }
 
     fn show_builtin(&mut self) -> Result<()> {
+        if self.plus() {
+            // The Plus answers `38 01 02 00` with 01 and keeps the last picture (#136;
+            // KrakenLCD saw the same), so what it can be left with is a black one.
+            let (w, h) = self.lcd_size;
+            let black = q565::encode(w, h, &vec![0; usize::from(w) * usize::from(h)]);
+            // As a new stream, so both of the screen's buffers get it.
+            self.streaming = false;
+            let shown = self.stream_frame(&black);
+            self.streaming = false;
+            return shown;
+        }
         self.streaming = false;
         let _ = self.command(&[0x36, 0x03]);
         match self.command(&[0x38, 0x01, 0x02, 0x00])? {

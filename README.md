@@ -60,9 +60,10 @@ These devices have been tested on real hardware ([hardware/verified.toml](hardwa
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting, 4 RGB headers (fw 1.1.0) | [@Izzlidat](https://github.com/Izzlidat) |
 | NZXT N7 Z390 (USB controller) | `1e71:2005` | fans, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
 | Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump, fans, lighting (fw 6.2); lighting (fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
+| Kraken X3 (X53, X63, X73) | `1e71:2014` | pump, lighting (fw 2.1.0) | [@Abstinence6](https://github.com/Abstinence6) |
 | Asiahorse Umbra V2 | `1a86:fe04` | fans, lighting (fw 1.2.1, Linux) | [@Unitas81](https://github.com/Unitas81) |
 
-camless also includes unverified and experimental drivers for older Krakens (X3, M22, Asetek X31/X41/X61), Kraken Plus 2024, Smart Device V1/V2, Grid+ V3, HUE 2, third-party hubs (Lian Li, Corsair, HYTE, Nollie, iBUYPOWER), Linux motherboard fan headers and GPU fans. See the **[full device list](docs/devices.md)** for every USB ID and caveat.
+camless also includes unverified and experimental drivers for older Krakens (M22, Asetek X31/X41/X61), Kraken Plus 2024, Smart Device V1/V2, Grid+ V3, HUE 2, third-party hubs (Lian Li, Corsair, HYTE, Nollie, iBUYPOWER), Linux motherboard fan headers and GPU fans. See the **[full device list](docs/devices.md)** for every USB ID and caveat.
 
 If the app marks your hardware as *Unverified* or *Experimental*, use *It works* or *Something is wrong* in the sidebar to file a pre-filled report. For unsupported NZXT devices, use *Settings → Devices → Create report*, or see [CONTRIBUTING.md](CONTRIBUTING.md) to add a driver.
 

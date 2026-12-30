@@ -378,7 +378,8 @@ pub trait Driver {
 
 pub trait Lcd {
     fn settings(&mut self, brightness: u8, quarter_turns: u8) -> Result<()>;
-    /// The device's own screen (liquid temperature on a Kraken).
+    /// The device's own screen (liquid temperature on a Kraken). A black one on a
+    /// cooler that cannot go back to it (`LcdInfo::draws_liquid`).
     fn show_builtin(&mut self) -> Result<()>;
     /// One Q565-encoded frame of `size()`.
     fn frame(&mut self, q565: &[u8]) -> Result<()>;

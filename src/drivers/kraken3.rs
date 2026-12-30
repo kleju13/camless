@@ -15,7 +15,8 @@
 //! The Kraken 2023's owner verified pump and fan curves (#29, firmware not reported).
 //! Another owner verified the curves and LCD on firmware 2.0.0 (#68).
 //! The Elite 2023's owner verified pump and fan curves and LCD streaming
-//! (#42 and #64, firmware 2.1.0). The X3 is not verified.
+//! (#42 and #64, firmware 2.1.0).
+//! The X3's owner verified the pump and the lighting on `1e71:2014` (#140, firmware 2.1.0).
 
 use super::kraken_elite_v2::{self as elite, Status};
 use super::{hid, hue2, Driver, FanReading, Found, Lcd, Model, Reading, NZXT_VID};
@@ -457,7 +458,7 @@ impl Driver for Kraken3 {
             verified: self.model.verified(),
             fans,
             lights,
-            lcd: self.kind.lcd.map(|(side, _)| LcdInfo { width: side, height: side, round: true, frames: self.stream() != Stream::None }),
+            lcd: self.kind.lcd.map(|(side, _)| LcdInfo { width: side, height: side, round: true, frames: self.stream() != Stream::None, draws_liquid: false }),
             ..Default::default()
         }
     }

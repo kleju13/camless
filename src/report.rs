@@ -995,7 +995,7 @@ about the table"
                 FanChannel { id: "fan".into(), device_curves: true, ..Default::default() },
             ],
             lights: vec![LightChannel { id: "ring".into(), leds: 24, ..Default::default() }],
-            lcd: Some(LcdInfo { width: 640, height: 640, round: true, frames: true }),
+            lcd: Some(LcdInfo { width: 640, height: 640, round: true, frames: true, draws_liquid: false }),
             error: Some(r"lost A1B2C3D4E5F6A7B8C9D0E1F2 at \\?\hid#vid_1e71&pid_3012#a1b2c3d4e5f6a7b8c9d0e1f2, C:\Users\Example\x.toml".into()),
             notes: vec!["accessory report: 21 03 00".into()],
             lcd_error: Some(r"the cooler refused the frame (code 0x04) at \\?\hid#vid_1e71&pid_3012#a1b2c3d4e5f6a7b8c9d0e1f2".into()),

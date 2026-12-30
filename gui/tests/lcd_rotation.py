@@ -75,6 +75,7 @@ def check(page, z3=False):
     assert page.evaluate("S.config.lcd[0].orientation") == 270
     if not z3:
         refused_frame(page, dev)
+        drawn_liquid(page, dev)
     assert not errors, errors
 
 
@@ -93,6 +94,24 @@ def refused_frame(page, dev):
     why.wait_for()
     del dev["lcd_error"]
     why.wait_for(state="detached")
+
+
+def drawn_liquid(page, dev):
+    """A cooler that cannot show its own liquid screen again gets it from camless (#136)."""
+    own = page.get_by_text("The cooler draws this screen itself")
+    drawn = page.get_by_text("The camless service draws this screen")
+    page.get_by_role("radio", name="Liquid temperature").click()
+    own.wait_for()
+    assert page.get_by_text("Liquid temperature, drawn by the cooler").count() == 1
+    dev["lcd"]["draws_liquid"] = True
+    drawn.wait_for()
+    page.get_by_role("radio", name="Frames from a program").click()
+    page.get_by_text("the screen goes back to the liquid temperature.").wait_for()
+    page.get_by_role("radio", name="Liquid temperature").click()
+    page.get_by_text("Liquid temperature, drawn by camless").wait_for()
+    dev["lcd_error"] = "no answer"
+    page.get_by_text("The cooler did not take the last picture: no answer.").wait_for()
+    del dev["lcd_error"], dev["lcd"]["draws_liquid"]
 
 
 if __name__ == "__main__":

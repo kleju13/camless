@@ -147,7 +147,7 @@ camless mcp [config]         run the stdio MCP server for AI assistants
 camless import-cam [dir]     print a camless.toml imported from CAM (-o FILE to write)
 camless check [config]       validate config and show curve assignments without opening hardware
 camless run [config]         apply config and run curves (--verbose, --demo, --for SECONDS)
-camless lcd liquid           restore the LCD's built-in liquid temperature screen
+camless lcd liquid           restore the LCD's built-in liquid temperature screen (not on the Kraken Plus 2024)
 camless lcd test [seconds]   stream a test pattern to the LCD (default 20 s)
 camless lcd page URL         render a web page at LCD size and save a PNG (-o FILE, --for SECONDS)
 camless lcd page URL --z3    preview the 320x320 Z3 palette in a PNG without sending anything to the LCD

@@ -2446,6 +2446,7 @@
     ctl.append(rBr, rRot);
     // The service rests for 10 s after a frame the cooler did not take.
     const frameError = () => { const d = S.device(dev); return S.status && d && d.lcd_error ? `<span class="cam-bad">The cooler did not take the last picture: ${esc(d.lcd_error)}. camless tries again every 10 s.</span>` : ''; };
+    const drawn = () => { const d = S.device(dev); return !!(d && d.lcd && d.lcd.draws_liquid); };
     let framesHint = '';
     function refresh() {
       const l = { ...L() };
@@ -2464,7 +2465,7 @@
       rUrl.hidden = l.mode !== 'web';
       rFps.hidden = rUrl.hidden;
       const api = Object.assign({}, API_DEFAULT, S.config && S.config.api);
-      framesHint = `A program on this PC posts frames to <code>http://${esc(api.listen)}/v1/lcd/frame</code>. When they stop, the screen goes back to the cooler’s own display.${api.enabled === false ? ' <b>Turn on Local API in Settings first.</b>' : ''}`;
+      framesHint = `A program on this PC posts frames to <code>http://${esc(api.listen)}/v1/lcd/frame</code>. When they stop, the screen goes back to the ${drawn() ? 'liquid temperature' : 'cooler’s own display'}.${api.enabled === false ? ' <b>Turn on Local API in Settings first.</b>' : ''}`;
       if (l.mode !== 'frames') rMode.hint(z3
         ? `The Z3 can show a web page at 320 × 320, as an experiment. Live updates support up to 15 fps.${dialHint(dev)}`
         : stills()
@@ -2472,7 +2473,7 @@
         : l.mode === 'liquid'
         ? 'The cooler draws this screen itself, so it stays on when camless is closed.'
         : `CAM's pages work here, in a hidden ${linux() ? 'Chrome, Chromium, Edge or Brave' : 'Edge'} window that takes memory and CPU.${dialHint(dev)}`);
-      cap1.textContent = l.mode === 'liquid' ? 'Liquid temperature, drawn by the cooler' : l.mode === 'web' ? '' : 'Frames from a program';
+      cap1.textContent = l.mode === 'liquid' ? `Liquid temperature, drawn by ${drawn() ? 'camless' : 'the cooler'}` : l.mode === 'web' ? '' : 'Frames from a program';
       cv.setAttribute('aria-label', `Screen preview: ${cap1.textContent || 'a web page'}, ${l.brightness}% brightness, rotated ${angle()}°`);
       webState();
     }
@@ -2480,6 +2481,7 @@
       const l = L(), d = S.device(dev), w = d && d.web;
       if (z3) { z3.refresh(); return; }
       if (stills()) return;
+      if (l.mode === 'liquid' && drawn()) rMode.hint(`The camless service draws this screen, because the cooler cannot go back to its own after a picture. It goes black when the service stops.${frameError() && ` ${frameError()}`}`);
       if (l.mode === 'frames') rMode.hint(framesHint + (frameError() && ` ${frameError()}`));
       if (l.mode !== 'web') return;
       const text = !S.status ? '' : !w ? 'Starting the page…' : w.error ? `<span class="cam-bad">${esc(cap(w.error))}</span>` : frameError() ? frameError() : w.background_frames === 1 ? 'Over a still background that the page handed over.' : w.background_frames ? `Over a background of ${w.background_frames} frames that the page handed over.` : '';

@@ -333,6 +333,10 @@ pub struct LcdInfo {
     /// camless can stream web pages and frames without risking writes to flash.
     #[serde(default = "yes")]
     pub frames: bool,
+    /// The cooler cannot go back to its own liquid screen after a picture, so the
+    /// service draws the temperature, and the screen is black when it stops (#136).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draws_liquid: bool,
 }
 
 fn yes() -> bool {

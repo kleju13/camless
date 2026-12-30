@@ -6,6 +6,7 @@ mod drivers;
 mod fps;
 mod games;
 mod history;
+mod liquid_face;
 mod mcp;
 mod q565;
 mod report;
@@ -186,6 +187,9 @@ fn main() -> Result<()> {
         }
         Some("lcd") if positional.first() == Some(&"liquid") => {
             let (id, mut dev) = open_lcd()?;
+            if dev.describe().lcd.is_some_and(|l| l.draws_liquid) {
+                bail!("{id} cannot go back to its own screen after a picture; the camless service draws the temperature on it");
+            }
             dev.lcd().context("no LCD")?.show_builtin()?;
             println!("{id}: showing its own screen");
             Ok(())

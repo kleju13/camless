@@ -24,6 +24,7 @@ Tested on real hardware by the maintainer or community members:
 | NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting on its 4 NZXT RGB headers (fw 1.1.0; the fan headers are on the board's Super I/O chip, not this controller) | [@Izzlidat](https://github.com/Izzlidat) |
 | NZXT N7 Z390 (USB controller) | `1e71:2005` | fan duties on `SYS_FAN1` to `6`, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
 | Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan presets, pump ring, logo (fw 6.2); readings, pump ring, logo (X62, fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
+| Kraken X3 (X53, X63, X73) | `1e71:2014` | pump curve, pump ring, logo, RGB header (fw 2.1.0) | [@Abstinence6](https://github.com/Abstinence6) |
 
 ## Unverified NZXT devices
 
@@ -31,8 +32,8 @@ Implemented from liquidctl, Linux kernel drivers and Nexus, but not yet reported
 
 | Device | USB ID | What camless drives |
 |---|---|---|
-| Kraken Plus 2024 | `1e71:3014` | pump and fan curves, reported lighting channels, LCD at reported dimensions |
-| Kraken X3 (X53, X63, X73) | `1e71:2007`, `1e71:2014` | pump curve, pump ring, logo, RGB header |
+| Kraken Plus 2024 | `1e71:3014` | pump and fan curves, reported lighting channels, LCD at reported dimensions ([pictures confirmed](protocol.md#kraken-plus-2024)); camless draws the liquid temperature |
+| Kraken X3 (X53, X63, X73), other USB id | `1e71:2007` | pump curve, pump ring, logo, RGB header |
 
 ## Experimental NZXT devices
 
@@ -71,7 +72,7 @@ One of these hubs is verified on real hardware so far: the Asiahorse Umbra V2, f
 
 ## Motherboard and GPU fans (experimental)
 
-Both are off by default and have not yet been verified on real hardware:
+Both are off by default. GPU fans have not yet been verified on real hardware. Motherboard fans have run on two boards on Windows, an NZXT N7 Z790 ([#105](https://github.com/kleju13/camless/issues/105)) and an ASUS TUF GAMING B550M-PLUS ([#140](https://github.com/kleju13/camless/issues/140)):
 
 - **Motherboard fans** (*Settings → Devices → Motherboard fans*): on Linux, drives Super I/O fan headers (`nct6775`, `it87`, `f71882fg`, `w83627ehf`) through hwmon. On Windows, with PawnIO's `LpcIO.bin` next to `camless.exe`, reads the headers' speeds and, on Nuvoton NCT6779D and NCT679xD chips, sets the headers that a scan in Settings saw a fan follow; ITE chips are read only. The BIOS keeps any unassigned header and regains control when camless stops.
 - **GPU fans** (*Settings → Devices → GPU fans*): controls NVIDIA card fans on Windows via NVML (requires administrator rights), AMD cards on Windows that offer direct percentage control via ADL2 Overdrive5, and AMD card fans on Linux via `amdgpu` hwmon. Unassigned fans stay on the card's own curve; on Windows, 0% returns control to the card, which decides whether the fans stop.

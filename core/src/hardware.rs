@@ -79,6 +79,7 @@ mod tests {
         assert!(is_verified(0x1e71, 0x2002));
         assert!(is_verified(0x1e71, 0x3008));
         assert!(is_verified(0x1e71, 0x201d));
+        assert!(is_verified(0x1e71, 0x2014));
         assert!(is_verified(0x1a86, 0xfe04));
         assert!(!is_verified(0x1e71, 0x2007));
     }

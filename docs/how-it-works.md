@@ -38,7 +38,7 @@ When a required component is missing, the app shows a prompt at startup naming t
 - **55 °C liquid override.** If any device reports liquid at 55 °C or above, camless forces every managed fan and pump to 100%.
 - **Missing sensors.** Fans following a missing sensor hold `failsafe_duty` and are flagged in the app.
 - **Live config reload.** Edits to `camless.toml` apply within one interval. Only changed channels update, so lighting animations do not reset when a curve changes. Invalid configs are rejected while the previous config stays active.
-- **Clean exit and reconnects.** On stop, host-driven fans move to `failsafe_duty` (or their fixed duty) and LCDs return to their built-in liquid screen. Disconnected devices (sleep, resume, replug) are retried every 5 seconds.
+- **Clean exit and reconnects.** On stop, host-driven fans move to `failsafe_duty` (or their fixed duty) and LCDs return to their built-in liquid screen (the Kraken Plus 2024 cannot, so its screen goes black). Disconnected devices (sleep, resume, replug) are retried every 5 seconds.
 
 ## Other brands
 
@@ -151,7 +151,7 @@ For Claude Desktop (`claude_desktop_config.json`):
 
 In *Lighting → LCD Display*, select *Web page* or *Frames from a program* and click **Rotate**. Pick a preset or enter a clockwise angle under **Advanced rotation**. The field accepts `37.6` and `37,6`. The arrow keys adjust it by 0.1°. Match the tubes in the preview to the fittings on your cooler, then click **Save**.
 
-camless rotates the complete picture, including any background the page handed over. The cooler draws the built-in liquid temperature screen itself, so it uses the nearest 90° preset. Switching back to a page or frames restores the precise angle. In the Z3 beta, changing the angle stops live updates. Preview the page again before restarting them.
+camless rotates the complete picture, including any background the page handed over. The cooler draws the built-in liquid temperature screen itself, so it uses the nearest 90° preset (on the Kraken Plus 2024 camless draws it, at the same preset). Switching back to a page or frames restores the precise angle. In the Z3 beta, changing the angle stops live updates. Preview the page again before restarting them.
 
 ## Web pages on the LCD
 

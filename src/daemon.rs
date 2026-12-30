@@ -15,6 +15,8 @@ pub use z3_web::Action as Z3Action;
 use crate::drivers::{self, Driver, Found, Reading};
 use crate::games::Games;
 use crate::history::History;
+use crate::liquid_face;
+use crate::q565;
 use crate::scan::{self, Scan};
 use crate::sensors::{Readings, Sensors, CPU_CLOCK};
 use crate::web;
@@ -48,6 +50,9 @@ const RESEND_EVERY: Duration = Duration::from_secs(60);
 const FRAME_STALE: Duration = Duration::from_secs(5);
 /// How long frames are dropped after the LCD fails.
 const LCD_BACKOFF: Duration = Duration::from_secs(10);
+/// The shortest time between two pictures of the liquid temperature. Below the default
+/// interval, so a tick that comes a little early does not skip one.
+const LIQUID_EVERY: Duration = Duration::from_millis(900);
 /// Liquid at or above this sends every managed fan and pump to full speed.
 const LIQUID_CRITICAL_C: f32 = 55.0;
 /// Polls that may fail in a row before a device is reopened.
@@ -107,6 +112,8 @@ struct Slot {
     curves_sent: HashMap<String, DeviceCurve>,
     sent: HashMap<String, (u8, Instant)>,
     last_frame: Option<Instant>,
+    /// When camless last drew the liquid temperature, on a screen that needs it to.
+    liquid_drawn: Option<Instant>,
     lcd_error_at: Option<Instant>,
     /// Why the last frame was not taken, until one is. The service on Windows keeps no
     /// log, so the app and `camless report` show it (#136).
@@ -137,6 +144,7 @@ impl Slot {
             curves_sent: HashMap::new(),
             sent: HashMap::new(),
             last_frame: None,
+            liquid_drawn: None,
             lcd_error_at: None,
             lcd_error: None,
             release_error: None,
@@ -146,6 +154,36 @@ impl Slot {
 
     fn id(&self) -> &str {
         &self.found.id
+    }
+
+    /// One picture for the LCD; a line for the log if the cooler did not take it.
+    /// Pictures share the thread with the fans, so a device that stops answering LCD
+    /// commands gets a rest instead of a timeout on every picture.
+    fn send_frame(&mut self, q565: &[u8], rotated: bool) -> Option<String> {
+        if self.lcd_error_at.is_some_and(|t| t.elapsed() < LCD_BACKOFF) {
+            return None;
+        }
+        let lcd = self.dev.as_mut()?.lcd()?;
+        let res = if rotated { lcd.frame_preturned(q565) } else { lcd.frame(q565) };
+        self.lcd_error = res.as_ref().err().map(|e| format!("{e:#}"));
+        let e = res.err()?;
+        self.lcd_error_at = Some(Instant::now());
+        Some(format!("{}: lcd frame: {e:#}; dropping frames for {} s", self.found.id, LCD_BACKOFF.as_secs()))
+    }
+
+    /// The liquid temperature on the LCD, as a picture, at most once a second.
+    fn draw_liquid(&mut self) -> Option<String> {
+        if self.liquid_drawn.is_some_and(|t| t.elapsed() < LIQUID_EVERY) {
+            return None;
+        }
+        let (w, h) = self.dev.as_mut()?.lcd()?.size();
+        // Every screen that needs this is square.
+        if w != h {
+            return None;
+        }
+        self.liquid_drawn = Some(Instant::now());
+        let liquid = self.reading.as_ref().and_then(|r| r.sensors.iter().find(|(id, _)| *id == "liquid")).map(|(_, t)| *t);
+        self.send_frame(&q565::encode(w, h, &liquid_face::draw(w, liquid)), false)
     }
 }
 
@@ -793,11 +831,14 @@ impl Daemon {
         // The screen dims with every light, so the global brightness goes into its own.
         let lcd_config = self.cfg.lcds.iter().find(|c| c.device == id).map(|c| c.at(self.cfg.light_brightness));
         let frames = s.info.lcd.as_ref().is_some_and(|l| l.frames);
+        let draws_liquid = s.info.lcd.as_ref().is_some_and(|l| l.draws_liquid);
         if let Some(c) = lcd_config.as_ref().filter(|c| s.lcd_sent.as_ref() != Some(*c)) {
             match dev.lcd() {
                 None => notes.push(format!("lcd {id}: this device has no screen")),
                 Some(lcd) => {
                     let shown = lcd.settings(c.brightness, c.builtin_turns()).and_then(|_| match c.mode {
+                        // `lcd_watchdog` draws it.
+                        LcdMode::Liquid if draws_liquid => Ok(()),
                         LcdMode::Liquid => lcd.show_builtin(),
                         LcdMode::Web if z3_web::supported(&s.info) => lcd.show_builtin(),
                         LcdMode::Frames | LcdMode::Web if !frames => {
@@ -826,7 +867,7 @@ impl Daemon {
             s.lcd_sent = None;
             // Without an entry the watchdog no longer looks at this screen, so a stream
             // that stopped would leave its last frame up for good.
-            if let Some(lcd) = dev.lcd().filter(|l| l.is_streaming()) {
+            if let Some(lcd) = dev.lcd().filter(|l| l.is_streaming() && !draws_liquid) {
                 if let Err(e) = lcd.show_builtin() {
                     notes.push(format!("lcd {id}: {e:#}"));
                 }
@@ -1138,25 +1179,35 @@ impl Daemon {
         }
         let Some(s) = self.slots.iter_mut().find(|s| s.found.id == device) else { return };
         s.last_frame = Some(Instant::now());
-        // Frames share this thread with the fans, so a device that stops answering
-        // LCD commands gets a rest instead of a timeout on every frame.
-        if s.lcd_error_at.is_some_and(|t| t.elapsed() < LCD_BACKOFF) {
-            return;
-        }
-        let Some(lcd) = s.dev.as_mut().and_then(|d| d.lcd()) else { return };
-        let res = if rotated { lcd.frame_preturned(q565) } else { lcd.frame(q565) };
-        s.lcd_error = res.as_ref().err().map(|e| format!("{e:#}"));
-        if let Err(e) = res {
-            s.lcd_error_at = Some(Instant::now());
-            let id = s.found.id.clone();
-            self.log(&format!("{id}: lcd frame: {e:#}; dropping frames for {} s", LCD_BACKOFF.as_secs()));
+        if let Some(e) = s.send_frame(q565, rotated) {
+            self.log(&e);
         }
     }
 
+    /// Puts the liquid screen back where frames stopped, and draws it on the screens
+    /// that cannot show it themselves.
     fn lcd_watchdog(&mut self) {
-        let mut errors = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for s in &mut self.slots {
+            if !s.info.lcd.as_ref().is_some_and(|l| l.draws_liquid) {
+                continue;
+            }
+            let mode = self.cfg.lcds.iter().find(|c| c.device == s.found.id).map(|c| c.mode);
+            let wanted = match mode {
+                Some(LcdMode::Liquid) => true,
+                Some(LcdMode::Frames | LcdMode::Web) => s.last_frame.is_none_or(|t| t.elapsed() > FRAME_STALE),
+                // A screen without an entry is left alone, unless camless drew on it.
+                None => s.dev.as_mut().and_then(|d| d.lcd()).is_some_and(|l| l.is_streaming()),
+            };
+            if wanted {
+                errors.extend(s.draw_liquid());
+            }
+        }
         for c in self.cfg.lcds.iter().filter(|c| matches!(c.mode, LcdMode::Frames | LcdMode::Web)) {
             let Some(s) = self.slots.iter_mut().find(|s| s.found.id == c.device) else { continue };
+            if s.info.lcd.as_ref().is_some_and(|l| l.draws_liquid) {
+                continue;
+            }
             let stale = s.last_frame.is_none_or(|t| t.elapsed() > FRAME_STALE);
             let Some(lcd) = s.dev.as_mut().and_then(|d| d.lcd()) else { continue };
             if stale && lcd.is_streaming() {
@@ -1550,6 +1601,124 @@ mod tests {
         d.slots[0].lcd_error_at = None;
         d.frame("cooler", &[], false);
         assert_eq!(shown(&d), None);
+    }
+
+    #[test]
+    fn a_cooler_without_its_own_liquid_screen_gets_it_drawn() {
+        #[derive(Default)]
+        struct Seen {
+            frames: Vec<Vec<u8>>,
+            builtin: usize,
+            streaming: bool,
+            refuses: bool,
+        }
+        struct Plus(Arc<Mutex<Seen>>);
+        impl Driver for Plus {
+            fn describe(&self) -> Device { Device::default() }
+            fn sensors(&self) -> Vec<(&'static str, &'static str, Unit)> { vec![] }
+            fn poll(&mut self) -> anyhow::Result<Reading> { unreachable!() }
+            fn set_duties(&mut self, _: &[(&str, u8)]) -> anyhow::Result<()> { Ok(()) }
+            fn set_lighting(&mut self, _: &str, _: &camless_core::lighting::Lighting) -> anyhow::Result<()> { unreachable!() }
+            fn lcd(&mut self) -> Option<&mut dyn drivers::Lcd> { Some(self) }
+        }
+        impl drivers::Lcd for Plus {
+            fn settings(&mut self, _: u8, _: u8) -> anyhow::Result<()> { Ok(()) }
+            fn show_builtin(&mut self) -> anyhow::Result<()> {
+                let mut s = self.0.lock().unwrap();
+                s.builtin += 1;
+                s.streaming = false;
+                Ok(())
+            }
+            fn frame(&mut self, q565: &[u8]) -> anyhow::Result<()> {
+                let mut s = self.0.lock().unwrap();
+                anyhow::ensure!(!s.refuses, "no answer");
+                s.frames.push(q565.to_vec());
+                s.streaming = true;
+                Ok(())
+            }
+            fn is_streaming(&self) -> bool { self.0.lock().unwrap().streaming }
+            fn size(&self) -> (u16, u16) { (240, 240) }
+        }
+        let counts = |seen: &Mutex<Seen>| {
+            let s = seen.lock().unwrap();
+            (s.frames.len(), s.builtin)
+        };
+        let face = |t| q565::encode(240, 240, &liquid_face::draw(240, t));
+        let start = |mode: Option<LcdMode>, draws_liquid| {
+            let mut d = test_daemon(Config::default());
+            d.cfg.lcds.extend(mode.map(|mode| config::Lcd {
+                device: "cooler".into(),
+                mode,
+                brightness: 100,
+                orientation: 0.0,
+                url: String::new(),
+                fps: 10,
+                autostart: false,
+            }));
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let mut s = dummy_slot("cooler");
+            s.info.lcd = Some(camless_core::status::LcdInfo { width: 240, height: 240, round: true, frames: true, draws_liquid });
+            s.reading = Some(Reading { sensors: vec![("liquid", 31.4)], fans: vec![] });
+            s.dev = Some(Box::new(Plus(seen.clone())));
+            d.slots.push(s);
+            (d, seen)
+        };
+
+        // Liquid mode: drawn at once, then once a second with the new reading.
+        let (mut d, seen) = start(Some(LcdMode::Liquid), true);
+        d.apply_cooling_and_lcd(0);
+        d.lcd_watchdog();
+        d.lcd_watchdog();
+        assert_eq!(seen.lock().unwrap().frames, [face(Some(31.4))]);
+        d.slots[0].liquid_drawn = None;
+        d.slots[0].reading = None;
+        d.lcd_watchdog();
+        assert_eq!(seen.lock().unwrap().frames[1..], [face(None)]);
+        assert_eq!(seen.lock().unwrap().builtin, 0);
+        // The entry is gone: the temperature stays current, not frozen.
+        d.cfg.lcds.clear();
+        d.apply_cooling_and_lcd(0);
+        d.slots[0].liquid_drawn = None;
+        d.lcd_watchdog();
+        assert_eq!(counts(&seen), (3, 0));
+        // It says why a picture was not taken, and rests before the next.
+        seen.lock().unwrap().refuses = true;
+        d.slots[0].liquid_drawn = None;
+        d.lcd_watchdog();
+        assert_eq!(d.slots[0].lcd_error.as_deref(), Some("no answer"));
+        seen.lock().unwrap().refuses = false;
+        d.slots[0].liquid_drawn = None;
+        d.lcd_watchdog();
+        assert_eq!(seen.lock().unwrap().frames.len(), 3);
+        d.slots[0].lcd_error_at = None;
+        d.slots[0].liquid_drawn = None;
+        d.lcd_watchdog();
+        assert_eq!(counts(&seen), (4, 0));
+        assert_eq!(d.slots[0].lcd_error, None);
+        d.shutdown();
+        assert_eq!(seen.lock().unwrap().builtin, 1);
+
+        // Web page: only while no page comes.
+        let (mut d, seen) = start(Some(LcdMode::Web), true);
+        d.lcd_watchdog();
+        assert_eq!(seen.lock().unwrap().frames, [face(Some(31.4))]);
+        d.frame("cooler", b"page", false);
+        d.slots[0].liquid_drawn = None;
+        d.lcd_watchdog();
+        assert_eq!(seen.lock().unwrap().frames.len(), 2);
+        d.slots[0].last_frame = None;
+        d.lcd_watchdog();
+        assert_eq!(counts(&seen), (3, 0));
+
+        // A screen nobody set up is left alone, and other coolers show their own.
+        let (mut d, seen) = start(None, true);
+        d.apply_cooling_and_lcd(0);
+        d.lcd_watchdog();
+        assert!(seen.lock().unwrap().frames.is_empty());
+        let (mut d, seen) = start(Some(LcdMode::Liquid), false);
+        d.apply_cooling_and_lcd(0);
+        d.lcd_watchdog();
+        assert_eq!(counts(&seen), (0, 1));
     }
 
     #[test]
