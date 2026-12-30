@@ -12,7 +12,7 @@ body:
         **Without the app:** run this in PowerShell and paste what it prints:
 
         ```powershell
-        & "$env:LOCALAPPDATA\Programs\camless\camless.exe" report
+        & "$env:ProgramFiles\camless\camless.exe" report
         ```
 
         The report is read only: standard USB descriptor reads, no commands sent to the devices. If you put `LpcIO.bin` next to camless.exe, it also reads the motherboard's fan speeds from its Super I/O chip. It leaves out serial numbers, device paths, and your user and PC names. Read it before you submit; everything here is public.
@@ -23,15 +23,20 @@ body:
       description: If the app copied the report instead of filling it in, paste it here.
     validations:
       required: true
-  - type: checkboxes
+  - type: dropdown
     id: checked
     attributes:
       label: What you tried, and it did what you set
+      description: Pick everything you set in camless and saw or heard change on the hardware. Only what is picked here is marked as verified.
+      multiple: true
       options:
-        - label: Pump speed or curve
-        - label: Fan speeds or curves
-        - label: Lighting
-        - label: LCD
+        - Pump speed or curve
+        - Fan speeds or curves
+        - Lighting
+        - LCD
+        - Nothing yet, camless only finds it and shows its readings
+    validations:
+      required: true
   - type: textarea
     id: notes
     attributes:
