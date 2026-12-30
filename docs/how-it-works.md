@@ -158,6 +158,7 @@ camless rotates the complete picture, including any background the page handed o
 `mode = "web"` emulates NZXT CAM's Web Integration so pages like [KrakenDial](https://github.com/kleju13/krakendial) work unmodified:
 
 - Launches a headless Chromium browser (Edge or Chrome 118+ on Windows; first found of Chrome, Chromium, Edge, Brave or Chromium snap on Linux) with GPU disabled and an isolated profile (`%LOCALAPPDATA%\camless\browser` or `~/.local/share/camless/browser`).
+- On Windows camless removes `__COMPAT_LAYER` from its own environment at start. A setup passes it on to what it starts, and Edge given `Installer` or `DetectorsAppHealth` there exits at once with code 0 ([#139](https://github.com/kleju13/camless/issues/139)).
 - Appends `?kraken=1` to the URL, injects `window.nzxt.v1` (`width`, `height`, `shape`, `targetFps`) and calls `window.nzxt.v1.onMonitoringDataUpdate` every second.
 - Streams frames at up to `fps` (refreshing static pages once per second). If loading fails, falls back to liquid temperature and retries every 10 seconds. If the cooler does not take a frame, the LCD page and `camless report` say why. Test a page without hardware via `camless lcd page URL`.
 

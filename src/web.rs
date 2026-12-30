@@ -647,6 +647,32 @@ fn snap_launcher(exe: &Path) -> bool {
     head.starts_with(b"#!") && head.windows(6).any(|w| w == b"/snap/")
 }
 
+/// The version of an installed Edge or Chrome on Windows, from the folder named after it
+/// next to its program; the newest while an update leaves two.
+fn version_beside(exe: &Path) -> Option<Vec<u32>> {
+    if !cfg!(any(windows, test)) {
+        return None;
+    }
+    let version = |name: &str| {
+        let parts: Vec<u32> = name.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+        (parts.len() == 4).then_some(parts)
+    };
+    let entries = std::fs::read_dir(exe.parent()?).ok()?;
+    entries.flatten().filter(|e| e.path().is_dir()).filter_map(|e| version(e.file_name().to_str()?)).max()
+}
+
+/// Why a browser that ended at start may have: Chrome before 118 cannot be handed its
+/// pipes on Windows. A newer one ended for another reason, so its version is only named.
+fn exited_at_start(name: &str, code: u32, version: Option<Vec<u32>>) -> String {
+    let needs = if cfg!(any(windows, test)) && version.as_ref().is_none_or(|v| v[0] < 118) {
+        "; camless needs version 118 or newer"
+    } else {
+        ""
+    };
+    let version = version.map(|v| format!(" {}", v.iter().map(u32::to_string).collect::<Vec<_>>().join("."))).unwrap_or_default();
+    format!("{name}{version} exited at start (code {code}){needs}")
+}
+
 struct Browser {
     process: os::Process,
     name: String,
@@ -706,9 +732,8 @@ impl Browser {
             Ok(()) => Ok((browser, cdp)),
             // A browser gone at start closes its pipes; how it ended says more.
             Err(_) if !stop.load(Ordering::SeqCst) && browser.process.wait(Duration::from_secs(1)) => {
-                // Chrome before 118 cannot be handed its pipes on Windows.
-                let needs = if cfg!(windows) { "; camless needs version 118 or newer" } else { "" };
-                bail!("{name} exited at start (code {}){needs}", browser.process.exit_code().unwrap_or_default())
+                let code = browser.process.exit_code().unwrap_or_default();
+                bail!("{}", exited_at_start(name, code, version_beside(exe)))
             }
             // Not yet tried: snap-confine may not pass the pipes on.
             Err(e) if exe.starts_with("/snap/") => {
@@ -1374,6 +1399,21 @@ mod tests {
         assert!(!snap_launcher(&file("long", &[b"#!/bin/sh\n".as_slice(), &[b'#'; 5000], b"/snap/"].concat())));
         assert!(!snap_launcher(&dir.join("missing")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_an_old_browser_is_told_to_update() {
+        let dir = std::env::temp_dir().join(format!("camless-version-{}", std::process::id()));
+        for name in ["99.0.1.2", "159.0.4402.78", "159.0.4402.9", "Installer", "1.2.3"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        let version = version_beside(&dir.join("msedge.exe"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(version, Some(vec![159, 0, 4402, 78]));
+        assert_eq!(exited_at_start("Microsoft Edge", 0, version), "Microsoft Edge 159.0.4402.78 exited at start (code 0)");
+        let old = exited_at_start("Google Chrome", 0, Some(vec![117, 0, 5938, 150]));
+        assert_eq!(old, "Google Chrome 117.0.5938.150 exited at start (code 0); camless needs version 118 or newer");
+        assert!(exited_at_start("Google Chrome", 1, None).ends_with("(code 1); camless needs version 118 or newer"));
     }
 
     #[test]

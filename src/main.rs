@@ -132,6 +132,11 @@ fn restrict_dll_search() {
 fn main() -> Result<()> {
     #[cfg(windows)]
     restrict_dll_search();
+    // Windows hands this to what a setup starts, so after an update the service had it and
+    // passed it on: Edge given it exits at once with code 0 (#139). Before any thread starts,
+    // as the environment is the process's.
+    #[cfg(windows)]
+    std::env::remove_var("__COMPAT_LAYER");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let option = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
