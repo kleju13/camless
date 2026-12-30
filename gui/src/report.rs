@@ -269,6 +269,9 @@ mod tests {
         assert_eq!(url, "https://github.com/kleju13/camless/issues/new?template=hardware-works.yml&title=Works%3A+Kraken+X3&report=camless+0.5.0");
         let template = include_str!("../../.github/ISSUE_TEMPLATE/hardware-works.yml");
         assert!(template.contains("id: report"), "the app fills this field from the URL");
+        // Tick boxes cannot be required as a group, and three reports came without any (#128, #138, #140).
+        let checked = template.split("id: checked").nth(1).unwrap().split("  - type:").next().unwrap();
+        assert!(checked.contains("multiple: true") && checked.contains("required: true"));
     }
 
     #[test]

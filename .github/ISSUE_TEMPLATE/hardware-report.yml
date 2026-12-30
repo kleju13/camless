@@ -12,7 +12,7 @@ body:
         **Without the app:** run this in PowerShell and paste what it prints:
 
         ```powershell
-        & "$env:LOCALAPPDATA\Programs\camless\camless.exe" report
+        & "$env:ProgramFiles\camless\camless.exe" report
         ```
 
         **With an older camless, or without camless:** give the device's name and its *Hardware Ids* from Device Manager (the device → Properties → Details → Hardware Ids), for example `USB\VID_1E71&PID_3012&REV_0102`. Not the *Device instance path*: that one holds the serial number. On Linux, the device's line from `lsusb`, such as `ID 1e71:3012 NZXT`.
