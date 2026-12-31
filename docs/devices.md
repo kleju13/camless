@@ -20,7 +20,7 @@ Tested on real hardware by the maintainer or community members:
 | RGB & Fan Controller | `1e71:2010` | fan duties, lighting (fw 1.13.0, two in one PC, Linux) | [@megafof](https://github.com/megafof) |
 | Smart Device V2 (H510 Elite) | `1e71:200f` | lighting with case LED strip (fw 1.13.0) | [@huHUder-de](https://github.com/huHUder-de) |
 | HUE 2 Ambient | `1e71:2002` | lighting (fw 2.6.0; ambient mode not implemented) | [@Gold13821](https://github.com/Gold13821) |
-| NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting on its 4 NZXT RGB headers (fw 1.1.0; the fan headers are on the board's Super I/O chip, not this controller) | [@Izzlidat](https://github.com/Izzlidat) |
+| NZXT Motherboard (N7 Z790) | `1e71:201d` | lighting on its 4 NZXT RGB headers and `5V_ARGB1` (`led5`) (fw 1.1.0; `5V_ARGB2` / `led6` uses the same `2A 04` command format with mask `0x20`; fan headers are on the board's Super I/O chip, not this controller) | [@Izzlidat](https://github.com/Izzlidat), [@soyjxck](https://github.com/soyjxck) |
 | NZXT N7 Z390 (USB controller) | `1e71:2005` | fan duties on `SYS_FAN1` to `6`, lighting (fw 1.6.0) | [@PhageOS](https://github.com/PhageOS) |
 | Kraken X2 (X42, X52, X62, X72) | `1e71:170e` | pump and fan presets, pump ring, logo (fw 6.2); readings, pump ring, logo (X62, fw 2.1.8) | [@PhageOS](https://github.com/PhageOS), [@Pav-Osmolski](https://github.com/Pav-Osmolski) |
 

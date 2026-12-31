@@ -8,10 +8,11 @@
 //! - RGB Controller (`2012`, `2021`): three LED channels, no fan speed control.
 //!   An H5 Flow owner confirmed F140 and F120 lighting on the RGB channels
 //!   of the `2012` with firmware 1.5.0 (camless #121).
-//! - NZXT Motherboard (`201d`, reported on an N7 Z790 in #105): four NZXT RGB channels,
-//!   no fans (the board's fan headers are on its Super I/O chip). Its HID descriptor
-//!   has the RGB Controller's output reports (`10 12 20 22 24 26 2a f2 fe e2 f4`, no
-//!   `28` and no fan reports), so it gets `2A 04`.
+//! - NZXT Motherboard (`201d`, reported on an N7 Z790 in #105): six lighting channels
+//!   (four NZXT RGB headers `led1`..`led4` and two 5V ARGB headers `led5`..`led6`, as
+//!   reported by byte 14 of `21 03`), no fans (the board's fan headers are on its Super
+//!   I/O chip). Its HID descriptor has the RGB Controller's output reports (`10 12 20 22
+//!   24 26 2a f2 fe e2 f4`, no `28` and no fan reports), so it gets `2A 04`.
 //! - N7 Z390 (`2005`, #122): six USB fan ports and three independent
 //!   Hue 2 channels. The board's firmware 1.6 implements the SmartDevice2 reports
 //!   below, but fan detection also sets every port to 50%. Skip it on this board.
@@ -113,9 +114,10 @@ pub fn channels(pid: u16) -> Option<Channels> {
         0x2002 => (0, 2, Layout::Hue2),
         0x2005 => (Z390_PORTS, 3, Layout::Hue2),
         0x2012 | 0x2021 => (0, 3, Layout::Rgb2023),
-        // N7 Z790 motherboard's USB RGB controller (#105): four NZXT_RGB channels, no
-        // fan reports, and the RGB Controller's `2a` output report (no `28`).
-        0x201d => (0, 4, Layout::Rgb2023),
+        // N7 Z790 motherboard's USB RGB controller (#105): six channels (`21 03` [14] = 6:
+        // four NZXT_RGB headers `led1`..`led4` and two 5V_ARGB headers `led5`..`led6`),
+        // no fan reports, and the RGB Controller's `2a` output report (no `28`).
+        0x201d => (0, 6, Layout::Rgb2023),
         _ => return None,
     };
     Some(Channels { fans, lights, layout })
@@ -470,6 +472,31 @@ fn accessory_note(msg: &[u8]) -> String {
     format!("accessory report named nothing: {}", bytes.join(" "))
 }
 
+fn light_channels(pid: u16, layout: Layout, accessories: &[hue2::ChannelAccessories]) -> Vec<LightChannel> {
+    let modes = match layout {
+        Layout::Hue2 => hue2::modes_28(),
+        Layout::Rgb2023 => hue2::modes_2023(),
+    };
+    accessories
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let argb_header = pid == NZXT_MOTHERBOARD.pid && i >= 4;
+            LightChannel {
+                id: format!("led{}", i + 1),
+                name: if argb_header { format!("5V ARGB {}", i - 3) } else { format!("LED {}", i + 1) },
+                leds: a.leds(),
+                accessories: a.names(),
+                // 3-pin 5V ARGB headers have no NZXT accessory-ID detection wire,
+                // so an empty slot in `21 03` does not mean nothing is plugged in.
+                empty: !argb_header && hue2::nothing_on(accessories, i),
+                modes: modes.clone(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
 impl Driver for SmartDevice2 {
     fn describe(&self) -> Device {
         Device {
@@ -485,23 +512,7 @@ impl Driver for SmartDevice2 {
                     ..Default::default()
                 })
                 .collect(),
-            lights: self
-                .accessories
-                .iter()
-                .enumerate()
-                .map(|(i, a)| LightChannel {
-                    id: format!("led{}", i + 1),
-                    name: format!("LED {}", i + 1),
-                    leds: a.leds(),
-                    accessories: a.names(),
-                    empty: hue2::nothing_on(&self.accessories, i),
-                    modes: match self.channels.layout {
-                        Layout::Hue2 => hue2::modes_28(),
-                        Layout::Rgb2023 => hue2::modes_2023(),
-                    },
-                    ..Default::default()
-                })
-                .collect(),
+            lights: light_channels(self.model.pid, self.channels.layout, &self.accessories),
             notes: self.accessory_notes.clone(),
             ..Default::default()
         }
@@ -861,9 +872,9 @@ mod tests {
     }
 
     #[test]
-    fn the_201d_motherboard_has_four_rgb_channels_in_2a_04() {
+    fn the_201d_motherboard_has_six_rgb_channels_in_2a_04() {
         let c = channels(0x201d).unwrap();
-        assert_eq!((c.fans, c.lights, c.layout), (0, 4, Layout::Rgb2023));
+        assert_eq!((c.fans, c.lights, c.layout), (0, 6, Layout::Rgb2023));
         assert!(init(0x201d).is_empty());
         let m = MODELS.iter().find(|m| (m.vid, m.pid) == (NZXT_VID, 0x201d)).expect("listed in MODELS");
         assert!(m.experimental && m.vendor.is_none());
@@ -872,5 +883,31 @@ mod tests {
         let p = hue2::packet_2023(channel_bit(3), &Lighting::Fixed([0x00, 0x00, 0xff])).unwrap();
         assert_eq!(&p[..10], &[0x2a, 0x04, 0x08, 0x08, 0x00, 0x32, 0x00, 0x00, 0x00, 0xff]);
         assert_eq!(&p[p.len() - 5..], &[0x00, 0x01, 0x00, 0x08, 0x03]);
+        // led5 (5V_ARGB1) in red: channel 10 twice; led6 (5V_ARGB2) in green: channel 20 twice.
+        let p5 = hue2::packet_2023(channel_bit(4), &Lighting::Fixed([0xff, 0x00, 0x00])).unwrap();
+        assert_eq!(&p5[..10], &[0x2a, 0x04, 0x10, 0x10, 0x00, 0x32, 0x00, 0x00, 0xff, 0x00]);
+        assert_eq!(&p5[p5.len() - 5..], &[0x00, 0x01, 0x00, 0x08, 0x03]);
+        let p6 = hue2::packet_2023(channel_bit(5), &Lighting::Fixed([0x00, 0xff, 0x00])).unwrap();
+        assert_eq!(&p6[..10], &[0x2a, 0x04, 0x20, 0x20, 0x00, 0x32, 0x00, 0xff, 0x00, 0x00]);
+        assert_eq!(&p6[p6.len() - 5..], &[0x00, 0x01, 0x00, 0x08, 0x03]);
+    }
+
+    #[test]
+    fn the_201d_5v_argb_headers_are_named_and_not_marked_empty() {
+        // Real 21 03 reply shape from an N7 Z790 (fw 1.1.0): 6 channels at [14],
+        // with an F120 RGB on led1 and nothing reported on 5V_ARGB1/2 (led5/led6).
+        let mut msg = vec![0u8; 64];
+        msg[..2].copy_from_slice(&[0x21, 0x03]);
+        msg[14] = 0x06;
+        msg[15] = 0x13;
+        let acc = hue2::parse_accessories(&msg, 6);
+        let lights = light_channels(0x201d, Layout::Rgb2023, &acc);
+        assert_eq!(lights.len(), 6);
+        assert_eq!(lights[0].name, "LED 1");
+        assert_eq!(lights[4].id, "led5");
+        assert_eq!(lights[4].name, "5V ARGB 1");
+        assert_eq!(lights[5].id, "led6");
+        assert_eq!(lights[5].name, "5V ARGB 2");
+        assert!(!lights[0].empty && lights[1].empty && !lights[4].empty && !lights[5].empty);
     }
 }
