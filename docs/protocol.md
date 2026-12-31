@@ -315,8 +315,8 @@ The commands follow liquidctl's `SmartDevice2` and Linux [`nzxt-smart2`](https:/
 `1e71:201d` (verified for lighting on an N7 Z790, firmware 1.1.0, in #105).
 
 - No open-source driver lists `201d`. Interface 0 (`ff00:0001`) exposes 63-byte output reports `10 12 20 22 24 26 2a f2 fe e2 f4` and input reports `11 13 ff 21 23 25 27 29 2b e3 f5` (no `28` and no fan reports `60/62/66/67`).
-- CAM displays 4 RGB headers (`NZXT_RGB1`..`4`) and 7 fan headers (the fan headers belong to the Super I/O chip, not `201d`).
-- Driven as a 4-channel 2023 RGB Controller (`10 01`, `20 03`, `2A 04` on bits `01`, `02`, `04`, `08`). No capture of CAM was needed: on the N7 Z790 (camless 0.6.2-beta.2) all four channels took colors and effects, and `led1`..`led4` are `NZXT_RGB1`..`4` in CAM's order. `21 03` named its accessories (`F120 RGB`, `F120 RGB Duo`), 24 LEDs each.
+- CAM displays 4 NZXT RGB headers (`NZXT_RGB1`..`4`, channels 1..4), 2 standard 3-pin 5V ARGB headers (`5V_ARGB1`..`2`, channels 5..6, stored as `"kind": "Custom"` in CAM's `lightingController.json`), and 7 fan headers (the fan headers belong to the Super I/O chip, not `201d`). Byte 14 of `21 03` reports `06` (6 channels).
+- Driven as a 6-channel 2023 RGB Controller (`10 01`, `20 03`, `2A 04` on bits `01`, `02`, `04`, `08`, `10`, `20`). No capture of CAM was needed: on an N7 Z790 (camless 0.6.2-beta.2, #105) `led1`..`led4` took colors and effects matching `NZXT_RGB1`..`4` in CAM's order, and `21 03` named its accessories (`F120 RGB`, `F120 RGB Duo`), 24 LEDs each. On a second N7 Z790 (fw 1.1.0), `led5` (`5V_ARGB1`, bit `10`) took fixed colors over `2A 04` (`led6` / `5V_ARGB2`, bit `20`, has not been run with a strip plugged in yet). Because 3-pin 5V ARGB headers have no NZXT accessory-ID wire, `led5` and `led6` are never marked `empty` from `21 03`.
 
 ## Lian Li Uni Hubs
 
