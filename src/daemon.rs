@@ -8,6 +8,7 @@
 //! The config file is watched: a valid change applies within one interval, an
 //! invalid one is reported in the status and the previous config keeps running.
 
+mod thermal;
 mod z3_test;
 mod z3_web;
 pub use z3_web::Action as Z3Action;
@@ -188,6 +189,7 @@ pub struct Daemon {
     /// Runs with administrator rights; read once, it cannot change.
     elevated: bool,
     slots: Vec<Slot>,
+    thermal: thermal::Queue,
     z3_test: Option<z3_test::Active>,
     z3_web: Option<z3_web::Session>,
     z3_web_error: Option<String>,
@@ -258,6 +260,7 @@ impl Daemon {
             sensors,
             elevated: web::is_elevated(),
             slots: Vec::new(),
+            thermal: Default::default(),
             z3_test: None,
             z3_web: None,
             z3_web_error: None,
@@ -335,6 +338,17 @@ impl Daemon {
             }
             let wake = self.z3_test.as_ref().map_or(next, |t| next.min(t.until));
             let wake = self.z3_web.as_ref().map_or(wake, |s| wake.min(s.next));
+            // Send at most one color between deadlines, leaving headroom for cooling and LCD work.
+            let mut wake = wake;
+            // A fixed color on some Hue 2 devices needs two packets 150 ms apart.
+            if self.thermal.has_pending() && next > now + Duration::from_millis(180) && wake > now {
+                let wait = self.thermal.wait();
+                if wait.is_zero() {
+                    self.send_thermal();
+                    continue;
+                }
+                wake = wake.min(now + wait);
+            }
             match events.recv_timeout(wake.saturating_duration_since(now).min(Duration::from_millis(250))) {
                 Ok(first) => {
                     for ev in drain_latest_frames(first, events) {
@@ -452,6 +466,7 @@ impl Daemon {
             self.log(&n);
         }
         self.record(&sensors, fps);
+        self.thermal.sample(&self.cfg, &values, dt);
         self.publish(readings, sensors);
         // Slow Hue 2 lighting writes run after fans are driven and status is published,
         // so startup cooling and `/v1/status` are live without waiting on lighting sleeps.
@@ -538,6 +553,9 @@ impl Daemon {
             let now = Instant::now();
             self.next_scan = now;
             self.next_yield = now;
+        }
+        if self.cfg.lights != cfg.lights || self.cfg.light_brightness != cfg.light_brightness {
+            self.thermal = Default::default();
         }
         self.cfg = cfg;
         self.cfg_error = None;
@@ -877,6 +895,12 @@ impl Daemon {
         let Some(dev) = s.dev.as_mut() else { return };
         for l in self.cfg.lights.iter().filter(|l| l.managed()) {
             let Some(light) = local(&s.found.id, &l.channel) else { continue };
+            if l.mode == "temperature" {
+                if !thermal::supported(&s.info, light) {
+                    notes.push(format!("light {}: temperature needs a fixed-color channel", l.channel));
+                }
+                continue;
+            }
             // A new name alone changes nothing on the device. The brightness of every
             // light goes into the channel's, so a change to it sends the light again.
             let sent = Light { name: String::new(), ..l.at(self.cfg.light_brightness) };
@@ -1352,6 +1376,17 @@ impl Daemon {
                 }
             }
         }
+        // Never reclaim a vendor hub after release. On NZXT devices request
+        // black only for channels that actually received a color.
+        for s in self.slots.iter_mut().filter(|s| s.found.model.vendor.is_none()) {
+            let Some(dev) = s.dev.as_mut() else { continue };
+            for l in self.cfg.lights.iter().filter(|l| l.mode == "temperature") {
+                let Some(id) = local(&s.found.id, &l.channel) else { continue };
+                if s.lights_sent.contains_key(id) && thermal::supported(&s.info, id) {
+                    let _ = dev.set_lighting(id, &camless_core::lighting::Lighting::Off);
+                }
+            }
+        }
         let mut note = "stopped".to_string();
         if set > 0 {
             note += &format!("; {set} host-driven fans left at {failsafe} % or their fixed duty");
@@ -1435,6 +1470,40 @@ mod tests {
         s.sensors = dev.sensors();
         s.dev = Some(Box::new(dev));
         s
+    }
+
+    #[test]
+    fn hub_lights_follow_another_devices_liquid_only_when_fixed_is_supported() {
+        use camless_core::status::LightChannel;
+        let mut cfg = Config::default();
+        for id in ["led1", "led2", "led3", "absent"] {
+            cfg.lights.push(Light {
+                channel: format!("hub/{id}"),
+                mode: "temperature".into(),
+                sensor: "cooler#2.liquid".into(),
+                temperatures: vec![20, 40],
+                colors: vec!["000000".into(), "ffffff".into()],
+                ..Default::default()
+            });
+        }
+        let mut d = test_daemon(cfg);
+        let mut hub = dummy_slot("hub");
+        hub.info.lights = vec![
+            LightChannel { id: "led1".into(), ..Default::default() },
+            LightChannel { id: "led2".into(), modes: vec!["fixed".into()], ..Default::default() },
+            LightChannel { id: "led3".into(), modes: vec!["off".into()], ..Default::default() },
+        ];
+        d.slots.push(hub);
+        for (values, expected) in [(HashMap::from([("cooler#2.liquid", 30.)]), "808080"), (HashMap::new(), "000000")] {
+            d.thermal.sample(&d.cfg, &values, 1.);
+            while d.thermal.has_pending() {
+                d.send_thermal();
+            }
+            let sent = &d.slots[0].lights_sent;
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent["led1"].colors, [expected]);
+            assert_eq!(sent["led2"].colors, [expected]);
+        }
     }
 
     #[test]

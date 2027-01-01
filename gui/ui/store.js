@@ -514,6 +514,7 @@
 
   const EFFECTS = {
     off: { label: 'Off', colors: [0, 0] },
+    temperature: { label: 'Temperature', colors: [2, 8] },
     fixed: { label: 'Fixed', colors: [1, 1] },
     fading: { label: 'Fading', colors: [1, 8], speed: true },
     'spectrum-wave': { label: 'Spectrum Wave', colors: [0, 0], speed: true, dir: true },
@@ -578,6 +579,7 @@
       l.colors = l.colors || [];
       l.mode = effectKey(l.mode);
       fn(l);
+      if (l.mode !== 'temperature') { delete l.temperatures; delete l.sensor; }
       if (!l.backward) delete l.backward;
       if (!l.speed || l.speed === 'normal') delete l.speed;
       if (l.brightness == null || l.brightness === 100) delete l.brightness;
@@ -614,11 +616,40 @@
   }
   const css = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
 
+  // The target color before brightness and service-side smoothing.
+  function temperatureColor(light, v) {
+    const p = light.temperatures || [];
+    if (!Number.isFinite(v) || p.length < 2) return [0, 0, 0];
+    let j = 1;
+    while (j < p.length - 1 && v > p[j]) j++;
+    const fraction = clamp((v - p[j - 1]) / (p[j] - p[j - 1]), 0, 1);
+    return mix(hexToRgb(light.colors[j - 1]), hexToRgb(light.colors[j]), fraction);
+  }
+
+  // Split the widest interval without changing the color at the new point.
+  function addTemperaturePoint(light) {
+    const p = light.temperatures;
+    if (p.length >= 8) return;
+    let j = 1;
+    for (let i = 2; i < p.length; i++) {
+      if (p[i] - p[i - 1] > p[j] - p[j - 1]) j = i;
+    }
+    let t = Math.floor((p[j] + p[j - 1]) / 2);
+    if (t === p[j - 1]) {
+      j = p[p.length - 1] < 120 ? p.length : 0;
+      t = j ? p[j - 1] + 1 : p[0] - 1;
+    }
+    const hex = temperatureColor(light, t).map(n => Math.round(n).toString(16).padStart(2, '0')).join('');
+    p.splice(j, 0, t);
+    light.colors.splice(j, 0, hex);
+  }
+
   // Roughly what each firmware effect looks like on n LEDs at time t (seconds). The
   // devices animate effects themselves; this only shows the colors and the motion.
   function renderLight(light, t, n = 24) {
     const out = new Array(n);
     const mode = light ? effectKey(light.mode) : 'off';
+    const thermal = mode === 'temperature' ? temperatureColor(light, value(light.sensor)) : null;
     const E = effectOn(light && light.channel, mode);
     const cols = ((light && light.colors) || []).map(hexToRgb);
     const c0 = cols[0] || [255, 255, 255];
@@ -638,6 +669,7 @@
       const u = i / n;
       switch (mode) {
         case 'off': c = [0, 0, 0]; break;
+        case 'temperature': c = thermal; break;
         case 'fixed': c = c0; break;
         case 'fading': { const p = s / 3, idx = Math.floor(p); c = mix(pick(idx), pick(idx + 1), smoothstep(0.55, 1, p - idx)); break; }
         // On one LED the direction is the order of the colors: the logo of a Kraken X2
@@ -680,6 +712,7 @@
     const k = effectKey(light.mode);
     if (k === 'off') return 'Off';
     const dim = takesBrightness(light.channel, k) && light.brightness != null && light.brightness !== 100 ? `, ${light.brightness}% brightness` : '';
+    if (k === 'temperature') return 'Temperature · ' + sourceLabel(light.sensor) + dim;
     if (k === 'fixed') return `Fixed #${(light.colors || [])[0] || ''}${dim}`;
     return EFFECTS[k].label + (light.speed && light.speed !== 'normal' ? `, ${light.speed}` : '') + dim;
   }
@@ -795,7 +828,7 @@
     devices, device, devOf, hostOf,
     curves, curve, fans, fan, fanCfg, fanName, fanValue, curveValue, users, defaultSensor, preset,
     ensureFan, tidyFans, setPreset, setSource, setCurveSensor, fork, useCurve, renameCurve, newCurve, deleteCurve, uniqueCurveName, carryMemo,
-    EFFECTS, SPEEDS, effectKey, effectOn, takesBrightness, allBrightness, setAllBrightness, lights, lightCfg, lightOf, lightName, editLight, leaveLight, setLightName, renderLight, describeLight,
+    addTemperaturePoint, EFFECTS, SPEEDS, effectKey, effectOn, takesBrightness, allBrightness, setAllBrightness, lights, lightCfg, lightOf, lightName, editLight, leaveLight, setLightName, renderLight, describeLight,
     color: { hexToRgb, mix, scale, hsl, css },
     screens, lcdOf, editLcd,
     cfg,
