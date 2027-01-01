@@ -19,6 +19,8 @@ pub mod demo;
 pub mod gpu;
 pub mod asetek;
 pub mod board;
+pub mod aura;
+mod aura_fx;
 pub mod hid;
 #[cfg(target_os = "linux")]
 pub mod hidraw;
@@ -331,6 +333,12 @@ pub trait Driver {
     }
 
     fn set_lighting(&mut self, light: &str, lighting: &Lighting) -> Result<()>;
+    /// Software effects need brightness even for modes with no user colors.
+    fn apply_light(&mut self, id: &str, config: &camless_core::lighting::Light) -> Result<()> {
+        self.set_lighting(id, &config.to_lighting()?)
+    }
+    /// Stop a host animation without sending another color.
+    fn leave_light(&mut self, _id: &str) {}
 
     /// Hands the fans camless drives back to the device's own control, such as a
     /// hub's motherboard PWM input, before camless closes it for another app or for
@@ -442,6 +450,7 @@ fn caps(path: &std::ffi::CStr) -> Option<hid::Caps> {
 /// graphics card's fans with `gpu`.
 pub fn allowed(model: &Model, devices: &Devices) -> bool {
     match model.bus {
+        Bus::Host if model.slug == aura::MODEL.slug => devices.asus_argb.is_some(),
         Bus::Host if model.slug == gpu::MODEL.slug => devices.gpu,
         Bus::Host => model.slug == board::MODEL.slug && devices.motherboard,
         _ => model.vendor.is_none() || devices.other_brands,
@@ -452,6 +461,9 @@ pub fn allowed(model: &Model, devices: &Devices) -> bool {
 pub fn scan_host(devices: &Devices, sensors: &crate::sensors::Sensors) -> Vec<Found> {
     board::hand_back_abandoned();
     let mut found = Vec::new();
+    if let Some(count) = devices.asus_argb {
+        found.push(aura::found(count));
+    }
     if devices.motherboard {
         found.extend(board::found());
     }

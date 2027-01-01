@@ -533,6 +533,9 @@ impl Daemon {
         if cooling_changed {
             self.engine = Engine::new(&cfg);
         }
+        if cfg.devices.asus_argb != self.cfg.devices.asus_argb {
+            self.slots.retain(|s| s.found.model.slug != drivers::aura::MODEL.slug);
+        }
         if cfg.devices != self.cfg.devices {
             // Other brands' devices come and go with the setting at once.
             let now = Instant::now();
@@ -653,6 +656,8 @@ impl Daemon {
                 procs.as_deref().and_then(|r| vendor.busy(r))
             } else if s.found.model.slug == drivers::gpu::MODEL.slug {
                 Some("GPU fans are off".to_string())
+            } else if s.found.model.slug == drivers::aura::MODEL.slug {
+                Some("ASUS Aura is off".to_string())
             } else if s.found.model.bus == drivers::Bus::Host {
                 Some("motherboard fans are off".to_string())
             } else {
@@ -745,6 +750,10 @@ impl Daemon {
             Ok(r) => {
                 s.failures = 0;
                 if dev.changed() {
+                    if s.found.model.slug == drivers::aura::MODEL.slug {
+                        s.lights_applied = false;
+                        s.lights_sent.clear();
+                    }
                     let mut info = dev.describe();
                     info.id = s.found.id.clone();
                     mark_scans(&mut info, s.needs_scan, &self.scans);
@@ -875,7 +884,22 @@ impl Daemon {
         let mut notes = Vec::new();
         let s = &mut self.slots[i];
         let Some(dev) = s.dev.as_mut() else { return };
+        // Stop streaming when a profile drops a channel or selects Don't change.
+        if s.found.model.slug == drivers::aura::MODEL.slug {
+            for hw in &s.info.lights {
+                let managed = self.cfg.lights.iter().any(|l| {
+                    l.managed() && local(&s.found.id, &l.channel) == Some(hw.id.as_str())
+                });
+                if !managed {
+                    dev.leave_light(&hw.id);
+                    s.lights_sent.remove(&hw.id);
+                }
+            }
+        }
         for l in self.cfg.lights.iter().filter(|l| l.managed()) {
+            if l.channel == "asus-aura/argb1" && self.cfg.devices.asus_argb.unwrap_or(0) == 0 {
+                continue;
+            }
             let Some(light) = local(&s.found.id, &l.channel) else { continue };
             // A new name alone changes nothing on the device. The brightness of every
             // light goes into the channel's, so a change to it sends the light again.
@@ -887,7 +911,7 @@ impl Daemon {
                 notes.push(format!("light {}: this device has no {light:?}", l.channel));
                 continue;
             }
-            match sent.to_lighting().and_then(|lighting| dev.set_lighting(light, &lighting)) {
+            match dev.apply_light(light, &sent) {
                 Ok(()) => {
                     s.lights_sent.insert(light.to_string(), sent);
                 }

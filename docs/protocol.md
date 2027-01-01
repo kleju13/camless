@@ -498,3 +498,27 @@ Recorded from Kraken Elite V2 and Control Hub bring-up so future drivers do not 
 - **Hooking `WriteFile` to capture CAM:** missed LCD commands because Rust's `cam-core` calls `NtWriteFile` / `NtReadFile` in `ntdll` directly. `tools/capture/` hooks those plus `WinUsb_WritePipe`.
 - **Pointing `rea` at the entire CAM install directory:** wasted ~50 minutes parsing 19,245 files in `node_modules`. Target only CAM's own bundles and `index.node`.
 - **Memory-bucket flash uploads:** intentionally never attempted; repeated uploads on `1e71:3012` left coolers stuck in bootloader mode until standby power was removed (liquidctl #927).
+
+## ASUS Aura through OpenRGB
+
+The ASUS TUF GAMING B550M-PLUS reported an Aura USB controller (0b05:1939,
+firmware AULA3-AR42-0222). The implementation uses the OpenRGB SDK protocol
+and the v0 packet layout in openrgb-python (`orgb.py` and `utils.py`).
+OpenRGB owns the USB interface. A worker connects to 127.0.0.1:6742 and
+renders active animations at about 15 frames per second outside the cooling loop.
+
+- Requests 0 and 1 get the controller count and descriptor. Indices can change.
+  Recheck the board, LED names, layout and Direct mode on the same connection
+  before each batch. Never change the controller mode or save a profile.
+- The Aura Mainboard zone contains both the three onboard LEDs (indices 0–2)
+  and two analog RGB headers (3–4). Packet 1052 sets a single indexed LED,
+  so an onboard effect leaves the headers alone.
+- Addressable RGB Header 1 is zone 1. OpenRGB initially reported zero LEDs,
+  which gives no pixels to update. Keep the control visible at zero and skip
+  strip writes. For a managed strip with a positive length, resize with 1000
+  only when needed, check the resulting layout and send an RGBX array with 1051.
+
+The owner confirmed all three onboard LEDs on Windows. During Rainbow Flow,
+SDK samples showed three changing colors and unchanged header values.
+SDK values do not confirm physical output. Both analog headers and the
+addressable strip still need a visual test.

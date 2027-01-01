@@ -2108,8 +2108,34 @@
     return sw;
   }
 
+  function auraPreview(cv, id, time) {
+    const onboard = !id || id.endsWith('/onboard');
+    const n = onboard ? 3 : id.endsWith('/argb1') ? S.config?.devices?.asus_argb || 8 : 1;
+    const pixels = S.renderLight(S.lightOf(id || 'asus-aura/onboard'), time, n);
+    const colors = n <= 40 ? pixels : Array.from({length: 40}, (_, i) => pixels[Math.round(i * (n - 1) / 39)]);
+    D.paint(cv, ['aura', colors, onboard], (ctx, w, hh) => {
+      if (!onboard) { drawStrips(ctx, w, hh, [colors]); return; }
+      const r = Math.min(w / 11, hh / 5);
+      colors.forEach((rgb, i) => {
+        const x = w / 2 + (i - 1) * 3.2 * r;
+        ctx.save();
+        ctx.translate(x, hh / 2);
+        ctx.fillStyle = 'rgb(' + rgb.map(Math.round).join(',') + ')';
+        ctx.shadowColor = ctx.fillStyle;
+        ctx.shadowBlur = r;
+        ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = '#565560';
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(0, 0, r * 1.18, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      });
+    });
+  }
+
   function drawLight(cv, id, time, angles, fanId) {
     if (!D.visible(cv)) return false;
+    if (S.devOf(id) === 'asus-aura') { auraPreview(cv, id, time); return true; }
     if (onHead(id) && logoCooler(S.devOf(id))) {
       const o = logoHeadOpts(S.devOf(id), time, { shadowColor: 'rgba(0,0,0,.45)' });
       D.paint(cv, o, (ctx, w, hh) => D.logoHead(ctx, w / 2, hh / 2, Math.min(w, hh) / 2 - 10, o));
@@ -2160,11 +2186,33 @@
     return true;
   }
 
+  // The count belongs to the device, not to the active lighting profile.
+  function auraLength() {
+    const field = h('<input type="number" class="cam-input" min="0" max="500" step="1" required aria-label="ARGB LED count" style="width:90px">');
+    field.value = S.config.devices.asus_argb;
+    const group = h('<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>');
+    const apply = () => {
+      if (!field.reportValidity()) return;
+      const n = field.valueAsNumber;
+      if (n === S.config.devices.asus_argb) return;
+      S.edit(x => { x.devices.asus_argb = n; }, { what: 'aura-length', now: true });
+    };
+    field.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); apply(); }
+    });
+    group.append(field, h('<span>LEDs</span>'), button('Apply', { small: true, onClick: apply }));
+    return row('LED count', '0 pauses output. Enter the actual chain length (1–500). The software limit does not indicate available power.', group);
+  }
+
   function lightEditor(host, id) {
     const el = h('<div class="cam-panel cam-light"><div class="cam-light-prev"><div class="cam-prev-box"><canvas role="img"></canvas><p></p></div></div><div class="cam-light-ctl cam-rows"></div></div>');
     const cv = el.querySelector('canvas'), cap1 = el.querySelector('.cam-light-prev p');
     const ctl = el.querySelector('.cam-light-ctl');
-    const head = onHead(id);
+    const aura = S.devOf(id) === 'asus-aura';
+    const head = onHead(id) || aura;
+    if (id === 'asus-aura/argb1' && S.config.devices?.asus_argb != null) {
+      ctl.append(auraLength());
+    }
     // A light that lists its modes takes only those; NZXT's Hue 2 lights take them all.
     const hw = (S.lights().find((x) => x.id === id) || {}).hw;
     const takes = (k) => !(hw && hw.modes && hw.modes.length) || hw.modes.includes(k);
@@ -2175,7 +2223,15 @@
       options: opts, value: LEAVE, label: 'Effect',
       onChange: (m) => {
         if (m === LEAVE) { memoColors(id); S.leaveLight(id); }
-        else S.editLight(id, (x) => { x.mode = m; fitColors(x); });
+        else S.editLight(id, (x) => {
+          if (aura && m === x.mode) return;
+          x.mode = m;
+          fitColors(x);
+          if (aura && ['fading', 'covering-marquee', 'tai-chi', 'water-cooler'].includes(m) &&
+              (x.colors.length === 1 || x.colors[0] === x.colors[1])) {
+            x.colors[1] = x.colors[0] === '238aff' ? 'ff173f' : '238aff';
+          }
+        });
       },
     });
     fx.classList.add('cam-fx');
@@ -2227,6 +2283,8 @@
       rDir.hidden = plain || x.unmanaged || !E.dir;
       sp.set(speedIx());
       dir.set(!!x.backward);
+      if (aura) cap1.textContent = id.includes('/onboard') ? '3 onboard LEDs · one group'
+        : id.endsWith('/argb1') ? (S.config.devices?.asus_argb ? S.config.devices.asus_argb + ' addressable LEDs' : 'Preview · output paused at 0 LEDs') : 'Analog RGB · one color at a time';
       if (!head) cap1.textContent = plain ? 'These fans have no LEDs, so this channel has nothing to light.'
         : nothingOn(id) ? 'Nothing detected on this channel. If something is plugged in, pick it in Channel settings.' : fanText(id);
       label();
@@ -2589,6 +2647,7 @@
   }
 
   function deviceThumb(cv, dev, time) {
+    if (dev === 'asus-aura') { auraPreview(cv, null, time); return; }
     if (!D.visible(cv)) return;
     const d = S.device(dev);
     if (logoCooler(dev)) {
@@ -2680,7 +2739,7 @@
       function showTab() {
         const k = lightState.tab[dev];
         all.hidden = fanLights.length < 2 || !fanLights.some((l) => l.id === k);
-        setup.hidden = k === 'lcd';
+        setup.hidden = k === 'lcd' || dev === 'asus-aura';
         draw((b) => {
           if (k === 'lcd') { lcdEditor(b, dev); return; }
           if (likelyStrip(k) && !(K.prefs.fans || {})[k] && !(K.prefs.stripAsked || []).includes(k)) b.appendChild(stripAsk(k));
@@ -2699,6 +2758,7 @@
       for (const b of tabsHost.querySelectorAll('[role=tab]')) {
         b.querySelector('.dots')?.remove();
         const x = b.dataset.id !== 'lcd' && S.lightOf(b.dataset.id);
+        if (b.dataset.id === 'asus-aura/argb1' && !S.config.devices?.asus_argb) continue;
         if (!x || x.unmanaged || b.classList.contains('muted')) continue;
         const cols = (x.colors || []).slice(0, Math.min(2, S.effectOn(b.dataset.id, x.mode).colors[1]));
         if (!cols.length) continue;
@@ -2708,7 +2768,10 @@
       }
     }
     paintTabs();
-    track(S.on('config', (what) => { if (what === 'lighting' || what === 'replace') paintTabs(); }));
+    track(S.on('config', (what) => {
+      if (what === 'aura-length') renderDevice();
+      else if (what === 'lighting' || what === 'replace') paintTabs();
+    }));
     // A channel set to a strip or to fans changes its name, and whether Copy to all fans counts it.
     track(K.on('prefs', (k) => { if (k === 'fans' || k === 'stripAsked') renderDevice(); }));
     // Accessories a device names after it opened change the tabs, the question and Copy to all fans.
@@ -4755,6 +4818,14 @@
     for (const r of devRows) r.addEventListener('click', (e) => { if (e.target.closest('[data-a=verify]')) verifyDialog(); });
     const unsupported = ((S.status && S.status.unsupported) || []).map((u) => row(u.product || 'NZXT device', `No camless driver yet (${usbId(u)}).`, null));
     // Off by default: other brands' own apps drive these hubs too.
+    const auraOn = S.config?.devices?.asus_argb != null;
+    const auraRow = S.config && row('ASUS Aura', 'TUF GAMING B550M-PLUS · OpenRGB SDK on 127.0.0.1:6742 in Direct mode. The three onboard LEDs share one effect. The two RGB headers and the ARGB strip have separate controls.', toggle({
+      checked: auraOn, label: 'ASUS Aura',
+      onChange: v => editCfg(x => {
+        if (v) x.devices = { ...x.devices, asus_argb: 0 };
+        else setDevice(x, 'asus_argb', false);
+      }),
+    }));
     const brands = S.config && row('Other brands', 'camless also drives other brands’ fan hubs and LED controllers it has a driver for, experimental: Lian Li, Asiahorse, Nollie, Corsair iCUE LINK, HYTE and iBUYPOWER. Never keyboards, mice or other input devices. While the brand’s own app runs, such as L-Connect or iCUE, camless leaves the hub to it.', toggle({
       checked: !!(S.config.devices && S.config.devices.other_brands), label: 'Other brands',
       onChange: async (v) => {
@@ -4789,6 +4860,8 @@
     panel('Devices', devRows.concat(unsupported, [
       !devRows.length && !unsupported.length ? row(S.status ? 'No devices found' : 'The service is not running', null, null) : null,
       brands,
+      auraRow,
+      auraOn ? auraLength() : null,
       board,
       board && !linux() ? boardRows() : null,
       gpu,

@@ -545,7 +545,7 @@
     return own || oneWay ? { ...E, colors: own ? [0, 0] : E.colors, dir: E.dir && !oneWay } : E;
   }
   // Whether the service can dim a mode on a light: only one whose colors it sends.
-  const takesBrightness = (id, mode) => effectOn(id, mode).colors[1] > 0;
+  const takesBrightness = (id, mode) => id?.startsWith('asus-aura/') || effectOn(id, mode).colors[1] > 0;
   // Accepts CAM's PascalCase names too, as the daemon does.
   function effectKey(mode) {
     const k = String(mode || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
@@ -554,7 +554,14 @@
 
   function lights() {
     const out = [];
-    for (const d of devices()) for (const l of d.lights) out.push({ id: `${d.id}/${l.id}`, dev: d.id, device: d, hw: l, leds: l.leds || 24 });
+    for (const d of devices()) for (const l of d.lights) out.push({ id: `${d.id}/${l.id}`, dev: d.id, device: d, hw: l, leds: d.id === 'asus-aura' ? l.leds : l.leds || 24 });
+    // Keep the length control reachable during an SDK reconnect, including
+    // the first poll after changing the strip size.
+    const count = st.config?.devices?.asus_argb;
+    if (count != null && !out.some(l => l.id === 'asus-aura/argb1')) {
+      const hw = { id: 'argb1', name: 'ARGB Header 1 · 5 V', leds: count, modes: [], accessories: [] };
+      out.push({ id: 'asus-aura/argb1', dev: 'asus-aura', device: device('asus-aura'), hw, leds: count });
+    }
     for (const l of (st.config && st.config.light) || []) {
       if (!out.some((c) => c.id === l.channel)) out.push({ id: l.channel, dev: devOf(l.channel), device: device(devOf(l.channel)), hw: null, leds: 24, missing: true });
     }
@@ -623,6 +630,7 @@
     const cols = ((light && light.colors) || []).map(hexToRgb);
     const c0 = cols[0] || [255, 255, 255];
     const c1 = cols[1] || [0, 0, 0];
+    if (light?.channel?.startsWith('asus-aura/') && cols.length === 1 && ['fading', 'covering-marquee'].includes(mode)) cols.push([0, 0, 0]);
     const s = t * (SPEED_MULT[(light && light.speed) || 'normal'] || 1);
     // A Kraken X2 runs Spectrum Wave the other way round than drawn here (#122).
     const turned = mode === 'spectrum-wave' && /^kraken-x2\b/.test(light.channel);
@@ -632,7 +640,8 @@
     // The service sends the colors at the channel's brightness, times that of every
     // light. The rainbows make their own colors on the device, so they stay at full
     // there and here.
-    const dim = E.colors[1] > 0 ? clamp(((light.brightness ?? 100) / 100) * (allBrightness() / 100), 0, 1) : 1;
+    const aura = light?.channel?.startsWith('asus-aura/');
+    const dim = aura || E.colors[1] > 0 ? clamp(((light.brightness ?? 100) / 100) * (allBrightness() / 100), 0, 1) : 1;
     for (let i = 0; i < n; i++) {
       let c;
       const u = i / n;
@@ -664,7 +673,7 @@
             c = scale(at < 0.25 || at > 0.75 ? [0, 70, 255] : [255, 16, 24], 0.3 + 0.7 * Math.exp(-off * off / 2));
             break;
           }
-          const seg = n / 3, d = (((-i + s * 7) % seg) + seg) % seg;
+          const seg = aura && n < 6 ? n : n / 3, d = (((-i + s * 7) % seg) + seg) % seg;
           c = mix(scale(c0, 0.55), c1, Math.exp(-d * 0.9));
           break;
         }

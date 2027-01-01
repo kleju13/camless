@@ -188,6 +188,9 @@ pub struct Devices {
     /// until camless gives one a curve, and gets each one back when camless stops.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub motherboard: bool,
+    /// ASUS Aura through OpenRGB. None disables the bridge. Zero only disables the external ARGB strip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asus_argb: Option<u16>,
     /// The graphics card's fans. Off unless turned on: the card's own curve drives
     /// them until camless gives one a curve, and gets each one back when camless
     /// stops.
@@ -805,6 +808,9 @@ impl Config {
     }
 
     fn validate_service(&self) -> Result<()> {
+        if self.devices.asus_argb.is_some_and(|n| n > 500) {
+            bail!("ASUS ARGB length must be 0 to 500 LEDs");
+        }
         if !(100..=10_000).contains(&self.interval_ms) {
             bail!("interval_ms must be 100 to 10000");
         }
@@ -1096,6 +1102,16 @@ pub fn curve_order(curves: &[CurveSpec]) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aura_is_opt_in_and_zero_pauses_only_the_strip() {
+        assert_eq!(Config::parse("").unwrap().devices.asus_argb, None);
+        for n in [0, 8, 500] {
+            let config = Config::parse(&format!("[devices]\nasus_argb = {n}")).unwrap();
+            assert_eq!(config.devices.asus_argb, Some(n));
+        }
+        assert!(Config::parse("[devices]\nasus_argb = 501").is_err());
+    }
 
     #[test]
     fn the_brightness_of_every_light_is_full_unless_set() {
