@@ -2208,13 +2208,16 @@
     const rDir = row('Reverse direction', null, dir);
     const thermal = h('<div class="cam-thermal"></div>');
     const defaults = (s) => S.isLiquid(s) ? [28,35,40,45,50] : s === 'cpu.temp' ? [40,55,65,75,85] : [35,50,60,70,80];
-    let liquidIds;
+    let liquidIds, renderedPoints;
     function renderThermal() {
       thermal.replaceChildren();
       const x = S.lightOf(id);
       if (x.mode !== 'temperature' || thermal.hidden) return;
       liquidIds = liquids();
       const p = x.temperatures;
+      renderedPoints = p;
+      const fahrenheit = K.prefs.unit === 'f';
+      const display = c => Number(K.tnum(c, fahrenheit ? 1 : 0));
       const source = choice({ label: 'Temperature source', value: x.sensor,
         options: [...new Set(['cpu.temp', 'gpu.temp', ...liquids(), x.sensor])].map(value => ({
           value, label: S.isLiquid(value) && !S.sensor(value) ? value : S.sourceLabel(value),
@@ -2241,18 +2244,26 @@
       const grid = h('<div class="thermal-grid"></div>');
       thermal.append(grid);
       p.forEach((t,i) => {
-        const pair = h('<div><input type="color"><input type="number" step="1"><span>°C</span></div>');
+        const pair = h('<div><input type="color"><input type="number"><span></span></div>');
         const [color,num] = pair.querySelectorAll('input');
         color.value = '#' + x.colors[i].replace('#','');
         color.setAttribute('aria-label','Color ' + (i+1));
         color.oninput = () => { S.editLight(id,y => { y.colors[i] = color.value.slice(1); }); paint(); };
-        num.value = t;
-        num.min = i ? p[i-1]+1 : 0;
-        num.max = i+1 < p.length ? p[i+1]-1 : 120;
+        pair.querySelector('span').textContent = K.deg();
+        num.step = fahrenheit ? '0.1' : '1';
+        num.value = display(t);
+        num.min = display(i ? p[i - 1] + 1 : 0);
+        num.max = display(i + 1 < p.length ? p[i + 1] - 1 : 120);
         num.setAttribute('aria-label','Temperature ' + (i+1));
         num.onchange = () => {
-          if (!num.value || !num.checkValidity()) { num.value = t; toast('Use a whole number from ' + num.min + ' to ' + num.max + ' °C.'); return; }
-          S.editLight(id,y => { y.temperatures[i] = Number(num.value); });
+          if (!num.value || !num.checkValidity()) {
+            num.value = display(t);
+            toast('Use a value from ' + num.min + ' to ' + num.max + K.deg() + '.');
+            return;
+          }
+          // Profiles store whole degrees Celsius. Show the snapped value after each edit.
+          const c = fahrenheit ? Math.round((num.valueAsNumber - 32) / 1.8) : num.valueAsNumber;
+          S.editLight(id, y => { y.temperatures[i] = c; });
           renderThermal();
         };
         if (p.length > 2) {
@@ -2273,7 +2284,7 @@
       const live = thermal.querySelector('.thermal-live');
       if (!live) return;
       const v = S.value(S.lightOf(id).sensor);
-      live.textContent = v == null ? 'No reading' : v.toFixed(1) + ' °C';
+      live.textContent = v == null ? 'No reading' : K.temp(v, 1);
     }
     track(S.on('state', () => {
       if (!thermal.hidden && !S.util.same(liquidIds, liquids())) renderThermal();
@@ -2320,7 +2331,8 @@
       label();
       sw.paint();
     }
-    // Only a change of effect rebuilds the controls, so a color picker stays open while it is dragged.
+    // Undo can replace a whole curve without changing the mode. In-place color
+    // edits keep the same points array, so dragging a color picker leaves it open.
     const findFanId = () => (head ? null : ((S.fans().find((f) => lightForFan(f.id) === id) || {}).id || null));
     let fanId = findFanId();
     let drewOnce = false;
@@ -2330,9 +2342,15 @@
       fanId = findFanId();
       drewOnce = false;
       const x = S.lightOf(id), m = x.unmanaged ? LEAVE : x.mode;
-      if (what !== 'lighting' || m !== lastMode) { lastMode = m; refresh(); } else { label(); brHint(); }
+      if (what !== 'lighting' || m !== lastMode || (m === 'temperature' && x.temperatures !== renderedPoints)) {
+        lastMode = m;
+        refresh();
+      } else { label(); brHint(); }
     }));
-    track(K.on('prefs', (k) => { if (k === 'fans') { drewOnce = false; refresh(); } }));
+    track(K.on('prefs', (k) => {
+      if (k === 'fans') { drewOnce = false; refresh(); }
+      if (k === 'unit' && !thermal.hidden) renderThermal();
+    }));
     lastMode = S.lightOf(id).unmanaged ? LEAVE : S.lightOf(id).mode;
     refresh();
     let time = 0;

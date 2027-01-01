@@ -976,6 +976,6 @@ body.light { background: #f7f6fa; }
 .thermal-grid input[type=color] { width:26px; height:26px; background:none; border:0; padding:0; cursor:pointer }
 .thermal-grid input[type=color]::-webkit-color-swatch-wrapper { padding:0 }
 .thermal-grid input[type=color]::-webkit-color-swatch { border:0; border-radius:5px }
-.thermal-grid input[type=number] { background:transparent; color:var(--t1); font:600 14px var(--num); width:44px; text-align:right; border:0; padding:0 }
+.thermal-grid input[type=number] { background:transparent; color:var(--t1); font:600 14px var(--num); width:60px; text-align:right; border:0; padding:0 }
 .thermal-grid > div button { padding:0 3px; color:var(--t3); background:none; border:0; font-size:17px; cursor:pointer }
 .thermal-grid > div button:hover { color:var(--alert) }

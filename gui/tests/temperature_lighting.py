@@ -29,7 +29,11 @@ def check(page, screenshot=None):
             dict(id="led1", name="LED 1", leds=24, accessories=["AER RGB 2 120 mm"], modes=["off", "fixed"]),
             dict(id="led2", name="LED 2", leds=24, accessories=[], modes=["off"]),
         ]))
-    config = dict(failsafe_duty=70)
+    hub = status["devices"][-1]
+    hub["lights"].append(dict(id="led3", name="LED 3", leds=24, accessories=["AER RGB 2 140 mm"]))
+    original = dict(channel="test-hub/led3", mode="temperature", sensor="gpu.temp",
+                    temperatures=[25, 75], colors=["001122", "ffeecc"])
+    config = dict(failsafe_duty=70, light=[deepcopy(original)])
 
     def route(req):
         path = urlsplit(req.request.url).path
@@ -88,6 +92,35 @@ def check(page, screenshot=None):
     assert page.locator('.cam-thermal [data-v="test-hub.liquid"]').count() == 0
     if screenshot:
         page.locator(".cam-light").screenshot(path=screenshot + ".hub.png")
+    # Undo must update an open destination editor even when the effect stays Temperature.
+    with page.expect_response("**/api/config"):
+        page.get_by_role("button", name="Copy to all fans").click()
+    tabs.nth(2).click()
+    points = page.locator(".thermal-grid input[type=number]")
+    assert points.count() == 5
+    with page.expect_response("**/api/config"):
+        page.locator(".cam-light-all").click()
+    assert points.count() == 2
+    assert points.first.input_value() == "25"
+    assert page.locator(".thermal-grid input[type=color]").first.input_value() == "#001122"
+    assert page.locator('.cam-thermal [data-v="gpu.temp"]').get_attribute("aria-checked") == "true"
+    assert next(x for x in config["light"] if x["channel"] == original["channel"]) == original
+
+    # Display units change independently of the whole Celsius values stored in the profile.
+    page.evaluate("K.setPref('unit', 'f')")
+    assert page.locator(".thermal-live").inner_text() == "122.0°F"
+    assert page.locator(".thermal-grid span").first.inner_text() == "°F"
+    assert float(points.first.input_value()) == 77
+    assert float(points.first.get_attribute("min")) == 32
+    assert float(points.first.get_attribute("max")) == 165.2
+    with page.expect_response("**/api/config"):
+        points.first.fill("80")
+        points.first.press("Tab")
+    assert float(points.first.input_value()) == 80.6
+    assert next(x for x in config["light"] if x["channel"] == original["channel"])["temperatures"] == [27, 75]
+    page.evaluate("K.setPref('unit', 'c')")
+    assert points.first.input_value() == "27"
+    assert page.locator(".thermal-live").inner_text() == "50.0°C"
     tabs.nth(1).click()
     assert page.locator(".cam-fx [data-v=temperature]").count() == 0
     assert not errors, errors
