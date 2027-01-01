@@ -40,6 +40,23 @@ When a required component is missing, the app shows a prompt at startup naming t
 - **Live config reload.** Edits to `camless.toml` apply within one interval. Only changed channels update, so lighting animations do not reset when a curve changes. Invalid configs are rejected while the previous config stays active.
 - **Clean exit and reconnects.** On stop, host-driven fans move to `failsafe_duty` (or their fixed duty) and LCDs return to their built-in liquid screen. Disconnected devices (sleep, resume, replug) are retried every 5 seconds.
 
+## Temperature lighting on the Kraken X3
+
+In **Lighting**, select the ring, logo or RGB connector and choose **Temperature**. Each zone can follow the CPU, GPU or the cooler's own liquid sensor. The demo cooler also supports this effect. Use two to eight increasing whole degrees Celsius from 0 to 120 and one RGB color per point.
+
+```toml
+[[light]]
+channel = "kraken-x3-2014/ring"
+mode = "temperature"
+sensor = "cpu.temp"
+temperatures = [40, 55, 65, 75, 85]
+colors = ["238aff", "17d682", "ffce21", "ff781c", "ff173f"]
+```
+
+The preview shows the target color. The service samples once per cooling interval and smooths the temperature with a two-second exponential time constant. It blends RGB components linearly, holds the nearest endpoint outside the range and applies channel and global brightness. Faster polling can produce more samples than the cooler accepts. The service keeps only the newest pending color per zone and skips unchanged colors.
+
+A missing reading turns that zone off and resets its filter. On a clean shutdown the service hands back cooling first, then requests black for temperature zones. If the service crashes or loses USB access, the last color can remain visible. Switch these zones to a standard effect before opening the profile with an older version.
+
 ## Other brands
 
 Enabled with `[devices] other_brands = true` or *Settings → Devices → Other brands* (off by default). None of these hubs have been verified with camless on real hardware yet.

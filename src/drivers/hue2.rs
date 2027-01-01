@@ -309,6 +309,12 @@ pub fn write(dev: &HidDevice, channel: u8, lighting: &Lighting, leds: u16) -> Re
 const PACKET_GAP: Duration = Duration::from_millis(150);
 static LAST_SEND: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Time left until a queued color can be sent without sleeping in send().
+pub(crate) fn ready_in() -> Duration {
+    LAST_SEND.lock().unwrap_or_else(|e| e.into_inner())
+        .map_or(Duration::ZERO, |t| PACKET_GAP.saturating_sub(t.elapsed()))
+}
+
 fn pace(last: &Mutex<Option<Instant>>) {
     let prev = *last.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(prev) = prev {

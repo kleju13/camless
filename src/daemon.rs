@@ -8,6 +8,7 @@
 //! The config file is watched: a valid change applies within one interval, an
 //! invalid one is reported in the status and the previous config keeps running.
 
+mod thermal;
 mod z3_test;
 mod z3_web;
 pub use z3_web::Action as Z3Action;
@@ -188,6 +189,7 @@ pub struct Daemon {
     /// Runs with administrator rights; read once, it cannot change.
     elevated: bool,
     slots: Vec<Slot>,
+    thermal: thermal::Queue,
     z3_test: Option<z3_test::Active>,
     z3_web: Option<z3_web::Session>,
     z3_web_error: Option<String>,
@@ -258,6 +260,7 @@ impl Daemon {
             sensors,
             elevated: web::is_elevated(),
             slots: Vec::new(),
+            thermal: Default::default(),
             z3_test: None,
             z3_web: None,
             z3_web_error: None,
@@ -335,6 +338,16 @@ impl Daemon {
             }
             let wake = self.z3_test.as_ref().map_or(next, |t| next.min(t.until));
             let wake = self.z3_web.as_ref().map_or(wake, |s| wake.min(s.next));
+            // Send at most one color between deadlines, leaving headroom for cooling and LCD work.
+            let mut wake = wake;
+            if self.thermal.has_pending() && wake > now + Duration::from_millis(15) {
+                let wait = self.thermal.wait();
+                if wait.is_zero() {
+                    self.send_thermal();
+                    continue;
+                }
+                wake = wake.min(now + wait);
+            }
             match events.recv_timeout(wake.saturating_duration_since(now).min(Duration::from_millis(250))) {
                 Ok(first) => {
                     for ev in drain_latest_frames(first, events) {
@@ -452,6 +465,7 @@ impl Daemon {
             self.log(&n);
         }
         self.record(&sensors, fps);
+        self.thermal.sample(&self.cfg, &values, dt);
         self.publish(readings, sensors);
         // Slow Hue 2 lighting writes run after fans are driven and status is published,
         // so startup cooling and `/v1/status` are live without waiting on lighting sleeps.
@@ -538,6 +552,9 @@ impl Daemon {
             let now = Instant::now();
             self.next_scan = now;
             self.next_yield = now;
+        }
+        if self.cfg.lights != cfg.lights || self.cfg.light_brightness != cfg.light_brightness {
+            self.thermal = Default::default();
         }
         self.cfg = cfg;
         self.cfg_error = None;
@@ -875,7 +892,7 @@ impl Daemon {
         let mut notes = Vec::new();
         let s = &mut self.slots[i];
         let Some(dev) = s.dev.as_mut() else { return };
-        for l in self.cfg.lights.iter().filter(|l| l.managed()) {
+        for l in self.cfg.lights.iter().filter(|l| l.managed() && l.mode != "temperature") {
             let Some(light) = local(&s.found.id, &l.channel) else { continue };
             // A new name alone changes nothing on the device. The brightness of every
             // light goes into the channel's, so a change to it sends the light again.
@@ -1349,6 +1366,16 @@ impl Daemon {
             if let Some(lcd) = dev.lcd() {
                 if lcd.is_streaming() {
                     let _ = lcd.show_builtin();
+                }
+            }
+        }
+        // Return cooling first. Never leave a live-looking reading on a clean stop.
+        for s in &mut self.slots {
+            if let Some(dev) = &mut s.dev {
+                for l in self.cfg.lights.iter().filter(|l| l.mode == "temperature") {
+                    if let Some(id) = local(&s.found.id, &l.channel) {
+                        let _ = dev.set_lighting(id, &camless_core::lighting::Lighting::Off);
+                    }
                 }
             }
         }
