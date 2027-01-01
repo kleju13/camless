@@ -966,3 +966,16 @@ body.light { background: #f7f6fa; }
 @media (prefers-reduced-motion: reduce) {
   .cam *, .cam-backdrop, .cam-modal, .cam-toast { animation: none !important; transition: none !important; }
 }
+
+.cam-thermal { padding: 14px 20px 18px; border-top: 1px solid var(--panel-line); }
+.thermal-top { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
+.thermal-live { color:var(--t2); font:600 16px var(--num) }
+.thermal-bar { height:9px; border-radius:6px; margin:16px 0 12px }
+.thermal-grid { display:flex; flex-wrap:wrap; gap:8px; align-items:center }
+.thermal-grid > div { display:flex; align-items:center; gap:4px; padding:5px 6px; border-radius:7px; border:1px solid var(--ctl-line); background:var(--ctl); color:var(--t3); font-size:12px }
+.thermal-grid input[type=color] { width:26px; height:26px; background:none; border:0; padding:0; cursor:pointer }
+.thermal-grid input[type=color]::-webkit-color-swatch-wrapper { padding:0 }
+.thermal-grid input[type=color]::-webkit-color-swatch { border:0; border-radius:5px }
+.thermal-grid input[type=number] { background:transparent; color:var(--t1); font:600 14px var(--num); width:60px; text-align:right; border:0; padding:0 }
+.thermal-grid > div button { padding:0 3px; color:var(--t3); background:none; border:0; font-size:17px; cursor:pointer }
+.thermal-grid > div button:hover { color:var(--alert) }

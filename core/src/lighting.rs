@@ -141,6 +141,11 @@ pub struct Light {
     /// RRGGBB.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<String>,
+    /// CPU, GPU or any cooler’s liquid sensor, independent of the lighting device.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sensor: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub temperatures: Vec<u8>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub speed: Speed,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -158,6 +163,8 @@ impl Default for Light {
             name: String::new(),
             mode: String::new(),
             colors: Vec::new(),
+            sensor: String::new(),
+            temperatures: Vec::new(),
             speed: Speed::default(),
             backward: false,
             brightness: FULL,
@@ -200,6 +207,29 @@ impl Light {
         Light { brightness: b as u8, ..self.clone() }
     }
 
+    /// Linear interpolation in RGB, clamped at both ends. Missing readings go dark.
+    pub fn thermal_color(&self, reading: Option<f32>) -> Result<Rgb> {
+        // A hub can follow coolant on a different device. Profiles may be loaded
+        // before that device connects, so check capabilities at dispatch time.
+        let liquid = self.sensor.strip_suffix(".liquid")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/') && !id.contains(char::is_whitespace));
+        if !matches!(self.sensor.as_str(), "cpu.temp" | "gpu.temp") && !liquid {
+            bail!("select CPU, GPU or a liquid temperature");
+        }
+        let p = &self.temperatures;
+        if !(2..=8).contains(&p.len()) || p.len() != self.colors.len()
+            || p.windows(2).any(|w| w[0] >= w[1]) || p[p.len()-1] > 120 {
+            bail!("use 2 to 8 increasing temperatures (0 to 120 C), each with one color");
+        }
+        let Some(t) = reading.filter(|x| x.is_finite()) else { return Ok([0; 3]) };
+        let i = p.partition_point(|&x| (x as f32) < t).clamp(1, p.len() - 1);
+        let k = ((t - p[i - 1] as f32) / (p[i] - p[i - 1]) as f32).clamp(0., 1.);
+        let a = parse_color(&self.colors[i - 1])?;
+        let b = parse_color(&self.colors[i])?;
+        let rgb = std::array::from_fn(|j| (a[j] as f32 * (1. - k) + b[j] as f32 * k).round() as u8);
+        Ok(dim(rgb, self.brightness))
+    }
+
     /// The setting for a driver, its colors already at the channel's brightness.
     pub fn to_lighting(&self) -> Result<Lighting> {
         if self.brightness > FULL {
@@ -207,6 +237,7 @@ impl Light {
         }
         let colors = self.colors.iter().map(|c| parse_color(c).map(|c| dim(c, self.brightness))).collect::<Result<Vec<_>>>()?;
         Ok(match self.mode.as_str() {
+            "temperature" => Lighting::Fixed(self.thermal_color(None)?),
             "off" => Lighting::Off,
             "fixed" => Lighting::Fixed(*colors.first().context("fixed needs one color")?),
             other => {
@@ -316,4 +347,56 @@ mod tests {
         assert_eq!(format_color([0x32, 0x32, 0xde]), "3232de");
         assert!(parse_color("12345").is_err());
     }
+}
+
+#[test]
+fn temperature_channels_and_sensor_scope() {
+    let mut l = Light {
+        channel: "kraken-x3-2014#2/logo".into(),
+        mode: "temperature".into(),
+        sensor: "kraken-x3-2014#2.liquid".into(),
+        temperatures: vec![20, 80],
+        colors: vec!["000000".into(), "ffffff".into()],
+        ..Default::default()
+    };
+    assert!(l.to_lighting().is_ok());
+    l.channel = "control-hub/led1".into();
+    assert!(l.to_lighting().is_ok());
+    l.sensor = ".liquid".into();
+    assert!(l.to_lighting().is_err());
+    l.sensor = "gpu.temp".into();
+    l.channel = "demo-hub/led5".into();
+    assert!(l.to_lighting().is_ok());
+    l.channel = "kraken-x3/rgb".into();
+    l.temperatures[1] = 121;
+    assert!(l.to_lighting().is_err());
+    l.temperatures[1] = 80;
+    assert!(l.to_lighting().is_ok());
+    l.colors[1] = "zzzzzz".into();
+    assert!(l.to_lighting().is_err());
+}
+
+#[test]
+fn thermal_rgb_endpoints_dim_and_validation() {
+    let mut l = Light {
+        channel: "kraken-x3-2014/ring".into(),
+        mode: "temperature".into(),
+        sensor: "kraken-x3-2014.liquid".into(),
+        temperatures: vec![25, 35, 45],
+        colors: vec!["0000ff".into(), "00ff00".into(), "ff0000".into()],
+        ..Default::default()
+    };
+    assert_eq!(l.thermal_color(Some(10.)).unwrap(), [0,0,255]);
+    assert_eq!(l.thermal_color(Some(30.)).unwrap(), [0,128,128]);
+    assert_eq!(l.thermal_color(Some(35.)).unwrap(), [0,255,0]);
+    assert_eq!(l.at(50).thermal_color(Some(60.)).unwrap(), [128,0,0]);
+    assert_eq!(l.thermal_color(Some(f32::NAN)).unwrap(), [0;3]);
+    l.temperatures[1] = 25;
+    assert!(l.to_lighting().is_err());
+    l.temperatures[1] = 30;
+    l.sensor = "cpu.load".into();
+    assert!(l.to_lighting().is_err());
+    l.sensor = "gpu.temp".into();
+    l.colors.pop();
+    assert!(l.to_lighting().is_err());
 }

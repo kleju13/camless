@@ -40,6 +40,25 @@ When a required component is missing, the app shows a prompt at startup naming t
 - **Live config reload.** Edits to `camless.toml` apply within one interval. Only changed channels update, so lighting animations do not reset when a curve changes. Invalid configs are rejected while the previous config stays active.
 - **Clean exit and reconnects.** On stop, host-driven fans move to `failsafe_duty` (or their fixed duty) and LCDs return to their built-in liquid screen. Disconnected devices (sleep, resume, replug) are retried every 5 seconds.
 
+## Temperature lighting
+
+In **Lighting**, choose **Temperature** on any channel that supports **Fixed**. Each zone can follow the CPU, GPU or any available liquid sensor, including a cooler connected separately from an RGB hub. Use two to eight increasing whole degrees Celsius from 0 to 120 and one RGB color per point.
+
+For example, a Control Hub can follow a Kraken's coolant temperature. Use the channel and sensor IDs from your setup.
+
+```toml
+[[light]]
+channel = "control-hub/led1"
+mode = "temperature"
+sensor = "kraken-x3-2014.liquid"
+temperatures = [28, 35, 40, 45, 50]
+colors = ["238aff", "17d682", "ffce21", "ff781c", "ff173f"]
+```
+
+The preview shows the target color. The service samples once per cooling interval and smooths the temperature with a two-second exponential time constant. It blends RGB components linearly, holds the nearest endpoint outside the range and applies channel and global brightness. Faster polling can produce more samples than the controller accepts. The service keeps only the newest pending color per zone and skips unchanged colors.
+
+A missing reading turns that zone off and resets its filter. On a clean shutdown the service returns cooling control first and requests black on managed NZXT temperature zones. Other brands use their existing hand-back behavior. Their last color may remain visible. On hubs that update all ports together, the same limitations as **Fixed** apply. If the service crashes or loses USB access, the last color can remain visible. Switch these zones to a standard effect before opening the profile with an older version.
+
 ## Other brands
 
 Enabled with `[devices] other_brands = true` or *Settings → Devices → Other brands* (off by default). None of these hubs have been verified with camless on real hardware yet.

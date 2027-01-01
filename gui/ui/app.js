@@ -1922,7 +1922,7 @@
 
   /* -------------------------------------------------------------- lighting */
 
-  const EFFECT_ORDER = ['off', 'fixed', 'breathing', 'fading', 'pulse', 'candle', 'covering-marquee', 'spectrum-wave', 'rainbow-flow', 'super-rainbow', 'rainbow-pulse', 'tai-chi', 'water-cooler'];
+  const EFFECT_ORDER = ['off', 'fixed', 'temperature', 'breathing', 'fading', 'pulse', 'candle', 'covering-marquee', 'spectrum-wave', 'rainbow-flow', 'super-rainbow', 'rainbow-pulse', 'tai-chi', 'water-cooler'];
   const SPEED_NAME = { slowest: 'Slowest', slower: 'Slow', normal: 'Normal', faster: 'Fast', fastest: 'Fastest' };
   const PALETTE = ['ffffff', 'bf4cbf', '3232de', '21d373', 'ff8a00', 'ff022d', '00c8ff', 'ffd400'];
   const LEAVE = '';
@@ -1970,6 +1970,7 @@
     return (colorMemo[id] = had.concat((colorMemo[id] || []).slice(had.length)));
   }
   function fitColors(x) {
+    if (x.mode === 'temperature') return;
     const [mn, mx] = S.EFFECTS[S.effectKey(x.mode)].colors;
     x.colors = memoColors(x.channel, x.colors || []).slice(0, mx);
     let i = 0;
@@ -2167,7 +2168,8 @@
     const head = onHead(id);
     // A light that lists its modes takes only those; NZXT's Hue 2 lights take them all.
     const hw = (S.lights().find((x) => x.id === id) || {}).hw;
-    const takes = (k) => !(hw && hw.modes && hw.modes.length) || hw.modes.includes(k);
+    const takes = (k) => !hw?.modes?.length || hw.modes.includes(k === 'temperature' ? 'fixed' : k);
+    const liquids = () => S.sensors().filter(s => S.isLiquid(s.id)).map(s => s.id);
     // Off and Don't change are not effects: they get their own row above the ones that are.
     const named = EFFECT_ORDER.filter((k) => k !== 'off').filter(takes).map((k) => ({ value: k, label: S.EFFECTS[k].label }));
     const opts = [...(takes('off') ? [{ value: 'off', label: S.EFFECTS.off.label }] : []), { value: LEAVE, label: "Don't change" }, ...named];
@@ -2175,7 +2177,18 @@
       options: opts, value: LEAVE, label: 'Effect',
       onChange: (m) => {
         if (m === LEAVE) { memoColors(id); S.leaveLight(id); }
-        else S.editLight(id, (x) => { x.mode = m; fitColors(x); });
+        else S.editLight(id, (x) => {
+          if (m === x.mode) return;
+          x.mode = m;
+          if (m === 'temperature') {
+            const own = S.devOf(id) + '.liquid';
+            const useLiquid = liquids().includes(own) && (id.endsWith('/logo') || id.startsWith('demo-'));
+            x.sensor = useLiquid ? own : id.endsWith('/rgb') ? 'gpu.temp' : 'cpu.temp';
+            x.temperatures = defaults(x.sensor);
+            x.colors = ['238aff','17d682','ffce21','ff781c','ff173f'];
+            delete x.speed; delete x.backward;
+          } else fitColors(x);
+        });
       },
     });
     fx.classList.add('cam-fx');
@@ -2193,7 +2206,91 @@
     const rBr = row('Brightness', '', br);
     const dir = toggle({ checked: !!S.lightOf(id).backward, label: 'Invert direction', onChange: (v) => S.editLight(id, (x) => { x.backward = v; }) });
     const rDir = row('Reverse direction', null, dir);
-    ctl.append(rEffect, rColors, rBr, rSpeed, rDir);
+    const thermal = h('<div class="cam-thermal"></div>');
+    const defaults = (s) => S.isLiquid(s) ? [28,35,40,45,50] : s === 'cpu.temp' ? [40,55,65,75,85] : [35,50,60,70,80];
+    let liquidIds, renderedPoints;
+    function renderThermal() {
+      thermal.replaceChildren();
+      const x = S.lightOf(id);
+      if (x.mode !== 'temperature' || thermal.hidden) return;
+      liquidIds = liquids();
+      const p = x.temperatures;
+      renderedPoints = p;
+      const fahrenheit = K.prefs.unit === 'f';
+      const display = c => Number(K.tnum(c, fahrenheit ? 1 : 0));
+      const source = choice({ label: 'Temperature source', value: x.sensor,
+        options: [...new Set(['cpu.temp', 'gpu.temp', ...liquids(), x.sensor])].map(value => ({
+          value, label: S.isLiquid(value) && !S.sensor(value) ? value : S.sourceLabel(value),
+        })),
+        onChange: v => {
+          S.editLight(id, y => {
+            if (S.util.same(y.temperatures, defaults(y.sensor))) y.temperatures = defaults(v);
+            y.sensor = v;
+          });
+          renderThermal();
+        } });
+      const live = h('<span class="thermal-live"></span>');
+      const top = h('<div class="thermal-top"></div>');
+      top.append(source,live);
+      const bar = h('<div class="thermal-bar"></div>');
+      const paint = () => {
+        const y = S.lightOf(id);
+        const percent = t => 100 * (t - p[0]) / (p[p.length - 1] - p[0]);
+        const stops = y.colors.map((c, i) => '#' + c.replace('#', '') + ' ' + percent(p[i]) + '%');
+        bar.style.background = 'linear-gradient(to right,' + stops.join(',') + ')';
+      };
+      thermal.append(top, bar);
+      paint();
+      const grid = h('<div class="thermal-grid"></div>');
+      thermal.append(grid);
+      p.forEach((t,i) => {
+        const pair = h('<div><input type="color"><input type="number"><span></span></div>');
+        const [color,num] = pair.querySelectorAll('input');
+        color.value = '#' + x.colors[i].replace('#','');
+        color.setAttribute('aria-label','Color ' + (i+1));
+        color.oninput = () => { S.editLight(id,y => { y.colors[i] = color.value.slice(1); }); paint(); };
+        pair.querySelector('span').textContent = K.deg();
+        num.step = fahrenheit ? '0.1' : '1';
+        num.value = display(t);
+        num.min = display(i ? p[i - 1] + 1 : 0);
+        num.max = display(i + 1 < p.length ? p[i + 1] - 1 : 120);
+        num.setAttribute('aria-label','Temperature ' + (i+1));
+        num.onchange = () => {
+          if (!num.value || !num.checkValidity()) {
+            num.value = display(t);
+            toast('Use a value from ' + num.min + ' to ' + num.max + K.deg() + '.');
+            return;
+          }
+          // Profiles store whole degrees Celsius. Show the snapped value after each edit.
+          const c = fahrenheit ? Math.round((num.valueAsNumber - 32) / 1.8) : num.valueAsNumber;
+          S.editLight(id, y => { y.temperatures[i] = c; });
+          renderThermal();
+        };
+        if (p.length > 2) {
+          const remove = h('<button type="button">×</button>');
+          remove.setAttribute('aria-label','Remove point ' + (i+1));
+          remove.onclick = () => { S.editLight(id,y => { y.temperatures.splice(i,1); y.colors.splice(i,1); }); renderThermal(); };
+          pair.append(remove);
+        }
+        grid.append(pair);
+      });
+      if (p.length < 8) grid.append(button('+ Add point', { small: true, onClick: () => {
+        S.editLight(id, S.addTemperaturePoint);
+        renderThermal();
+      } }));
+      updateLive();
+    }
+    function updateLive() {
+      const live = thermal.querySelector('.thermal-live');
+      if (!live) return;
+      const v = S.value(S.lightOf(id).sensor);
+      live.textContent = v == null ? 'No reading' : K.temp(v, 1);
+    }
+    track(S.on('state', () => {
+      if (!thermal.hidden && !S.util.same(liquidIds, liquids())) renderThermal();
+      else updateLive();
+    }));
+    ctl.append(rEffect, thermal, rColors, rBr, rSpeed, rDir);
     const l = S.lights().find((x) => x.id === id);
     const leds = (l && l.leds) || 24;
     cap1.textContent = !head ? '' : id.endsWith('/logo') ? `${leds} LED${leds > 1 ? 's' : ''} behind the logo` : `${leds} LEDs around the ${logoCooler(S.devOf(id)) ? 'logo' : 'screen'}`;
@@ -2216,7 +2313,9 @@
       fx.set(x.unmanaged ? LEAVE : k);
       rEffect.hint(x.unmanaged ? 'camless leaves this channel as it is. Pick an effect to set it.' : '');
       rEffect.hidden = plain;
-      rColors.hidden = plain || x.unmanaged || E.colors[1] === 0;
+      thermal.hidden = plain || k !== 'temperature';
+      renderThermal();
+      rColors.hidden = plain || x.unmanaged || k === 'temperature' || E.colors[1] === 0;
       rSpeed.hidden = plain || x.unmanaged || !E.speed;
       // The rainbows make their own colors on the device, and no known command dims them.
       const dims = S.takesBrightness(id, k);
@@ -2232,7 +2331,8 @@
       label();
       sw.paint();
     }
-    // Only a change of effect rebuilds the controls, so a color picker stays open while it is dragged.
+    // Undo can replace a whole curve without changing the mode. In-place color
+    // edits keep the same points array, so dragging a color picker leaves it open.
     const findFanId = () => (head ? null : ((S.fans().find((f) => lightForFan(f.id) === id) || {}).id || null));
     let fanId = findFanId();
     let drewOnce = false;
@@ -2242,9 +2342,15 @@
       fanId = findFanId();
       drewOnce = false;
       const x = S.lightOf(id), m = x.unmanaged ? LEAVE : x.mode;
-      if (what !== 'lighting' || m !== lastMode) { lastMode = m; refresh(); } else { label(); brHint(); }
+      if (what !== 'lighting' || m !== lastMode || (m === 'temperature' && x.temperatures !== renderedPoints)) {
+        lastMode = m;
+        refresh();
+      } else { label(); brHint(); }
     }));
-    track(K.on('prefs', (k) => { if (k === 'fans') { drewOnce = false; refresh(); } }));
+    track(K.on('prefs', (k) => {
+      if (k === 'fans') { drewOnce = false; refresh(); }
+      if (k === 'unit' && !thermal.hidden) renderThermal();
+    }));
     lastMode = S.lightOf(id).unmanaged ? LEAVE : S.lightOf(id).mode;
     refresh();
     let time = 0;
@@ -2654,7 +2760,7 @@
       const fanLights = S.lights().filter((l) => l.dev === dev && (fanOfLight(l.id) || namesFans(l.id)));
       // Copies effect, colors, brightness, speed and direction; for a moment after, the same button takes it back.
       let undo = null, undoTimer = 0;
-      const looks = (x) => ({ mode: x.mode, colors: (x.colors || []).slice(), brightness: x.brightness, speed: x.speed, backward: x.backward });
+      const looks = (x) => ({ mode: x.mode, sensor: x.sensor, temperatures: x.temperatures?.slice(), colors: (x.colors || []).slice(), brightness: x.brightness, speed: x.speed, backward: x.backward });
       const allLabel = () => { all.textContent = undo ? `Copied to ${undo.length} fans. Undo` : 'Copy to all fans'; };
       const all = button('Copy to all fans', { small: true, onClick: () => {
         clearTimeout(undoTimer);
@@ -2665,7 +2771,9 @@
           return;
         }
         const k = lightState.tab[dev], from = looks(S.lightOf(k));
-        undo = fanLights.filter((l) => l.id !== k).map((l) => [l.id, looks(S.lightOf(l.id))]);
+        undo = fanLights.filter(l => l.id !== k &&
+          (from.mode !== 'temperature' || !l.hw?.modes?.length || l.hw.modes.includes('fixed')))
+          .map(l => [l.id, looks(S.lightOf(l.id))]);
         for (const [id] of undo) S.editLight(id, (x) => { Object.assign(x, looks(from)); fitColors(x); });
         allLabel();
         undoTimer = setTimeout(() => { undo = null; allLabel(); }, 8000);
