@@ -345,14 +345,26 @@ impl Driver for Aura {
     }
     fn poll(&mut self) -> Result<Reading> {
         match self.status.try_recv() {
-            Ok(v) => {
-                self.map = Some(v?);
-                self.changed = true
-            }
+            Ok(v) => self.accept_discovery(v)?,
             Err(mpsc::TryRecvError::Disconnected) => {
                 bail!("OpenRGB disconnected. Check the SDK server and Direct mode")
             }
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+        Ok(Reading::default())
+    }
+    fn poll_status(&mut self) -> Result<Reading> {
+        if self.map.is_some() {
+            return self.poll();
+        }
+        // OpenRGB discovery runs on a worker. Only the CLI waits for it;
+        // don't hold up the daemon's fan and sensor polling.
+        match self.status.recv_timeout(Duration::from_secs(3)) {
+            Ok(v) => self.accept_discovery(v)?,
+            Err(RecvTimeoutError::Timeout) => bail!("OpenRGB Aura discovery timed out"),
+            Err(RecvTimeoutError::Disconnected) => {
+                bail!("OpenRGB disconnected. Check the SDK server and Direct mode")
+            }
         }
         Ok(Reading::default())
     }
@@ -375,6 +387,12 @@ impl Driver for Aura {
     }
 }
 impl Aura {
+    fn accept_discovery(&mut self, result: Result<Map>) -> Result<()> {
+        self.map = Some(result?);
+        self.changed = true;
+        Ok(())
+    }
+
     fn set_scene(&mut self, light: &str, lighting: Lighting, level: u8) -> Result<()> {
         let i = PORTS
             .iter()
@@ -399,6 +417,69 @@ impl Aura {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn pending_aura() -> (Aura, mpsc::Sender<Result<Map>>, mpsc::Receiver<()>) {
+        let (wake, rx) = mpsc::sync_channel(1);
+        let (tx, status) = mpsc::channel();
+        (Aura {
+            count: 8,
+            scenes: Default::default(),
+            wake,
+            status,
+            map: None,
+            changed: false,
+        }, tx, rx)
+    }
+
+    #[test]
+    fn one_shot_status_waits_for_aura_discovery() {
+        let (mut dev, tx, rx) = pending_aura();
+        // The service's ordinary poll must stay non-blocking during discovery.
+        assert!(dev.poll().is_ok());
+        assert!(dev.describe().lights.is_empty());
+        let discovery = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            tx.send(Ok(Map {
+                fw: "AULA3-AR42-0222".into(),
+                size: 8,
+                max: 500,
+                direct: true,
+            }))
+            .unwrap();
+        });
+        let (info, reading) = crate::status_snapshot(&mut dev);
+        discovery.join().unwrap();
+        reading.unwrap();
+        assert_eq!(info.firmware.as_deref(), Some("AULA3-AR42-0222"));
+        assert_eq!(
+            info.lights.iter().map(|l| (l.id.as_str(), l.leds)).collect::<Vec<_>>(),
+            vec![("onboard", 3), ("rgb1", 1), ("rgb2", 1), ("argb1", 8)]
+        );
+        assert!(rx.try_recv().is_err(), "status must not request lighting writes");
+    }
+
+    #[test]
+    fn one_shot_status_reports_delayed_discovery_failure() {
+        let (mut dev, tx, _) = pending_aura();
+        let discovery = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            tx.send(Err(anyhow::anyhow!("select Direct on the ASUS board in OpenRGB"))).unwrap();
+        });
+        let (info, reading) = crate::status_snapshot(&mut dev);
+        discovery.join().unwrap();
+        assert!(reading.unwrap_err().to_string().contains("select Direct"));
+        assert!(info.firmware.is_none());
+        assert!(info.lights.is_empty());
+    }
+
+    #[test]
+    fn one_shot_status_times_out_without_discovery() {
+        let (mut dev, _tx, _) = pending_aura();
+        let (info, reading) = crate::status_snapshot(&mut dev);
+        assert!(reading.unwrap_err().to_string().contains("timed out"));
+        assert!(info.firmware.is_none());
+        assert!(info.lights.is_empty());
+    }
+
     #[test]
     fn zero_length_header_is_visible_but_cannot_write() {
         let (wake, rx) = mpsc::sync_channel(1);

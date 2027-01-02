@@ -301,6 +301,12 @@ pub trait Driver {
 
     fn poll(&mut self) -> Result<Reading>;
 
+    /// A one-shot CLI status reading. Drivers with asynchronous discovery may
+    /// wait for a bounded initial result here, but ordinary service polls must not.
+    fn poll_status(&mut self) -> Result<Reading> {
+        self.poll()
+    }
+
     /// Whether `describe` says more than when it was last read, such as accessories a
     /// device named after it opened. Asking clears it.
     fn changed(&mut self) -> bool {

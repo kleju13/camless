@@ -506,6 +506,10 @@ firmware AULA3-AR42-0222). The implementation uses the OpenRGB SDK protocol
 and the v0 packet layout in openrgb-python (`orgb.py` and `utils.py`).
 OpenRGB owns the USB interface. A worker connects to 127.0.0.1:6742 and
 renders active animations at about 15 frames per second outside the cooling loop.
+The one-shot `camless status` waits up to three seconds for the worker's initial
+read-only discovery before listing the firmware and four channel IDs. The running
+service still polls asynchronously; discovery errors and timeouts are reported
+without writing a color or changing a zone.
 
 - Requests 0 and 1 get the controller count and descriptor. Indices can change.
   Recheck the board, LED names, layout and Direct mode on the same connection
