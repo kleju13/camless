@@ -386,6 +386,14 @@ fn lcd_test(duration: Duration) -> Result<()> {
     result.and(back)
 }
 
+// Keep the one-shot status snapshot in a separate helper so it can be tested
+// without opening real hardware.
+fn status_snapshot(dev: &mut dyn Driver) -> (camless_core::status::Device, Result<drivers::Reading>) {
+    let reading = dev.poll_status();
+    let info = dev.describe();
+    (info, reading)
+}
+
 /// Opens every supported device once and prints what the config can refer to;
 /// other brands' only with the config's `[devices] other_brands` on, the
 /// motherboard's headers with `motherboard`. It sets nothing, except that it gives
@@ -407,14 +415,13 @@ fn status(config: &Path) -> Result<()> {
                 continue;
             }
         };
-        let info = dev.describe();
+        let (info, reading) = status_snapshot(dev.as_mut());
         let verified = match (info.verified, info.experimental) {
             (true, _) => "",
             (false, true) => ", experimental",
             (false, false) => ", not verified on hardware",
         };
         println!("{}: {}, firmware {}{verified}", f.id, info.name, info.firmware.as_deref().unwrap_or("?"));
-        let reading = dev.poll();
         if let Err(e) = &reading {
             println!("  no reading: {e:#}");
         }

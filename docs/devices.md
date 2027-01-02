@@ -68,6 +68,18 @@ None of these hubs have been verified with camless on real hardware yet. Lightin
 | HYTE Nexus Portal NP50 | `3402:0901` | FP12 fans, 4-pin header, module and logo lighting |
 | iBUYPOWER MiniHub | `3402:0900` | 2 fan ports, 4 ARGB ports |
 
+## ASUS Aura lighting (experimental)
+
+Only the **ASUS TUF GAMING B550M-PLUS** layout is supported. Start the local OpenRGB SDK server on port 6742, select **Direct** for the board in OpenRGB and turn on **Settings → Devices → ASUS Aura** in camless. This setting is independent of motherboard fan control. Avoid running another effect on the same LEDs.
+
+Under **Lighting → ASUS Aura**, choose one effect for the three onboard LEDs or set either 12 V RGB header separately. Each analog header displays one color at a time. **ARGB Header 1** supports per-LED animation. Enter the actual chain length and press **Apply** or **Enter**. The software limit of 500 LEDs is subject to the controller's limit and the available power.
+
+- **0 LEDs** keeps the ARGB controls visible and pauses output to the strip. Use **Off** before setting zero if you want the strip dark.
+- **Don't change** stops updates to a channel and can leave its last color visible.
+- To configure this in TOML, set `asus_argb = 0` under `[devices]` and adjust the count as needed. Omit the key to disable the connection.
+
+Only the onboard LEDs have been visually confirmed. See the [OpenRGB protocol notes](protocol.md#asus-aura-through-openrgb).
+
 ## Motherboard and GPU fans (experimental)
 
 Both are off by default and have not yet been verified on real hardware:
